@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "baseline": "5ad1e5d8cdfa8307779111cc986fc7713f7d339a",
+  "protected_files": [
+    ".gitignore",
+    "app.py",
+    "daily_range.py",
+    "daily_range_scanner.py",
+    "render.yaml",
+    "requirements.txt",
+    "scanner.py",
+    "test_daily_range.py",
+    "test_full_daily_range.py",
+    "toobit_api.py"
+  ],
+  "dependencies": [],
+  "network": false,
+  "daemons": false
+}
