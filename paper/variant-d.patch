@@ -1,0 +1,461 @@
+diff --git a/app/tests/test_variant_d.py b/app/tests/test_variant_d.py
+new file mode 100644
+index 0000000..47ecbd4
+--- /dev/null
++++ b/app/tests/test_variant_d.py
+@@ -0,0 +1,84 @@
++import pytest
++
++from app.core import database
++from app.strategy import variant_b as b
++from app.tests.test_structural_stop import prepare, load_trade
++from app.tests.test_v0963_direction65 import SYMBOL, db
++from app.trading import v093_service as trading, v0962_ledger
++from app.trading.strategy_revisions import V0965
++
++
++def open_d(direction, prepare):
++    sign = prepare(direction, revision=V0965)
++    with database.get_db() as conn:
++        conn.execute("UPDATE ob_setups SET retest_confirmed_at_ms=NULL,score=70")
++        conn.execute("INSERT INTO candles VALUES(?, '1m',180000,100,103,97,?,1,1,1)",
++                     (SYMBOL, 100 + 2 * sign))
++    assert trading.process_retest_entry_tick(SYMBOL, None, 100, 240_001) == 1
++    return load_trade(), sign
++
++
++@pytest.mark.parametrize("direction", ["LONG", "SHORT"])
++def test_cycles_fees_and_restart_match_beyond_tp8(prepare, direction):
++    trade, sign = open_d(direction, prepare)
++    reference = b.Trade("reference", SYMBOL, direction, 100, trade.margin_usd,
++                        fee_rate=b.PAPER_FEE_RATE)
++    start_qty = reference.initial_quantity
++    for cycle in range(3):
++        at = 300_000 + 480_000 * cycle
++        base = 100 + sign * 10 * cycle
++        stop = base - sign * 2
++        if not cycle:
++            trade.set_initial_stop(stop, at, "test")
++            reference.set_initial_stop(stop, at, "test")
++        else:
++            swing = b.Swing("LOW" if sign == 1 else "HIGH", stop, at - 120_000, at, 1, False)
++            assert trade.start_next_cycle(base, stop, at, swing) == reference.start_next_cycle(
++                base, stop, at, swing)
++        risk = abs(base - stop) + b.PAPER_FEE_RATE * (base + stop)
++        for target, rr in zip(trade.targets[-4:], b.TARGET_RR):
++            assert b.net_pnl(base, target, direction, 1, b.PAPER_FEE_RATE) == pytest.approx(risk * rr)
++        candle = b.Candle(at, base, base + 5, base - 5, base, 1)
++        assert trading.process_trade_price_tick(SYMBOL, base + 6 * sign, at + 1) == 0
++        events = trade.process_candle(candle)
++        assert events == reference.process_candle(candle)
++        trading._save_trade(trade, at + 60_000, events)
++        trade = load_trade()
++        assert trade.status == "ACTIVE"
++        assert trade.target_index == (cycle + 1) * 4
++        assert trade.remaining_quantity == pytest.approx(start_qty / 2**trade.target_index)
++        assert trade.stop == reference.stop
++        assert trade.cycle_pending_since_ms == at + 60_000
++        assert trade.realized_pnl == pytest.approx(reference.realized_pnl)
++        assert v0962_ledger.get_v0962_trade_accounting(trade.trade_id)["net_realized_pnl"] == pytest.approx(
++            reference.realized_pnl)
++
++    result = trading.close_v093_trade(trade.trade_id, 100 + 17 * sign, 2_000_000)
++    reference._close_fraction(1, 100 + 17 * sign)
++    account = v0962_ledger.get_v0962_trade_accounting(trade.trade_id)
++    assert result["net_realized_pnl"] == pytest.approx(reference.realized_pnl)
++    assert account["gross_realized_pnl"] - account["estimated_fees"] == pytest.approx(reference.realized_pnl)
++    exits = [item for item in account["executions"] if item["side"] == "EXIT"]
++    assert [item["execution_key"] for item in exits] == [f"TP{i}" for i in range(1, 13)] + ["FINAL_EXIT"]
++    assert sum(item["quantity"] for item in exits) == pytest.approx(start_qty)
++    initial_r = start_qty * (abs(100 - reference.initial_stop) + b.PAPER_FEE_RATE * (100 + reference.initial_stop))
++    assert account["realized_rr"] == pytest.approx(reference.realized_pnl / initial_r)
++
++
++@pytest.mark.parametrize("direction", ["LONG", "SHORT"])
++def test_b_requires_entire_candle_body_beyond_stop(prepare, direction):
++    trade, sign = open_d(direction, prepare)
++    trade.set_initial_stop(100 - 2 * sign, 240_001, "test")
++    trading._save_trade(trade, 240_001, [])
++    with database.get_db() as conn:
++        conn.execute("UPDATE v093_runtime_cursor SET last_timestamp=180000 WHERE interval='1m'")
++        for ts, op, cl in ((240000, 95, 105), (300000, 100-1*sign, 100-3*sign),
++                           (360000, 100-2.5*sign, 100-3*sign)):
++            conn.execute("INSERT INTO candles VALUES(?,'1m',?,?,?,?,?,1,1,1)",
++                         (SYMBOL, ts, op, max(op,cl), min(op,cl), cl))
++    trading.process_new_1m_candles([SYMBOL], 360_000)
++    assert load_trade().status == "ACTIVE"
++    trading.process_new_1m_candles([SYMBOL], 420_000)
++    assert load_trade().status == "STOPPED OUT"
++    assert load_trade().realized_pnl == pytest.approx(b.net_pnl(
++        100, 100 - 3 * sign, direction, trade.initial_quantity, b.PAPER_FEE_RATE))
+diff --git a/app/trading/v093_service.py b/app/trading/v093_service.py
+index dbebcdc..0457730 100644
+--- a/app/trading/v093_service.py
++++ b/app/trading/v093_service.py
+@@ -23,6 +23,7 @@ from app.signals.scoring import score_evaluation
+ from app.trading.strategy_revisions import (
+     EXPERIMENTAL_V0963, LEDGER_REVISIONS, LIVE_RETEST_REVISION, PRIMARY_V0963, RSI5M_OB65_V0963, RSI5M_REVISIONS, STRUCTURAL_STOP_REVISIONS, TP1_MARGIN_60_REVISION, TP1_MARGIN_REVISION, TTL180_MTF_REVISIONS, V0963_REVISIONS, V0965,
+ )
++from app.strategy import variant_b
+ from app.trading.structural_stop import MarginThreshold60Trade, MarginThresholdTrade, StructuralStopTrade, get_price_tick
+ from app.trading.v0962_accounting import (
+     calculate_slot_allocation, estimate_execution_fee, execution_realized_rr,
+@@ -350,6 +351,9 @@ def init_v093_schema() -> None:
+         """)
+         trade_columns = {r["name"] for r in db.execute("PRAGMA table_info(v093_trades)").fetchall()}
+         for name, declaration in (
++            ("cycle_number", "INTEGER NOT NULL DEFAULT 0"),
++            ("cycle_entry_price", "REAL"),
++            ("cycle_pending_since_ms", "INTEGER"),
+             ("capacity_released", "INTEGER NOT NULL DEFAULT 0"),
+             ("target_fee_rate", "REAL NOT NULL DEFAULT 0"),
+             ("structural_r", "REAL"),
+@@ -925,7 +929,8 @@ def _equity() -> float:
+         if ledger_exists:
+             realized = float(db.execute(f"""
+                 SELECT COALESCE(SUM(
+-                    CASE WHEN t.strategy_revision IN ({LEDGER_REVISION_PARAMS})
++                    CASE WHEN t.strategy_revision='v0965' THEN t.realized_pnl
++                         WHEN t.strategy_revision IN ({LEDGER_REVISION_PARAMS})
+                          THEN COALESCE(a.gross_realized_pnl,0)-COALESCE(a.estimated_fees,0)
+                          ELSE t.realized_pnl END
+                 ),0)
+@@ -936,7 +941,7 @@ def _equity() -> float:
+             realized = float(db.execute(
+                 "SELECT COALESCE(SUM(realized_pnl),0) FROM v093_trades"
+             ).fetchone()[0])
+-        active = db.execute("""SELECT t.symbol,t.direction,t.entry_price,t.remaining_quantity,
++        active = db.execute("""SELECT t.symbol,t.direction,t.entry_price,t.remaining_quantity,t.strategy_revision,
+             c.close AS candle_mark_price
+             FROM v093_trades t
+             LEFT JOIN candles c ON c.symbol=t.symbol AND c.interval='1m'
+@@ -950,6 +955,10 @@ def _equity() -> float:
+         if mark_price is None:
+             continue
+         sign = 1.0 if trade["direction"] == "LONG" else -1.0
++        if trade["strategy_revision"] == V0965:
++            unrealized += variant_b.net_pnl(trade["entry_price"], float(mark_price), trade["direction"],
++                                           trade["remaining_quantity"], variant_b.PAPER_FEE_RATE)
++            continue
+         unrealized += (float(mark_price) - float(trade["entry_price"])) * sign * float(trade["remaining_quantity"])
+     return max(0.0, initial + realized + unrealized)
+
+@@ -1310,21 +1319,26 @@ def _activate_setup_impl(setup: dict, activation_at_ms: int) -> bool:
+     trade = trade_type(trade_id, setup["symbol"], setup["direction"],
+                        setup.get("_activation_price", setup["entry"]), margin, LEVERAGE)
+     trade.target_fee_rate = 0.0008 if strategy_revision in V0963_REVISIONS else 0.0
++    cycling = isinstance(trade, variant_b.Trade)
++    if cycling:
++        trade.fee_rate = variant_b.PAPER_FEE_RATE
+     if isinstance(trade, StructuralStopTrade):
+         trade.initialize_protection()
+     trade.stop_pending_since = activation_at_ms
+     candles_1m = _candles_since(setup["symbol"], setup["created_at_ms"], activation_at_ms - 60_000)
+     # Use a 1m swing confirmed at/before entry, formed after the OB break.
+-    pivots = [p for p in confirmed_pivots(candles_1m, "1m")
++    pivot_function = variant_b.confirmed_pivots if cycling else confirmed_pivots
++    pivots = [p for p in pivot_function(candles_1m, "1m")
+               if p.pivot_timestamp > setup["created_at_ms"] and p.confirmed_timestamp <= activation_at_ms]
+     wanted = "LOW" if setup["direction"] == "LONG" else "HIGH"
+     swing = next((p for p in reversed(pivots) if p.kind == wanted), None)
+     if swing and isinstance(trade, StructuralStopTrade):
+         trade.confirm_structural_stop(swing, _ob_from_row(setup), activation_at_ms)
+     elif swing:
+-        average = atr(candles_1m, 14) or swing.atr_at_pivot
+-        candidate = calculate_initial_stop(trade.direction, swing, _ob_from_row(setup), average)
+-        if average > 0 and abs(trade.entry - candidate) > MAX_STOP_DISTANCE_ATR * average:
++        average = (variant_b.atr if cycling else atr)(candles_1m, 14) or swing.atr_at_pivot
++        stop_function = variant_b.calculate_initial_stop if cycling else calculate_initial_stop
++        candidate = stop_function(trade.direction, swing, _ob_from_row(setup), average)
++        if not cycling and average > 0 and abs(trade.entry - candidate) > MAX_STOP_DISTANCE_ATR * average:
+             _set_setup_status(setup["ob_id"], "REJECTED_STOP_TOO_WIDE")
+             _record_setup_event(setup["ob_id"], "STOP_DISTANCE_REJECTED", activation_at_ms,
+                                 {"distance": abs(trade.entry-candidate), "max_atr": MAX_STOP_DISTANCE_ATR})
+@@ -1352,6 +1366,8 @@ def _activate_setup_impl(setup: dict, activation_at_ms: int) -> bool:
+              setup.get("direction_score_json") or "{}",
+              json.dumps(btc_sma_snapshot, separators=(",", ":")), strategy_revision, trade.target_fee_rate,
+              getattr(trade, "structural_r", None), getattr(trade, "execution_r", None)))
++        if cycling:
++            _save_cycle(db, trade)
+         db.execute("""UPDATE ob_setups SET status='ACTIVE',entry_activated_at_ms=?,margin_usd=?,trade_id=?,
+                     initial_stop=?,stop_set_at_ms=?,stop_pending_since_ms=?,targets_json=? WHERE ob_id=?""",
+                    (activation_at_ms, margin, trade_id, trade.initial_stop,
+@@ -1706,6 +1722,8 @@ def process_trade_price_tick(
+             trade = _load_trade(candidate["trade_id"])
+             if isinstance(trade, StructuralStopTrade) and _execute_emergency_stop(db, trade, price, event_time_ms):
+                 return 1
++            if isinstance(trade, variant_b.Trade):
++                continue  # B targets and stops execute only on fully closed candles.
+             if trade.status == "ACTIVE" and trade.target_index < len(trade.targets):
+                 target = trade.targets[trade.target_index]
+                 if (price >= target if trade.direction == "LONG" else price <= target):
+@@ -1732,6 +1750,8 @@ def process_trade_price_tick(
+         count = 0
+         for row in rows:
+             trade = _load_trade(row["trade_id"])
++            if isinstance(trade, variant_b.Trade):
++                continue
+             events = trade.process_price(price, int(event_time_ms))
+             if events:
+                 _save_trade(trade, int(event_time_ms), events)
+@@ -1742,7 +1762,9 @@ def process_trade_price_tick(
+ def _trade_type(revision: str) -> type[Trade]:
+     if revision in (TP1_MARGIN_60_REVISION, LIVE_RETEST_REVISION):
+         return MarginThreshold60Trade
+-    if revision in (TP1_MARGIN_REVISION, V0965):
++    if revision == V0965:
++        return variant_b.Trade
++    if revision == TP1_MARGIN_REVISION:
+         return MarginThresholdTrade
+     return StructuralStopTrade if revision in STRUCTURAL_STOP_REVISIONS else Trade
+
+@@ -1750,7 +1772,7 @@ def _trade_type(revision: str) -> type[Trade]:
+ def _load_trade(trade_id: str) -> Trade:
+     with get_db() as db:
+         row = db.execute("SELECT * FROM v093_trades WHERE trade_id=?", (trade_id,)).fetchone()
+-        structural_stop = row["strategy_revision"] in STRUCTURAL_STOP_REVISIONS
++        structural_stop = row["strategy_revision"] in STRUCTURAL_STOP_REVISIONS and row["strategy_revision"] != V0965
+         fees = None
+         if structural_stop:
+             fees = db.execute(
+@@ -1767,7 +1789,12 @@ def _load_trade(trade_id: str) -> Trade:
+     trade.targets = json.loads(row["targets_json"] or "[]")
+     trade.target_index = row["target_index"]
+     # Upgrade older four-target / repeating-cycle rows to the single fixed TP8 ladder.
+-    if trade.initial_stop is not None and len(trade.targets) != len(TARGET_RR):
++    if isinstance(trade, variant_b.Trade):
++        trade.fee_rate = variant_b.PAPER_FEE_RATE
++        trade.cycle_number = row["cycle_number"]
++        trade.cycle_entry_price = row["cycle_entry_price"]
++        trade.cycle_pending_since_ms = row["cycle_pending_since_ms"]
++    elif trade.initial_stop is not None and len(trade.targets) != len(TARGET_RR):
+         risk = abs(trade.entry - trade.initial_stop) + trade.target_fee_rate * (trade.entry + trade.initial_stop)
+         sign = 1.0 if trade.direction == "LONG" else -1.0
+         trade.targets = [trade.entry + sign * risk * rr for rr in TARGET_RR]
+@@ -1784,6 +1811,22 @@ def _load_trade(trade_id: str) -> Trade:
+     return trade
+
+
++def _realized_execution_rr(trade, price: float, quantity: float) -> float:
++    if isinstance(trade, variant_b.Trade):
++        fee = trade.fee_rate
++        risk = abs(trade.entry - trade.initial_stop) + fee * (trade.entry + trade.initial_stop)
++        return variant_b.net_pnl(trade.entry, price, trade.direction, quantity, fee) / (
++            trade.initial_quantity * risk)
++    return execution_realized_rr(trade.direction, trade.entry, trade.initial_stop, price,
++                                 quantity, trade.initial_quantity)
++
++
++def _save_cycle(db, trade: variant_b.Trade) -> None:
++    db.execute("""UPDATE v093_trades SET cycle_number=?,cycle_entry_price=?,cycle_pending_since_ms=?
++                WHERE trade_id=?""", (trade.cycle_number, trade.cycle_entry_price,
++                                      trade.cycle_pending_since_ms, trade.trade_id))
++
++
+ def _save_trade(trade: Trade, timestamp: int, events: list[dict]) -> None:
+     with get_db() as db:
+         _begin_write(db)
+@@ -1806,6 +1849,9 @@ def _save_trade(trade: Trade, timestamp: int, events: list[dict]) -> None:
+              getattr(trade, "structural_r", None), getattr(trade, "execution_r", None),
+              1 if any(e.get("type") == "TP1" for e in events) else 0,
+              trade.trade_id))
++        cycling = isinstance(trade, variant_b.Trade)
++        if cycling:
++            _save_cycle(db, trade)
+         is_v0962 = stored["strategy_revision"] in LEDGER_REVISIONS
+         if is_v0962:
+             db.execute("""
+@@ -1854,7 +1900,12 @@ def _save_trade(trade: Trade, timestamp: int, events: list[dict]) -> None:
+                 else:
+                     exit_quantity = float(trade.initial_quantity) - float(trade.remaining_quantity) - already_closed
+                 if exit_quantity > 1e-12:
+-                    execution_key = event["type"] if event["type"] in {f"TP{i}" for i in range(1,9)} else "FINAL_EXIT"
++                    kind = event["type"]
++                    execution_key = kind if kind.startswith("TP") and kind[2:].isdigit() else "FINAL_EXIT"
++                    gross_pnl = float(event["pnl"])
++                    if cycling:
++                        sign = 1 if trade.direction == "LONG" else -1
++                        gross_pnl = exit_quantity * sign * (float(event["price"]) - trade.entry)
+                     # Recognize legacy timestamp-based keys as well.
+                     if db.execute("""SELECT 1 FROM v0962_execution_ledger WHERE trade_id=?
+                         AND side='EXIT' AND (execution_key=? OR execution_key LIKE ?
+@@ -1864,10 +1915,7 @@ def _save_trade(trade: Trade, timestamp: int, events: list[dict]) -> None:
+                     fee = estimate_execution_fee(exit_quantity, float(event["price"]))
+                     rr = 0.0
+                     if trade.initial_stop is not None:
+-                        rr = execution_realized_rr(
+-                            trade.direction, trade.entry, trade.initial_stop,
+-                            float(event["price"]), exit_quantity, trade.initial_quantity,
+-                        )
++                        rr = _realized_execution_rr(trade, float(event["price"]), exit_quantity)
+                     cursor = db.execute("""
+                         INSERT OR IGNORE INTO v0962_execution_ledger(
+                             trade_id,execution_key,side,quantity,price,gross_pnl,
+@@ -1875,7 +1923,7 @@ def _save_trade(trade: Trade, timestamp: int, events: list[dict]) -> None:
+                         ) VALUES(?,?,'EXIT',?,?,?,?,?,?,?)
+                     """, (
+                         trade.trade_id, execution_key, exit_quantity,
+-                        float(event["price"]), float(event["pnl"]), fee, rr,
++                        float(event["price"]), gross_pnl, fee, rr,
+                         int(event.get("timestamp", timestamp)),
+                         json.dumps({"fee_status":"ESTIMATED","direction":trade.direction},
+                                    separators=(",", ":")),
+@@ -1887,7 +1935,12 @@ def _save_trade(trade: Trade, timestamp: int, events: list[dict]) -> None:
+                                 estimated_fees=estimated_fees+?,
+                                 realized_rr=realized_rr+?
+                             WHERE trade_id=?
+-                        """, (float(event["pnl"]), fee, rr, trade.trade_id))
++                        """, (gross_pnl, fee, rr, trade.trade_id))
++        if cycling and trade.status == "VOIDED_STOP_TOO_WIDE":
++            db.execute("DELETE FROM v0962_execution_ledger WHERE trade_id=? AND side='ENTRY'",
++                       (trade.trade_id,))
++            db.execute("UPDATE v0962_trade_accounting SET estimated_fees=0 WHERE trade_id=?",
++                       (trade.trade_id,))
+         if is_v0962 and trade.initial_stop is not None:
+             accounting = db.execute(
+                 "SELECT initial_stop FROM v0962_trade_accounting WHERE trade_id=?",
+@@ -1904,10 +1957,7 @@ def _save_trade(trade: Trade, timestamp: int, events: list[dict]) -> None:
+                     WHERE trade_id=? AND side='EXIT' ORDER BY timestamp_ms,id
+                 """, (trade.trade_id,)).fetchall()
+                 for exit_row in exit_rows:
+-                    contribution = execution_realized_rr(
+-                        trade.direction, trade.entry, trade.initial_stop,
+-                        exit_row["price"], exit_row["quantity"], trade.initial_quantity,
+-                    )
++                    contribution = _realized_execution_rr(trade, exit_row["price"], exit_row["quantity"])
+                     db.execute(
+                         "UPDATE v0962_execution_ledger SET rr_contribution=? WHERE id=?",
+                         (contribution, exit_row["id"]),
+@@ -1929,6 +1979,80 @@ def _save_trade(trade: Trade, timestamp: int, events: list[dict]) -> None:
+                        (trade.status, trade.trade_id))
+
+
++def _process_cycling_candle(trade, candle):
++    trade_id = trade.trade_id
++    symbol = trade.symbol
++    candle_close_ms = candle.timestamp + 60_000
++    events: list[dict] = []
++    stop_set_on_this_candle = False
++    # After each four-target cycle, wait for a fresh 1m pivot formed
++    # after the cycle completed. Only closed candles up to this close
++    # are used; the confirming candle's close becomes the next cycle base.
++    if trade.cycle_pending_since_ms is not None:
++        with get_db() as db:
++            setup_row = db.execute("SELECT * FROM ob_setups WHERE trade_id=?", (trade_id,)).fetchone()
++        if setup_row:
++            setup = dict(setup_row)
++            cycle_context = _candles_since(symbol, setup["created_at_ms"], candle.timestamp)
++            wanted = "LOW" if trade.direction == "LONG" else "HIGH"
++            cycle_start = (trade.cycle_number - 1) * 4
++            tp3_price = trade.targets[cycle_start + 2] if len(trade.targets) >= cycle_start + 3 else None
++            pivots = [p for p in variant_b.confirmed_pivots(cycle_context, "1m")
++                      if p.kind == wanted
++                      and p.pivot_timestamp >= trade.cycle_pending_since_ms
++                      and p.confirmed_timestamp <= candle_close_ms
++                      and tp3_price is not None
++                      and (p.price < tp3_price if trade.direction == "LONG" else p.price > tp3_price)]
++            for swing in reversed(pivots):
++                average = variant_b.atr(cycle_context, 14) or swing.atr_at_pivot
++                candidate = variant_b.calculate_cycle_stop(trade.direction, swing, average)
++                if candidate is None or average <= 0:
++                    continue
++                if abs(candle.close - candidate) > variant_b.MAX_STOP_DISTANCE_ATR * average:
++                    continue
++                new_targets = trade.start_next_cycle(candle.close, candidate, candle_close_ms, swing)
++                if new_targets:
++                    events.extend([
++                        {"type": "CYCLE_SWING_STOP_SET", "timestamp": candle_close_ms,
++                         "price": candidate, "stop": candidate, "swing_price": swing.price,
++                         "swing_timestamp": swing.pivot_timestamp, "cycle": trade.cycle_number},
++                        {"type": "CYCLE_TARGETS_CREATED", "timestamp": candle_close_ms,
++                         "price": candle.close, "cycle": trade.cycle_number,
++                         "reference_price": candle.close, "risk": abs(candle.close-candidate),
++                         "targets": new_targets, "rr": [1.2, 1.4, 1.6, 1.8]},
++                    ])
++                    stop_set_on_this_candle = True
++                    break
++    if trade.stop is None and not stop_set_on_this_candle:
++        with get_db() as db:
++            setup_row = db.execute("SELECT * FROM ob_setups WHERE trade_id=?", (trade_id,)).fetchone()
++        if setup_row:
++            setup = dict(setup_row)
++            stop_context = _candles_since(symbol, setup["created_at_ms"], candle.timestamp)
++            pivots = [p for p in variant_b.confirmed_pivots(stop_context, "1m")
++                      if p.pivot_timestamp > setup["created_at_ms"] and p.confirmed_timestamp <= candle_close_ms]
++            wanted = "LOW" if trade.direction == "LONG" else "HIGH"
++            swing = next((p for p in reversed(pivots) if p.kind == wanted), None)
++            if swing:
++                average = variant_b.atr(stop_context, 14) or swing.atr_at_pivot
++                candidate = variant_b.calculate_initial_stop(trade.direction, swing, _ob_from_row(setup), average)
++                if average > 0 and abs(trade.entry - candidate) > variant_b.MAX_STOP_DISTANCE_ATR * average:
++                    trade.status = "VOIDED_STOP_TOO_WIDE"
++                    trade.remaining_quantity = 0.0
++                    stop_set_on_this_candle = True
++                    events.append({"type": "TRADE_VOIDED_STOP_TOO_WIDE", "timestamp": candle_close_ms,
++                                  "distance": abs(trade.entry-candidate), "max_atr": variant_b.MAX_STOP_DISTANCE_ATR})
++                else:
++                    stop = trade.update_stop_after_confirmed_swing(swing, _ob_from_row(setup), average)
++                    if stop is not None:
++                        stop_set_on_this_candle = swing.confirmed_timestamp > candle.timestamp
++                        events.append({"type": "INITIAL_STOP_SET", "timestamp": swing.confirmed_timestamp,
++                                      "stop": stop, "reason": "confirmed_2_right_candles"})
++    if not stop_set_on_this_candle:
++        events.extend(trade.process_candle(candle))
++    return events
++
++
+ def _process_new_1m_candles_impl(
+     symbols: Iterable[str], server_time: int,
+     blocked_symbols: Iterable[str] | None = None,
+@@ -2009,6 +2133,14 @@ def _process_new_1m_candles_impl(
+                 for active_row in active_rows:
+                     trade_id = active_row["trade_id"]
+                     trade = _load_trade(trade_id)
++                    if isinstance(trade, variant_b.Trade):
++                        # B only consumes candles that opened after (or at) entry.
++                        if active_row["opened_at_ms"] <= candle.timestamp:
++                            events = _process_cycling_candle(trade, candle)
++                            if events:
++                                _save_trade(trade, candle_close_ms, events)
++                            processed += 1
++                        continue
+                     # Entry-minute extremes may precede entry. Only its close
+                     # is safe for SL and target recovery.
+                     trade_candle = candle
+@@ -2204,6 +2336,12 @@ def list_v093_trades(status: str | None = None, *, history_page: int | None = No
+                 )
+             else:
+                 d["unrealized_pnl_percent"] = 0.0
++        if d["strategy_revision"] == V0965:
++            d["net_realized_pnl"] = d["realized_pnl"]
++            if d["status"] == "ACTIVE" and d["current_price"] is not None:
++                d["unrealized_pnl"] = variant_b.net_pnl(
++                    d["entry_price"], d["current_price"], d["direction"],
++                    d["remaining_quantity"], variant_b.PAPER_FEE_RATE)
+         result.append(d)
+     return result if history_page is None else (result, total)
+
+@@ -2224,7 +2362,7 @@ def _close_v093_trade_locked(trade_id: str, exit_price: float, timestamp_ms: int
+     _save_trade(trade, timestamp_ms, [event])
+     result = {"trade_id": trade_id, "status": trade.status, "realized_pnl": trade.realized_pnl}
+     with get_db() as db:
+-        accounting = db.execute("SELECT *, gross_realized_pnl-estimated_fees AS net_realized_pnl FROM v0962_trade_accounting WHERE trade_id=?", (trade_id,)).fetchone()
++        accounting = db.execute("SELECT *, CASE WHEN strategy_revision='v0965' THEN ? ELSE gross_realized_pnl-estimated_fees END AS net_realized_pnl FROM v0962_trade_accounting WHERE trade_id=?", (trade.realized_pnl, trade_id)).fetchone()
+     if accounting:
+         result.update({
+             "net_realized_pnl": accounting["net_realized_pnl"],
+diff --git a/app/trading/v0962_ledger.py b/app/trading/v0962_ledger.py
+index afe78e0..5a91353 100644
+--- a/app/trading/v0962_ledger.py
++++ b/app/trading/v0962_ledger.py
+@@ -170,6 +170,10 @@ def get_v0962_trade_accounting(trade_id: str) -> dict | None:
+         result["net_realized_pnl"] = (
+             float(result["gross_realized_pnl"]) - float(result["estimated_fees"])
+         )
++        if row["strategy_revision"] == "v0965":
++            trade = db.execute("SELECT realized_pnl FROM v093_trades WHERE trade_id=?", (trade_id,)).fetchone()
++            if trade is not None:
++                result["net_realized_pnl"] = float(trade["realized_pnl"])
+         result["executions"] = [
+             dict(item) for item in db.execute(
+                 "SELECT * FROM v0962_execution_ledger WHERE trade_id=? ORDER BY timestamp_ms,id",

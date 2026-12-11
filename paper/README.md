@@ -4,7 +4,7 @@
 | --- | --- | --- |
 | B | Mac `mcore-v093/app.before-restore` | Fee-aware engine tested locally. The snapshot loads successfully and matches the archived cycling trade engine. Exact provenance of every entry and scoring module for the historic run is unverified. |
 | C | A clean checkout at the verified deployed paper-engine commit | Staging tested with v0.965 commit `bcce7d32f26049761db7f296357f0ce00fac6b12` from `gharalimasoud-bot/mcore`. Confirm the live commit and active revision before using it as C. |
-| D | Current engine with the v0.93 ladder | Exit behavior after TP4 needs a decision. |
+| D | The verified C commit plus the D patch and B's exact trade engine | Retains v0.965 entry rules and replaces exits with B's fee-aware swing cycles. |
 
 The Mac history database contains 151 trades and events through TP12. The archived unlimited-cycle source repeats 1.2R, 1.4R, 1.6R and 1.8R from a new reference after TP4 and a confirmed swing. Each target closes half the remaining quantity. The inspected v0.965 source uses eight fixed targets and closes the remainder at TP8. The verified v0.93 ladder therefore has no fixed TP5–TP8 multiples to substitute into the current engine.
 
@@ -25,4 +25,12 @@ B uses `paper/B/data/paper-b.sqlite3`. Install `paper/B/requirements.txt` in a d
 
 C stages committed source only into `paper/runs/C`. Verify the deployed commit and active strategy on the server, then supply the clean paper-engine checkout and verified commit to `paper/stage-c.sh`. With v0.965, install the staged requirements and, from the staged C directory, run `mkdir -p data` followed by `PYTHONPATH=. python scripts/init_v0965_paper.py data/mcore-v0962.db`. This offline initializer refuses to overwrite a database and verifies the empty account. C uses the deployed strategy’s fee and accounting code.
 
-Use separate service working directories, database files and loopback ports when the trial is ready. Both engines consume public Toobit data. B uses REST and the inspected C uses REST plus WebSocket data. A common exchange is insufficient for the requested identical market input. Parallel trial launch requires a shared captured stream or feed adapter that supplies the same ordered market observations to all three strategies. No services were started, and the original Mac and deployed databases were excluded from staging.
+Stage D with `paper/stage-d.sh` and initialize its separate database with the same offline initializer used for staged C. The staging script pins the deployed source commit and verifies B's trade-engine blob before installing it into D. The fixed v0.965 hypothetical TP2 check belongs to entry qualification and is retained in D. Once D enters, the B target ladder, conditional swing resets, close-only fill checks, partials and trailing rules apply. D records fee-adjusted realized R against the original trade's fee-adjusted risk and allocates entry fees to closed quantity as in B.
+
+## Shared feed
+
+`paper/shared/dispatch.py` starts three isolated paper consumers with distinct database paths. It takes `--capture` (JSONL) or `--live` (one public Toobit WebSocket and one REST scheduler), plus paths `--b`, `--c`, `--d`, and `--journal`. Use a fresh journal and fresh trial directories for a new comparison. The production M-CORE directory and database are excluded from trial startup.
+
+The journal numbers and hashes every accepted observation and waits for matching acknowledgments from all three workers before delivering another. An interrupted or divergent checkpoint stops the comparison and retains evidence for review. A clean restart resumes from the shared checkpoint. Each strategy still interprets the feed according to its own rules. B consumes the same price and candle observations as C and D and makes its exit decisions from closed one-minute candles.
+
+Run the shared input tests after staging C and D with `python -m pytest -q paper/shared/test_dispatch.py`. Use `--live --smoke-seconds 30` for a bounded live-feed check. The shared consumer changes market-data delivery, so the existing server service remains the reference for C while throughput, candle coverage and phase ordering are verified on the comparison service.
