@@ -37,10 +37,13 @@ class Feed:
         latest = self.db.execute("""SELECT sequence,digest,acknowledged
             FROM observations ORDER BY sequence DESC LIMIT 1""").fetchone()
         self.sequence, self.digest = latest[:2] if latest else (0, None)
-        if (latest and not latest[2]) or any(
-            (h["sequence"], h["digest"]) != (self.sequence, self.digest) for h in hello
-        ):
+        if any((h["sequence"], h["digest"]) != (self.sequence, self.digest) for h in hello):
             raise RuntimeError("Feed and engine checkpoints differ; inspect paper state before resuming")
+        if latest and not latest[2]:
+            # Each worker commits its receipt only after applying the event.
+            # Unanimous durable receipts resolve a lost dispatcher acknowledgment.
+            self.db.execute("UPDATE observations SET acknowledged=1 WHERE sequence=?", (self.sequence,))
+            self.db.commit()
         # Warm the per-symbol ordering watermark after a clean restart.
         for payload, in self.db.execute("""SELECT payload FROM observations
             WHERE json_extract(payload,'$.kind')='tick' ORDER BY sequence DESC LIMIT 10000"""):

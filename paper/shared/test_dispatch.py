@@ -77,3 +77,13 @@ def test_checkpoint_mismatch_refuses_new_observations(tmp_path, comparison):
     assert result.returncode and "checkpoints differ" in result.stderr
     with sqlite3.connect(tmp_path / "market.sqlite3") as db:
         assert db.execute("SELECT COUNT(*) FROM observations").fetchone() == (1,)
+
+
+def test_unanimous_durable_receipts_recover_lost_dispatcher_ack(tmp_path, comparison):
+    deliver(tmp_path, comparison, [tick(101, NOW + 1)])
+    with sqlite3.connect(tmp_path / "market.sqlite3") as db:
+        db.execute("UPDATE observations SET acknowledged=0 WHERE sequence=1")
+    status = json.loads(deliver(tmp_path, comparison, [tick(102, NOW + 2)]).stdout)
+    assert status["sequence"] == 2
+    with sqlite3.connect(tmp_path / "market.sqlite3") as db:
+        assert db.execute("SELECT SUM(acknowledged) FROM observations").fetchone() == (2,)
