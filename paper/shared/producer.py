@@ -36,10 +36,9 @@ async def stream(feed, source, duration=None):
     async def put(event):
         if stopping.is_set():
             return
-        try:
-            queue.put_nowait(event)
-        except asyncio.QueueFull as exc:
-            raise RuntimeError("Shared feed backlog is full; comparison paused") from exc
+        # Backpressure keeps accepted observations in their arrival order.
+        # The dispatcher still applies the existing common tick freshness gate.
+        await queue.put(event)
 
     async def clock():
         while True:
@@ -66,7 +65,6 @@ async def stream(feed, source, duration=None):
 
     await refresh_contracts()
     symbols = lambda: [item["symbol"] for item in contracts]
-    overflow = asyncio.Event()
 
     async def websocket_event(payload):
         if payload.get("topic") != "wholeRealTime" or not isinstance(payload.get("data"), dict):
@@ -79,10 +77,7 @@ async def stream(feed, source, duration=None):
             return
         if not event["symbol"].endswith("-SWAP-USDT"):
             return
-        try:
-            await put(event)
-        except RuntimeError:
-            overflow.set()
+        await put(event)
 
     async def candles():
         while True:
@@ -135,10 +130,6 @@ async def stream(feed, source, duration=None):
             await asyncio.sleep(300)
             await refresh_contracts()
 
-    async def fail_on_overflow():
-        await overflow.wait()
-        raise RuntimeError("Shared feed could not keep up with the public tick stream")
-
     # Public-price stream is common. Closed candles come from the REST scheduler.
     ws = ToobitMarketWebSocket(lambda: [], websocket_event)
     try:
@@ -148,7 +139,6 @@ async def stream(feed, source, duration=None):
             tasks.create_task(candles())
             tasks.create_task(metadata())
             tasks.create_task(dispatch())
-            tasks.create_task(fail_on_overflow())
             tasks.create_task(stop_after_drain())
     except* FeedStopped:
         pass

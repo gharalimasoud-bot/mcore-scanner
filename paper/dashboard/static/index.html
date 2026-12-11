@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0b1017">
+  <title>M-CORE · Paper Comparison</title>
+  <link rel="stylesheet" href="/comparison/dashboard.css">
+  <script src="/comparison/dashboard.js" defer></script>
+</head>
+<body>
+  <header class="masthead">
+    <a class="brand" href="/" aria-label="M-CORE home"><span class="brand-mark" aria-hidden="true">M</span><strong>M-CORE</strong></a>
+    <div class="mast-divider"></div>
+    <span class="mast-title">Strategy comparison</span>
+    <span class="paper">Paper trading</span>
+  </header>
+  <main>
+    <section class="page-head">
+      <div>
+        <h1>Strategy comparison</h1>
+        <p>Variants B, C and D on the shared M-CORE market feed.</p>
+      </div>
+      <div id="variants" class="segmented" role="group" aria-label="Variants">
+        <button type="button" data-choice="all" aria-pressed="true">All variants</button>
+        <button type="button" data-choice="B" aria-pressed="false">B</button>
+        <button type="button" data-choice="C" aria-pressed="false">C</button>
+        <button type="button" data-choice="D" aria-pressed="false">D</button>
+      </div>
+    </section>
+    <section class="feed" aria-label="Market feed health">
+      <div><span class="label">Market feed</span><strong id="feed-status">Connecting</strong></div>
+      <div><span class="label">Synchronization</span><strong id="feed-sync">—</strong></div>
+      <div><span class="label">Last market tick</span><strong id="feed-tick">—</strong></div>
+      <div><span class="label">Last update</span><strong id="feed-update">—</strong></div>
+      <div><span class="label">Acknowledged sequence</span><strong id="feed-sequence">—</strong></div>
+    </section>
+    <nav id="tabs" class="tabs" role="tablist" aria-label="Comparison sections">
+      <button type="button" id="tab-overview" data-tab="overview" role="tab" aria-selected="true" aria-controls="overview">Overview</button>
+      <button type="button" id="tab-signals" data-tab="signals" role="tab" aria-selected="false" aria-controls="signals">Signals</button>
+      <button type="button" id="tab-active" data-tab="active" role="tab" aria-selected="false" aria-controls="active">Active Trades</button>
+      <button type="button" id="tab-history" data-tab="history" role="tab" aria-selected="false" aria-controls="history">History</button>
+      <button type="button" id="tab-performance" data-tab="performance" role="tab" aria-selected="false" aria-controls="performance">Performance Analytics</button>
+    </nav>
+    <p id="connection" class="warning" role="status" hidden></p>
+    <section id="overview" role="tabpanel" aria-labelledby="tab-overview">
+      <div id="summary" class="variant-grid"></div>
+      <article id="equity-card" class="panel chart-card">
+        <div class="panel-head"><div><h2>Equity curves</h2><p>USDT · Net of estimated trading fees</p></div><div id="chart-legend" class="legend"></div></div>
+        <div class="chart-frame"><canvas id="equity-chart" aria-label="Equity over time for the selected variants" role="img"></canvas><div id="chart-tip" class="chart-tip" hidden></div></div>
+      </article>
+    </section>
+    <section id="signals" role="tabpanel" aria-labelledby="tab-signals" hidden><div id="signals-grid" class="variant-grid"></div></section>
+    <section id="active" role="tabpanel" aria-labelledby="tab-active" hidden><div id="active-grid" class="variant-grid"></div></section>
+    <section id="history" role="tabpanel" aria-labelledby="tab-history" hidden>
+      <article class="panel">
+        <div class="panel-head"><div><h2>Closed trade history</h2><p id="history-count">—</p></div><div class="pagination"><button type="button" id="history-prev">Previous</button><button type="button" id="history-next">Next</button></div></div>
+        <div id="history-rows" class="rows"></div>
+      </article>
+    </section>
+    <section id="performance" role="tabpanel" aria-labelledby="tab-performance" hidden>
+      <div id="performance-grid" class="variant-grid"></div>
+      <article class="panel chart-card">
+        <div class="panel-head"><div><h2>Take-profit distribution</h2><p>Unique trades reaching each target. B and D continue in four-target swing cycles.</p></div></div>
+        <div id="target-distribution" class="distribution"></div>
+      </article>
+    </section>
+    <footer><span>M-CORE</span><span>Paper comparison · <span class="no-data">—</span> means unavailable or not applicable</span></footer>
+  </main>
+</body>
+</html>

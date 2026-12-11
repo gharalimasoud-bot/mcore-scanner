@@ -1,0 +1,98 @@
+:root {
+  color-scheme: dark;
+  --bg: #0b1017; --panel: #121b25; --inset: #0e1620; --line: #293747;
+  --text: #e8eef5; --muted: #9aabba; --subtle: #748899;
+  --green: #3bd59a; --red: #ff6b78; --blue: #7eb6ff; --amber: #f2bf75;
+  --b: #7eb6ff; --c: #45d6a5; --d: #c3a5ff;
+}
+* { box-sizing: border-box }
+body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.5 "Inter", system-ui, sans-serif; overflow-anchor: none }
+[hidden] { display: none !important }
+button { font: inherit; color: inherit; cursor: pointer }
+button:focus-visible, a:focus-visible, summary:focus-visible { outline: 2px solid var(--blue); outline-offset: 3px }
+.masthead { height: 66px; padding: 0 max(24px, calc((100% - 1376px) / 2)); display: flex; align-items: center; gap: 18px; border-bottom: 1px solid var(--line); background: #101923 }
+.brand { display: flex; align-items: center; gap: 10px; text-decoration: none; color: var(--text); letter-spacing: .12em; white-space: nowrap }
+.brand-mark { display: grid; place-items: center; width: 31px; height: 31px; border: 1px solid #41627e; border-radius: 7px; color: var(--blue); background: #172a3d; letter-spacing: 0; font-weight: 800 }
+.mast-divider { width: 1px; height: 22px; background: var(--line) }
+.mast-title { color: var(--muted); font-size: 13px }
+.paper { margin-left: auto; white-space: nowrap; border: 1px solid #30475b; padding: 4px 10px; background: #172638; color: #b6d0ec; border-radius: 5px; font-size: 12px }
+main { max-width: 1424px; padding: 34px 24px 24px; margin: auto }
+.page-head { display: flex; gap: 24px; justify-content: space-between; align-items: end; margin-bottom: 23px }
+h1,h2,h3,p { margin: 0 }
+h1 { font-size: clamp(24px, 4vw, 36px); letter-spacing: -.045em; line-height: 1.15; font-weight: 730 }
+h2 { font-size: 16px; font-weight: 660; letter-spacing: -.02em }
+h3 { font-size: 15px; font-weight: 670 }
+p { color: var(--muted) }
+.page-head p { margin-top: 6px }
+.segmented, .pagination { display: flex; align-items: center; gap: 3px }
+.segmented { border: 1px solid var(--line); border-radius: 7px; padding: 3px; background: var(--inset); flex: none }
+.segmented button, .pagination button { padding: 5px 11px; border: 1px solid transparent; border-radius: 5px; background: transparent; color: var(--muted); font-size: 12px }
+.segmented button[aria-pressed=true] { border-color: #3a526a; background: #203143; color: var(--text) }
+.pagination button { border-color: var(--line) }
+button:disabled { opacity: .46; cursor: default }
+.feed { display: flex; padding: 12px 16px; gap: 12px 36px; flex-wrap: wrap; border: 1px solid var(--line); border-radius: 8px; background: var(--inset) }
+.feed > div { display: flex; flex-direction: column; min-width: 125px }
+.label, dt { color: var(--muted); font-size: 12px }
+.feed strong { font: 600 12px/1.7 "IBM Plex Mono", ui-monospace, monospace }
+.tabs { display: flex; overflow-x: auto; gap: 22px; border-bottom: 1px solid var(--line); margin: 17px 0 17px; min-height: 42px }
+.tabs button { background: transparent; border: 0; border-bottom: 2px solid transparent; padding: 10px 0; white-space: nowrap; font-size: 13px; color: var(--muted) }
+.tabs button[aria-selected=true] { border-color: var(--blue); color: var(--text) }
+.variant-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); gap: 12px }
+.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; min-width: 0; overflow: hidden }
+.variant-head, .panel-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 13px 15px; border-bottom: 1px solid var(--line) }
+.variant-id { display: flex; gap: 8px; align-items: center; white-space: nowrap }
+.swatch { width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex: none }
+[data-variant=B] .swatch, .bar-fill[data-variant=B] { background: var(--b) }
+[data-variant=C] .swatch, .bar-fill[data-variant=C] { background: var(--c) }
+[data-variant=D] .swatch, .bar-fill[data-variant=D] { background: var(--d) }
+.engine { font-size: 11px; text-align: right; color: var(--muted) }
+.metrics { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 16px; margin: 0; padding: 8px 15px 12px }
+.metrics > div { padding: 8px 0 7px; border-bottom: 1px solid #223041; overflow: hidden }
+.metrics dd { margin: 2px 0 0; font: 600 13px/1.4 "IBM Plex Mono", ui-monospace, monospace; font-variant-numeric: tabular-nums }
+.metrics .primary dd { font-size: clamp(18px, 2vw, 24px); letter-spacing: -.065em }
+.positive { color: var(--green) !important } .negative { color: var(--red) !important } .caution { color: var(--amber) !important }
+.missing, .no-data { color: var(--subtle) !important }
+.chart-card { margin-top: 14px }
+.panel-head p { font-size: 12px; margin-top: 3px }
+.chart-frame { position: relative; margin: 8px 12px; height: 298px }
+canvas { display: block; width: 100%; height: 100%; touch-action: pan-y }
+.legend { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 12px; color: var(--muted) }
+.legend span { display: inline-flex; gap: 5px; align-items: center }
+.chart-tip { pointer-events: none; position: absolute; top: 10px; right: 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--inset); padding: 8px 10px; font: 12px/1.6 "IBM Plex Mono", ui-monospace, monospace; white-space: pre; z-index: 1 }
+.rows { padding: 0 13px }
+.rows .empty, .distribution .empty { color: var(--muted); padding: 17px 4px }
+.rows details { border-bottom: 1px solid var(--line) }
+.rows details:last-of-type { border: 0 }
+.rows summary { list-style: none; display: grid; grid-template-columns: minmax(110px, 1.3fr) minmax(66px, 1fr) minmax(45px, .7fr) 12px; gap: 8px; align-items: center; padding: 10px 0; cursor: pointer }
+summary::-webkit-details-marker { display: none }
+.rows summary::after { content: "›"; justify-self: end; color: var(--muted) }
+.rows details[open] summary::after { transform: rotate(90deg) }
+.rows summary span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.rows summary .symbol { font-weight: 660 }
+.rows summary .secondary { color: var(--muted); font-size: 12px }
+.rows summary .money { text-align: right; font: 12px "IBM Plex Mono", ui-monospace, monospace }
+.row-detail { padding: 0 0 12px }
+.row-detail dl { margin: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 6px 12px; padding: 8px; background: var(--inset); border-radius: 5px }
+.row-detail dd { margin: 1px 0 0; font-size: 12px; overflow-wrap: anywhere }
+.row-detail pre { margin: 7px 0 0; max-height: 225px; overflow: auto; font-size: 11px; color: var(--muted); white-space: pre-wrap }
+.warning { padding: 8px 12px; border: 1px solid #5b4830; border-radius: 6px; color: var(--amber); margin-bottom: 12px; background: #251e19 }
+.distribution { padding: 10px 16px; overflow-x: auto }
+.distribution table { width: 100%; border-collapse: collapse; min-width: 440px; font-variant-numeric: tabular-nums }
+.distribution th, .distribution td { text-align: left; padding: 7px 9px; border-bottom: 1px solid var(--line) }
+.distribution th { color: var(--muted); font-weight: 550; font-size: 12px }
+.bar { display: inline-block; vertical-align: middle; width: 42%; max-width: 110px; height: 5px; margin-left: 8px; border-radius: 3px; background: #273443 }
+.bar-fill { display: block; height: 100%; border-radius: inherit }
+footer { margin-top: 20px; display: flex; gap: 12px; justify-content: space-between; color: var(--muted); font-size: 11px }
+@media (max-width: 650px) {
+  main { padding: 23px 14px }
+  .masthead { padding: 0 14px; gap: 10px }
+  .mast-title, .mast-divider { display: none }
+  .page-head { align-items: flex-start; flex-direction: column; gap: 12px }
+  .feed { gap: 9px 16px }
+  .feed > div { min-width: 120px }
+  .tabs { gap: 16px }
+  .chart-frame { height: 237px }
+  .chart-card .panel-head { align-items: flex-start; flex-direction: column }
+}
+
+.cycle-caption { display: block; color: var(--subtle); font-size: 11px }
