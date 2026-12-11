@@ -84,3 +84,31 @@ def test_reader_rejects_mutations(tmp_path):
         with read(Path(tmp_path, "missing.sqlite3")):
             pass
     assert not Path(tmp_path, "missing.sqlite3").exists()
+
+
+def test_checkpointed_wal_fallback_preserves_read_only_access(tmp_path, monkeypatch):
+    path = tmp_path / "checkpointed.sqlite3"
+    db = sqlite3.connect(path)
+    db.execute("PRAGMA journal_mode=WAL")
+    db.execute("CREATE TABLE state (value INTEGER)")
+    db.execute("INSERT INTO state VALUES (1)")
+    db.commit()
+    db.close()
+    assert not Path(str(path) + "-wal").exists()
+    connect = sqlite3.connect
+
+    class NoSidecar(sqlite3.Connection):
+        def execute(self, query, *args):
+            if query == "PRAGMA schema_version":
+                raise sqlite3.OperationalError("unable to open database file")
+            return super().execute(query, *args)
+
+    def simulate_read_only_mount(location, **kwargs):
+        return connect(location, **kwargs, factory=sqlite3.Connection if "immutable=1" in location else NoSidecar)
+
+    monkeypatch.setattr(sqlite3, "connect", simulate_read_only_mount)
+    with read(path) as reader:
+        assert reader.execute("SELECT value FROM state").fetchone()[0] == 1
+        with pytest.raises(sqlite3.OperationalError, match="readonly"):
+            reader.execute("INSERT INTO state VALUES (2)")
+    assert not Path(str(path) + "-wal").exists()

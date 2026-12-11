@@ -1,6 +1,6 @@
 """Read-only, cached projections over the three paper accounts and market journal."""
 from collections import Counter, defaultdict
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 import json
 from pathlib import Path
 import sqlite3
@@ -14,13 +14,38 @@ PATHS = {"B": ("B", "paper-b.sqlite3"), "C": ("runs/C", "mcore-v0962.db"),
 SIGNAL_STATES = ("WAITING_5M_CONFIRMATION", "WAITING_1M_RETEST")
 
 
+def identity(path):
+    stat = path.stat()
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+
 @contextmanager
 def read(path):
-    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1.5)) as db:
+    path = path.resolve()
+    uri = path.as_uri() + "?mode=ro"
+    wal = path.with_name(path.name + "-wal")
+    db = sqlite3.connect(uri, uri=True, timeout=1.5)
+    checkpoint = None
+    try:
+        try:
+            db.execute("PRAGMA schema_version").fetchone()
+        except sqlite3.OperationalError:
+            db.close()
+            # A checkpointed WAL-mode file can lack its shared-memory sidecar.
+            # On the service's read-only mount SQLite cannot create it. Read
+            # the main file only while its identity and no-WAL state are stable.
+            if wal.exists() or not path.is_file():
+                raise
+            checkpoint = identity(path)
+            db = sqlite3.connect(uri + "&immutable=1", uri=True, timeout=1.5)
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA query_only=ON")
         db.execute("BEGIN")
         yield db
+        if checkpoint is not None and (wal.exists() or identity(path) != checkpoint):
+            raise sqlite3.OperationalError("Checkpoint changed during read")
+    finally:
+        db.close()
 
 
 def millisecond():
