@@ -1,0 +1,1114 @@
+<!DOCTYPE html>
+<html lang="en" dir="ltr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>M-CORE | Watchlist Strategy Guide</title>
+<style>
+:root {
+  --bg:#080d17; --panel:#101a2a; --panel2:#0c1422;
+  --line:#23334a; --text:#e7edf7; --muted:#91a0b6;
+  --green:#22c995; --red:#f16d78; --blue:#65a9ff;
+  --gold:#e6bd68; --purple:#b99aff;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);
+ font:14px/1.75 Inter,Arial,Tahoma,sans-serif}
+header{height:62px;border-bottom:1px solid var(--line);
+ display:flex;align-items:center;justify-content:space-between;
+ padding:0 max(20px,calc((100% - 1180px)/2));
+ background:#0b1321;position:sticky;top:0;z-index:5}
+.brand{font-weight:800;letter-spacing:1px;font-size:17px}
+.brand span{color:var(--green)}
+.actions{display:flex;gap:10px;align-items:center}
+button{background:var(--panel);border:1px solid var(--line);
+ color:var(--text);padding:8px 12px;border-radius:8px;
+ cursor:pointer;font-weight:700}
+button:hover{border-color:var(--green);color:var(--green)}
+main{max-width:1180px;margin:30px auto;padding:0 18px 70px}
+.hero{padding:28px;border:1px solid var(--line);border-radius:14px;
+ background:linear-gradient(120deg,#14243a,#0d1727 70%)}
+.eyebrow{color:var(--green);font-size:11px;font-weight:800;letter-spacing:2px}
+h1{font-size:30px;line-height:1.25;margin:8px 0}
+h2{font-size:20px;margin:0 0 14px}
+h3{font-size:15px;margin:0 0 8px;color:#dce8f8}
+p{margin:8px 0;color:#c5d0df}
+.muted{color:var(--muted)}
+.section{margin-top:22px;padding:22px;background:var(--panel);
+ border:1px solid var(--line);border-radius:12px}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.card{background:var(--panel2);border:1px solid var(--line);
+ border-radius:10px;padding:15px;min-width:0}
+.weight{float:right;color:var(--gold);font-weight:800}
+.pill{display:inline-block;padding:2px 8px;border-radius:20px;
+ background:#173c36;color:#69e2b8;font-size:11px;font-weight:800}
+table{width:100%;border-collapse:collapse;margin:12px 0}
+th,td{text-align:left;padding:9px;border-bottom:1px solid var(--line)}
+th{color:var(--muted);font-size:11px;text-transform:uppercase}
+.formula{padding:14px;background:#08111e;border:1px solid #2b405c;
+ border-radius:9px;font-family:ui-monospace,monospace;
+ color:#a9d0ff;overflow-wrap:anywhere;margin:12px 0}
+.diagram{background:#08111e;border:1px solid var(--line);
+ border-radius:10px;padding:14px;margin:12px 0;overflow:hidden}
+.diagram svg{width:100%;height:auto;display:block}
+.note{border-left:3px solid var(--gold);padding:9px 13px;
+ background:#211d16;border-radius:4px;color:#e8d7b1;margin:12px 0}
+.good{color:var(--green)} .bad{color:var(--red)}
+ul{padding-left:22px;color:#c5d0df}
+li{margin:5px 0}
+.lang-fa{display:none}
+.block-fa{display:none}
+.block-ar{display:none}
+
+.block-zh{display:none}
+body.zh .block-en,body.zh .block-fa,body.zh .block-ar{display:none}
+body.zh .block-zh{display:block}
+
+.block-en{display:block}
+body.fa{font-family:'Vazirmatn',Tahoma,Arial,sans-serif}
+body.fa .lang-en{display:none}
+body.fa .lang-fa{display:initial}
+body.fa .block-fa{display:block}
+body.fa .block-en{display:none}
+body.ar .block-en,body.ar .block-fa{display:none}
+body.ar .block-ar{display:block}
+
+body.fa main,body.fa header{direction:rtl}
+body.fa th,body.fa td{text-align:right}
+body.fa ul{padding-right:22px;padding-left:0}
+body.fa .note{border-left:0;border-right:3px solid var(--gold)}
+body.fa .weight{float:left}
+body.fa .formula{direction:ltr;text-align:left}
+footer{text-align:center;color:var(--muted);padding:25px;font-size:12px}
+@media(max-width:700px){
+ main{margin:16px auto;padding:0 12px 40px}
+ .grid{grid-template-columns:1fr}
+ .hero,.section{padding:16px}
+ h1{font-size:24px}
+ header{padding:0 14px}
+}
+
+.language-picker{display:flex;gap:5px;align-items:center;flex-wrap:wrap}
+.language-picker .lang-choice{padding:6px 9px;font-size:11px}
+.language-picker .lang-choice.active{border-color:var(--green);color:var(--green);background:#173c36}
+body.fa,body.ar{font-family:'Vazirmatn','Noto Sans Arabic',Tahoma,sans-serif;direction:rtl}
+body.zh{font-family:'Noto Sans SC',Arial,sans-serif}
+body.tr,body.es{font-family:Inter,Arial,sans-serif}
+body.fa header,body.ar header,body.fa main,body.ar main{direction:rtl}
+body.fa th,body.fa td,body.ar th,body.ar td{text-align:right}
+body.fa ul,body.ar ul{padding-right:22px;padding-left:0}
+body.fa .note,body.ar .note{border-left:0;border-right:3px solid var(--gold)}
+body.fa .weight,body.ar .weight{float:left}
+body.fa .formula,body.ar .formula{direction:ltr;text-align:left}
+\n
+/* Keep guide header layout stable in every language */
+header,header .actions{direction:ltr}
+
+
+.block-tr{display:none}
+body.tr .block-en,body.tr .block-fa,body.tr .block-ar,body.tr .block-zh{display:none}
+body.tr .block-tr{display:block}
+
+
+/* Force header to retain its original LTR layout in RTL languages */
+body.fa header,
+body.ar header {
+  direction: ltr !important;
+}
+body.fa header .brand,
+body.ar header .brand,
+body.fa header .actions,
+body.ar header .actions,
+body.fa header .language-picker,
+body.ar header .language-picker {
+  direction: ltr !important;
+}
+
+
+/* Spanish guide language */
+.block-es{display:none}
+body.es .block-en,
+body.es .block-fa,
+body.es .block-ar,
+body.es .block-zh,
+body.es .block-tr{display:none}
+body.es .block-es{display:block}
+body.es{font-family:Inter,Arial,sans-serif;direction:ltr}
+
+</style>
+
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Noto+Sans+Arabic:wght@400;500;600;700;800&family=Noto+Sans+SC:wght@400;500;600;700;800&family=Vazirmatn:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+
+</head>
+<body>
+<header>
+ <div class="brand">M-<span>CORE</span> <small class="muted">/ STRATEGY GUIDE</small></div>
+ <div class="actions">
+  <div class="language-picker" aria-label="Choose language">
+   <button type="button" class="lang-choice active" data-lang="en">English</button>
+   <button type="button" class="lang-choice" data-lang="fa">فارسی</button>
+   <button type="button" class="lang-choice" data-lang="ar">العربية</button>
+   <button type="button" class="lang-choice" data-lang="zh">中文</button>
+   <button type="button" class="lang-choice" data-lang="tr">Türkçe</button>
+   <button type="button" class="lang-choice" data-lang="es">Español</button>
+  </div>
+  <button onclick="window.close()" aria-label="Close guide">✕</button>
+ </div>
+</header>
+
+<main>
+<div class="hero">
+ <div class="eyebrow">WATCHLIST · SCORING FRAMEWORK · VERSION 0.93</div>
+ <div class="block-en">
+  <h1>How the Watchlist Works</h1>
+  <p>This guide explains how M-CORE evaluates market conditions, calculates independent LONG and SHORT scores, and selects symbols for the Watchlist.</p>
+  <p><span class="pill">SCREENING TOOL</span> The Watchlist identifies potentially interesting market conditions. It is not an entry signal or a trade recommendation.</p>
+ </div>
+ <div class="block-fa">
+  <h1>راهنمای عملکرد واچ‌لیست</h1>
+  <p>در این راهنما می‌بینی M-CORE چگونه شرایط بازار را ارزیابی می‌کند، امتیاز مستقل LONG و SHORT را محاسبه می‌کند و نمادها را برای واچ‌لیست انتخاب می‌کند.</p>
+  <p><span class="pill">ابزار غربالگری</span> واچ‌لیست شرایط بالقوه جذاب بازار را پیدا می‌کند؛ سیگنال ورود یا توصیه‌ی معامله نیست.</p>
+ </div>
+<div class="block-ar" lang="ar" dir="rtl">
+<h2>كيف تعمل قائمة المراقبة</h2>
+<p>يوضح هذا الدليل كيف يقيّم M-CORE ظروف السوق، ويحسب درجات LONG وSHORT بشكل مستقل، ويختار الرموز لقائمة المراقبة.</p>
+<p class="note"><b>أداة فحص السوق:</b> تحدد قائمة المراقبة ظروف السوق التي قد تستحق الاهتمام. وهي ليست إشارة دخول أو توصية تداول.</p>
+</div>
+<div class="block-tr" lang="tr" dir="ltr">
+<h2>Watchlist Nasıl Çalışır?</h2>
+<p>Bu rehber, M-CORE'un piyasa koşullarını nasıl değerlendirdiğini, LONG ve SHORT puanlarını birbirinden bağımsız olarak nasıl hesapladığını ve Watchlist için sembolleri nasıl seçtiğini açıklar.</p>
+<p class="note"><b>Piyasa tarama aracı:</b> Watchlist, dikkat edilmeye değer piyasa koşullarını belirler. Bir giriş sinyali veya işlem tavsiyesi değildir.</p>
+</div>
+<div class="block-es">
+  <h1>Cómo funciona la Watchlist</h1>
+  <p>Esta guía explica cómo M-CORE evalúa las condiciones del mercado, calcula puntuaciones LONG y SHORT independientes y selecciona los símbolos para la Watchlist.</p>
+  <p><span class="pill">HERRAMIENTA DE FILTRADO</span> La Watchlist identifica condiciones de mercado potencialmente interesantes. No es una señal de entrada ni una recomendación de trading.</p>
+ </div>
+<div class="block-zh" lang="zh" dir="ltr">
+<h2>Watchlist 如何运作</h2>
+<p>本指南介绍 M-CORE 如何评估市场状况、分别计算 LONG 和 SHORT 得分，以及如何筛选进入 Watchlist 的交易品种。</p>
+<p class="note"><b>市场筛选工具：</b>Watchlist 用于识别值得关注的市场条件。它不是入场信号，也不是交易建议。</p>
+</div>
+</div>
+
+<!-- OVERVIEW -->
+<section class="section">
+ <div class="block-en">
+  <h2>01 · Evaluation Overview</h2>
+  <p>M-CORE evaluates closed candles across five timeframes: <b>5m, 15m, 1h, 4h and 1d</b>. The data pipeline typically requests up to 200 candles per timeframe.</p>
+  <p>Each criterion contributes evidence independently to LONG and SHORT. Missing data is handled through Coverage rather than being treated as a bearish or bullish observation.</p>
+ </div>
+ <div class="block-fa">
+  <h2>۰۱ · نمای کلی ارزیابی</h2>
+  <p>M-CORE کندل‌های بسته‌شده را در پنج تایم‌فریم <b>۵ دقیقه، ۱۵ دقیقه، ۱ ساعت، ۴ ساعت و روزانه</b> بررسی می‌کند. مسیر دریافت داده معمولاً تا ۲۰۰ کندل از هر تایم‌فریم درخواست می‌کند.</p>
+  <p>هر معیار به‌صورت مستقل برای LONG و SHORT شواهد تولید می‌کند. داده‌ی ناقص از طریق Coverage مدیریت می‌شود و به‌اشتباه صعودی یا نزولی فرض نمی‌شود.</p>
+ </div>
+<div class="block-ar" lang="ar" dir="rtl">
+<h2>نظرة عامة على التقييم</h2>
+<p>يقيّم M-CORE الشموع المغلقة عبر خمسة أطر زمنية: 5m و15m و1h و4h و1d. ويطلب مسار البيانات عادةً ما يصل إلى 200 شمعة لكل إطار زمني.</p>
+<p>يساهم كل معيار بشكل مستقل في أدلة LONG وSHORT. وتُعالج البيانات المفقودة من خلال Coverage، ولا تُعتبر تلقائياً دليلاً صعودياً أو هبوطياً.</p>
+</div>
+<div class="block-tr" lang="tr" dir="ltr">
+<h2>Değerlendirme Genel Bakışı</h2>
+<p>M-CORE, beş zaman dilimindeki kapanmış mumları değerlendirir: 5m, 15m, 1h, 4h ve 1d. Veri akışı genellikle her zaman dilimi için en fazla 200 mum talep eder.</p>
+<p>Her kriter, LONG ve SHORT yönleri için bağımsız kanıt sağlar. Eksik veriler Coverage üzerinden ele alınır ve otomatik olarak yükseliş veya düşüş kanıtı sayılmaz.</p>
+</div>
+<div class="block-es">
+  <h2>01 · Descripción general de la evaluación</h2>
+  <p>M-CORE evalúa velas cerradas en cinco marcos temporales: <b>5m, 15m, 1h, 4h y 1d</b>. El pipeline de datos suele solicitar hasta 200 velas por marco temporal.</p>
+  <p>Cada criterio aporta evidencia de forma independiente a LONG y SHORT. Los datos ausentes se gestionan mediante Coverage, en lugar de considerarse una observación alcista o bajista.</p>
+ </div>
+<div class="block-zh" lang="zh" dir="ltr">
+<h2>评分概览</h2>
+<p>M-CORE 使用五个时间周期的已收盘 K 线进行评估：5m、15m、1h、4h 和 1d。数据流程通常会为每个时间周期请求最多 200 根 K 线。</p>
+<p>每项指标都会独立提供 LONG 和 SHORT 方向的证据。缺失数据通过 Coverage（覆盖率）处理，不会自动被视为看涨或看跌证据。</p>
+</div>
+ <div class="diagram">
+  <svg viewBox="0 0 900 150" role="img" aria-label="Evaluation flow">
+   <g fill="#13243a" stroke="#3a5576">
+    <rect x="5" y="35" width="150" height="75" rx="9"/>
+    <rect x="190" y="35" width="150" height="75" rx="9"/>
+    <rect x="375" y="35" width="150" height="75" rx="9"/>
+    <rect x="560" y="35" width="150" height="75" rx="9"/>
+    <rect x="745" y="35" width="150" height="75" rx="9"/>
+   </g>
+   <g fill="#e7edf7" font-size="15" text-anchor="middle">
+    <text x="80" y="65">Market Data</text><text x="80" y="87" fill="#91a0b6" font-size="11">Closed candles</text>
+    <text x="265" y="65">7 Criteria</text><text x="265" y="87" fill="#91a0b6" font-size="11">Independent checks</text>
+    <text x="450" y="65">Scoring</text><text x="450" y="87" fill="#91a0b6" font-size="11">LONG / SHORT</text>
+    <text x="635" y="65">Coverage</text><text x="635" y="87" fill="#91a0b6" font-size="11">Available weight</text>
+    <text x="820" y="65">Watchlist</text><text x="820" y="87" fill="#91a0b6" font-size="11">Threshold ≥ 65</text>
+   </g>
+   <g stroke="#65a9ff" stroke-width="2" fill="none"><path d="M155 72H190 M340 72H375 M525 72H560 M710 72H745"/></g>
+  </svg>
+ </div>
+ <div class="block-en">
+  <h3>Configured scoring weights</h3>
+  <table><thead><tr><th>Criterion</th><th>Weight</th><th>Role</th></tr></thead><tbody>
+   <tr><td>Multi-Timeframe</td><td>25</td><td>Trend and structure alignment</td></tr>
+   <tr><td>Liquidity</td><td>20</td><td>Liquidity sweep evidence</td></tr>
+   <tr><td>RSI Divergence</td><td>15</td><td>Momentum condition and divergence</td></tr>
+   <tr><td>Volume Profile</td><td>15</td><td>Price location in volume distribution</td></tr>
+   <tr><td>Daily Levels</td><td>10</td><td>Previous-day range levels</td></tr>
+   <tr><td>Premium / Discount</td><td>10</td><td>Position inside dealing range</td></tr>
+   <tr><td>Elliott Wave</td><td>5</td><td>Confirmatory pattern evidence</td></tr>
+   <tr><th>Total</th><th>100</th><th></th></tr>
+  </tbody></table>
+ </div>
+ <div class="block-fa">
+  <h3>وزن معیارهای امتیازدهی</h3>
+  <table><thead><tr><th>معیار</th><th>وزن</th><th>نقش</th></tr></thead><tbody>
+   <tr><td>هم‌جهتی تایم‌فریم‌ها</td><td>۲۵</td><td>هم‌جهتی روند و ساختار</td></tr>
+   <tr><td>نقدینگی</td><td>۲۰</td><td>شواهد جمع‌آوری نقدینگی</td></tr>
+   <tr><td>RSI و واگرایی</td><td>۱۵</td><td>وضعیت مومنتوم و واگرایی</td></tr>
+   <tr><td>حجم معاملاتی</td><td>۱۵</td><td>جایگاه قیمت در توزیع حجم</td></tr>
+   <tr><td>سطوح روزانه</td><td>۱۰</td><td>سطوح محدوده‌ی روز قبل</td></tr>
+   <tr><td>پرمیوم / دیسکانت</td><td>۱۰</td><td>موقعیت قیمت در محدوده معاملاتی</td></tr>
+   <tr><td>امواج الیوت</td><td>۵</td><td>شواهد تأییدی الگو</td></tr>
+   <tr><th>مجموع</th><th>۱۰۰</th><th></th></tr>
+  </tbody></table>
+ </div>
+<div class="block-ar" lang="ar" dir="rtl">
+<h2>أوزان التقييم المعتمدة</h2>
+<table><thead><tr><th>المعيار</th><th>الوزن</th><th>ما الذي يقيسه؟</th></tr></thead><tbody>
+<tr><td>Multi-Timeframe</td><td>25</td><td>توافق الاتجاه وبنية السوق</td></tr>
+<tr><td>Liquidity</td><td>20</td><td>أدلة سحب السيولة</td></tr>
+<tr><td>RSI Divergence</td><td>15</td><td>حالة الزخم والتباعد</td></tr>
+<tr><td>Volume Profile</td><td>15</td><td>موقع السعر ضمن توزيع الحجم</td></tr>
+<tr><td>Daily Levels</td><td>10</td><td>مستويات نطاق اليوم السابق</td></tr>
+<tr><td>Premium / Discount</td><td>10</td><td>موقع السعر داخل النطاق التداولي</td></tr>
+<tr><td>Elliott Wave</td><td>5</td><td>أدلة تأكيد نمط الموجات</td></tr>
+<tr><th>الإجمالي</th><th>100</th><th></th></tr>
+</tbody></table>
+</div>
+<div class="block-tr" lang="tr" dir="ltr">
+<h2>Yapılandırılmış Puanlama Ağırlıkları</h2>
+<table><thead><tr><th>Kriter</th><th>Ağırlık</th><th>Ölçtüğü şey</th></tr></thead><tbody>
+<tr><td>Multi-Timeframe</td><td>25</td><td>Trend uyumu ve piyasa yapısı</td></tr>
+<tr><td>Liquidity</td><td>20</td><td>Likidite süpürme kanıtları</td></tr>
+<tr><td>RSI Divergence</td><td>15</td><td>Momentum durumu ve uyumsuzluk</td></tr>
+<tr><td>Volume Profile</td><td>15</td><td>Fiyatın hacim dağılımındaki konumu</td></tr>
+<tr><td>Daily Levels</td><td>10</td><td>Önceki günün aralık seviyeleri</td></tr>
+<tr><td>Premium / Discount</td><td>10</td><td>Fiyatın işlem aralığındaki konumu</td></tr>
+<tr><td>Elliott Wave</td><td>5</td><td>Dalga formasyonu doğrulama kanıtları</td></tr>
+<tr><th>Toplam</th><th>100</th><th></th></tr>
+</tbody></table>
+</div>
+<div class="block-es">
+  <h3>Pesos de puntuación configurados</h3>
+  <table><thead><tr><th>Criterio</th><th>Peso</th><th>Función</th></tr></thead><tbody>
+   <tr><td>Multi-Timeframe</td><td>25</td><td>Confluencia de tendencia y estructura</td></tr>
+   <tr><td>Liquidez</td><td>20</td><td>Evidencia de barridos de liquidez</td></tr>
+   <tr><td>Divergencia RSI</td><td>15</td><td>Condición del momentum y divergencia</td></tr>
+   <tr><td>Volume Profile</td><td>15</td><td>Ubicación del precio en la distribución del volumen</td></tr>
+   <tr><td>Niveles diarios</td><td>10</td><td>Niveles del rango del día anterior</td></tr>
+   <tr><td>Premium / Discount</td><td>10</td><td>Posición dentro del rango operativo</td></tr>
+   <tr><td>Elliott Wave</td><td>5</td><td>Evidencia de patrones de confirmación</td></tr>
+   <tr><th>Total</th><th>100</th><th></th></tr>
+  </tbody></table>
+ </div>
+<div class="block-zh" lang="zh" dir="ltr">
+<h2>当前配置的评分权重</h2>
+<table><thead><tr><th>指标</th><th>权重</th><th>衡量内容</th></tr></thead><tbody>
+<tr><td>Multi-Timeframe</td><td>25</td><td>趋势一致性与市场结构</td></tr>
+<tr><td>Liquidity</td><td>20</td><td>流动性扫单证据</td></tr>
+<tr><td>RSI Divergence</td><td>15</td><td>动能状态与背离</td></tr>
+<tr><td>Volume Profile</td><td>15</td><td>价格在成交量分布中的位置</td></tr>
+<tr><td>Daily Levels</td><td>10</td><td>前一交易日区间水平</td></tr>
+<tr><td>Premium / Discount</td><td>10</td><td>价格在交易区间中的位置</td></tr>
+<tr><td>Elliott Wave</td><td>5</td><td>波浪形态的确认证据</td></tr>
+<tr><th>总计</th><th>100</th><th></th></tr>
+</tbody></table>
+</div>
+</section>
+
+<!-- MTF -->
+<section class="section">
+ <div class="block-en">
+  <h2>02 · Multi-Timeframe Alignment <span class="weight">25 points</span></h2>
+  <p>MTF combines five directional votes:</p>
+  <ul><li>SMA 50 direction on 1D, 4H and 1H.</li><li>Market structure direction on 1H and 15m.</li></ul>
+  <p>Directional strength is the number of votes supporting a direction divided by the number of available votes. That strength is multiplied by the criterion's effective weight.</p>
+  <p>Each component requires at least 50 candles. Missing components reduce MTF Coverage.</p>
+ </div>
+ <div class="block-fa">
+  <h2>۰۲ · هم‌جهتی تایم‌فریم‌ها <span class="weight">۲۵ امتیاز</span></h2>
+  <p>این معیار از پنج رأی جهت‌دار تشکیل می‌شود:</p>
+  <ul><li>جهت SMA 50 در تایم‌فریم‌های روزانه، ۴ ساعته و ۱ ساعته.</li><li>جهت ساختار بازار در تایم‌فریم‌های ۱ ساعته و ۱۵ دقیقه.</li></ul>
+  <p>قدرت هر جهت برابر است با تعداد رأی‌های موافق آن جهت تقسیم بر تعداد رأی‌های معتبر. این قدرت در وزن مؤثر معیار ضرب می‌شود.</p>
+  <p>هر بخش حداقل به ۵۰ کندل نیاز دارد. نبودن هر بخش، Coverage داخلی این معیار را کاهش می‌دهد.</p>
+ </div>
+<div class="block-ar" lang="ar" dir="rtl">
+<h2>01 · توافق الأطر الزمنية <span class="weight">25 نقطة</span></h2>
+<p>يتكوّن التقييم من خمسة أصوات اتجاهية:</p>
+<ul>
+<li>اتجاه SMA 50 على الأطر الزمنية 1D و4H و1H.</li>
+<li>اتجاه بنية السوق على الإطارين 1H و15m.</li>
+</ul>
+<p>تُحسب القوة بقسمة عدد الأصوات المؤيدة على عدد الأصوات المتاحة، ثم تُضرب في الوزن الفعلي للمعيار.</p>
+<p>يتطلب كل مكوّن 50 شمعة على الأقل. وتؤدي المكونات المفقودة إلى خفض MTF Coverage.</p>
+</div>
+<div class="block-tr" lang="tr" dir="ltr">
+<h2>01 · Çoklu Zaman Dilimi Uyumu <span class="weight">25 puan</span></h2>
+<p>Bu değerlendirme beş trend oyundan oluşur:</p>
+<ul>
+<li>1D, 4H ve 1H zaman dilimlerinde SMA 50 trendi.</li>
+<li>1H ve 15m zaman dilimlerinde piyasa yapısı trendi.</li>
+</ul>
+<p>Güç, ilgili yönü destekleyen oyların sayısının mevcut oyların toplamına bölünmesi ve ardından kriterin etkin ağırlığıyla çarpılmasıyla hesaplanır.</p>
+<p>Her bileşen için en az 50 mum gerekir. Eksik bileşenler MTF Coverage değerini düşürür.</p>
+</div>
+<div class="block-es">
+  <h2>02 · Alineación Multi-Timeframe <span class="weight">25 puntos</span></h2>
+  <p>MTF combina cinco votos direccionales:</p>
+  <ul><li>Dirección de SMA 50 en 1D, 4H y 1H.</li><li>Dirección de la estructura del mercado en 1H y 15m.</li></ul>
+  <p>La fuerza direccional se calcula dividiendo el número de votos que respaldan una dirección entre el número de votos disponibles. Esa fuerza se multiplica por el peso efectivo del criterio.</p>
+  <p>Cada componente requiere al menos 50 velas. Los componentes ausentes reducen el Coverage de MTF.</p>
+ </div>
+<div class="block-zh" lang="zh" dir="ltr">
+<h2>01 · 多时间周期一致性 <span class="weight">25 分</span></h2>
+<p>该指标由五个趋势判断组成：</p>
+<ul>
+<li>1D、4H 和 1H 时间周期上的 SMA 50 趋势。</li>
+<li>1H 和 15m 时间周期上的市场结构趋势。</li>
+</ul>
+<p>计算方式为：支持该方向的判断数量除以可用判断数量，再乘以该指标的有效权重。</p>
+<p>每个组成部分至少需要 50 根 K 线。缺失的组成部分会降低 MTF Coverage。</p>
+</div>
+ <div class="diagram">
+  <svg viewBox="0 0 760 190" role="img" aria-label="Five MTF votes">
+   <g fill="#13243a" stroke="#3a5576">
+    <rect x="12" y="12" width="130" height="55" rx="7"/><rect x="158" y="12" width="130" height="55" rx="7"/>
+    <rect x="304" y="12" width="130" height="55" rx="7"/><rect x="450" y="12" width="130" height="55" rx="7"/>
+    <rect x="596" y="12" width="150" height="55" rx="7"/>
+   </g>
+   <g fill="#e7edf7" font-size="14" text-anchor="middle">
+    <text x="77" y="45">1D SMA50</text><text x="223" y="45">4H SMA50</text>
+    <text x="369" y="45">1H SMA50</text><text x="515" y="45">1H Structure</text>
+    <text x="671" y="45">15m Structure</text>
+   </g>
+   <path d="M77 67V100H380 M223 67V100 M369 67V100 M515 67V100 M671 67V100H380V122" stroke="#65a9ff" stroke-width="2" fill="none"/>
+   <rect x="260" y="122" width="240" height="55" rx="8" fill="#173c36" stroke="#22c995"/>
+   <text x="380" y="145" fill="#e7edf7" font-size="14" text-anchor="middle">Directional Strength</text>
+   <text x="380" y="163" fill="#91a0b6" font-size="11" text-anchor="middle">Supporting votes / available votes</text>
+  </svg>
+ </div>
+</section>
+
+<!-- LIQUIDITY -->
+<section class="section">
+ <div class="block-en">
+  <h2>03 · Liquidity <span class="weight">20 points</span></h2>
+  <p>The engine detects swing highs/lows and equal highs/lows using pivot settings of 3 candles to the left and right by default. Equal-level tolerance is 0.10 × ATR(14), measured at pivot confirmation.</p>
+  <div class="grid">
+   <div class="card"><h3 class="bad">Buy-Side Liquidity Sweep</h3><p>Price trades above a swing high, then the candle closes back below that high. This is treated as bearish evidence and contributes to SHORT.</p></div>
+   <div class="card"><h3 class="good">Sell-Side Liquidity Sweep</h3><p>Price trades below a swing low, then the candle closes back above that low. This is treated as bullish evidence and contributes to LONG.</p></div>
+  </div>
+  <p>Only the latest sweep is considered. Its strength decays with age on 15m candles: <b>max(0, 1 − age / 13)</b>. At age 13 or more, its strength becomes zero. Opposing sweeps on the same latest candle are ambiguous and neutral.</p>
+ </div>
+ <div class="block-fa">
+  <h2>۰۳ · نقدینگی <span class="weight">۲۰ امتیاز</span></h2>
+  <p>موتور سقف‌ها و کف‌های سوئینگ و همچنین سقف‌ها و کف‌های برابر را شناسایی می‌کند. تنظیم پیش‌فرض پیوت، ۳ کندل در چپ و ۳ کندل در راست است. تلورانس سطوح برابر برابر ۰٫۱۰ برابر ATR(14) در زمان تأیید پیوت است.</p>
+  <div class="grid">
+   <div class="card"><h3 class="bad">جمع‌آوری نقدینگی سمت خرید</h3><p>قیمت بالاتر از سقف سوئینگ معامله می‌شود، اما کندل زیر آن سقف بسته می‌شود. این اتفاق شواهد نزولی محسوب شده و به SHORT کمک می‌کند.</p></div>
+   <div class="card"><h3 class="good">جمع‌آوری نقدینگی سمت فروش</h3><p>قیمت پایین‌تر از کف سوئینگ می‌رود، اما کندل بالای آن کف بسته می‌شود. این اتفاق شواهد صعودی محسوب شده و به LONG کمک می‌کند.</p></div>
+  </div>
+  <p>فقط آخرین Sweep بررسی می‌شود. قدرت آن با گذشت زمان در کندل‌های ۱۵ دقیقه کاهش می‌یابد: <b>max(0, 1 − age / 13)</b>. در سن ۱۳ کندل یا بیشتر، قدرت صفر می‌شود. دو Sweep مخالف در یک کندل، مبهم و خنثی محسوب می‌شوند.</p>
+ </div>
+<div class="block-ar" lang="ar" dir="rtl">
+<h2>02 · السيولة <span class="weight">20 نقطة</span></h2>
+<ul>
+<li>يتم تحديد قمم وقيعان Swing ومستويات Equal Highs / Equal Lows باستخدام Pivot، مع 3 شموع على اليسار و3 على اليمين افتراضياً.</li>
+<li>هامش السماح لتساوي المستويات هو 0.10 × ATR(14) عند تأكيد Pivot.</li>
+</ul>
+<p><b>Buy-side Sweep:</b> يتداول السعر فوق قمة Swing ثم تغلق الشمعة أسفلها؛ وهذا دليل هبوطي لصالح SHORT.</p>
+<p><b>Sell-side Sweep:</b> يتداول السعر أسفل قاع Swing ثم تغلق الشمعة فوقه؛ وهذا دليل صعودي لصالح LONG.</p>
+<p>يُستخدم أحدث Sweep فقط. ويتناقص تأثيره مع مرور الوقت وفق شموع 15m: ‏max(0, 1 − age / 13). وعند age ≥ 13 يصبح التأثير صفراً.</p>
+<p class="note">إذا حدث Sweep صعودي وآخر هبوطي في الشمعة الأحدث نفسها، تكون النتيجة ملتبسة ومحايدة.</p>
+</div>
+<div class="block-tr" lang="tr" dir="ltr">
+<h2>02 · Likidite <span class="weight">20 puan</span></h2>
+<ul>
+<li>Swing tepeleri, dipleri ve Equal Highs / Equal Lows seviyeleri Pivot yöntemiyle belirlenir. Varsayılan olarak solda 3, sağda 3 mum kullanılır.</li>
+<li>Pivot onaylandığında eşit seviyeler için tolerans 0.10 × ATR(14) değeridir.</li>
+</ul>
+<p><b>Buy-side Sweep:</b> Fiyat bir Swing tepesinin üzerine çıkar ve ardından mum bu seviyenin altında kapanır. Bu, SHORT yönünü destekleyen düşüş yönlü bir kanıttır.</p>
+<p><b>Sell-side Sweep:</b> Fiyat bir Swing dibinin altına iner ve ardından mum bu seviyenin üzerinde kapanır. Bu, LONG yönünü destekleyen yükseliş yönlü bir kanıttır.</p>
+<p>Yalnızca en son Sweep kullanılır. Etkisi 15m mumları üzerinden zamanla azalır: max(0, 1 − age / 13). age ≥ 13 olduğunda etkisi sıfır olur.</p>
+<p class="note">En güncel mumda hem yükseliş hem de düşüş yönlü Sweep oluşursa sonuç belirsiz kabul edilir ve nötr kalır.</p>
+</div>
+<div class="block-es">
+  <h2>03 · Liquidez <span class="weight">20 puntos</span></h2>
+  <p>El motor detecta máximos y mínimos swing, así como máximos y mínimos iguales, utilizando por defecto una configuración de pivote de 3 velas a la izquierda y 3 a la derecha. La tolerancia entre niveles iguales es de 0.10 × ATR(14), medida en el momento de la confirmación del pivote.</p>
+  <div class="grid">
+   <div class="card"><h3 class="bad">Barrido de liquidez del lado comprador</h3><p>El precio supera un máximo swing y después la vela cierra de nuevo por debajo de ese máximo. Esto se considera evidencia bajista y contribuye a SHORT.</p></div>
+   <div class="card"><h3 class="good">Barrido de liquidez del lado vendedor</h3><p>El precio cae por debajo de un mínimo swing y después la vela cierra de nuevo por encima de ese mínimo. Esto se considera evidencia alcista y contribuye a LONG.</p></div>
+  </div>
+  <p>Solo se considera el barrido más reciente. Su fuerza disminuye con el paso del tiempo en velas de 15m: <b>max(0, 1 − age / 13)</b>. A partir de una antigüedad de 13 velas, su fuerza pasa a cero. Los barridos opuestos en la misma vela más reciente son ambiguos y neutrales.</p>
+ </div>
+<div class="block-zh" lang="zh" dir="ltr">
+<h2>02 · 流动性 <span class="weight">20 分</span></h2>
+<ul>
+<li>使用 Pivot 识别 Swing 高点、Swing 低点以及 Equal Highs / Equal Lows。默认左右两侧各使用 3 根 K 线。</li>
+<li>Pivot 确认时，相等水平的容差为 0.10 × ATR(14)。</li>
+</ul>
+<p><b>Buy-side Sweep：</b>价格先突破 Swing 高点，随后 K 线收盘回到该高点下方。这是支持 SHORT 的看跌证据。</p>
+<p><b>Sell-side Sweep：</b>价格先跌破 Swing 低点，随后 K 线收盘回到该低点上方。这是支持 LONG 的看涨证据。</p>
+<p>系统只使用最近一次 Sweep。其影响会随 15m K 线数量逐渐衰减：max(0, 1 − age / 13)。当 age ≥ 13 时，影响归零。</p>
+<p class="note">如果最新一根 K 线同时出现看涨和看跌 Sweep，结果将被视为不明确并保持中性。</p>
+</div>
+ <div class="diagram">
+  <svg viewBox="0 0 760 230" role="img" aria-label="Liquidity sweep diagram">
+   <path d="M25 65H735" stroke="#f16d78" stroke-dasharray="7 5" stroke-width="2"/>
+   <text x="30" y="52" fill="#f16d78" font-size="13">Swing High / Buy-side liquidity</text>
+   <path d="M40 175 L115 145 L185 155 L255 105 L325 35 L390 120 L465 150 L545 165 L625 190 L710 180" stroke="#65a9ff" stroke-width="3" fill="none"/>
+   <path d="M325 35L325 65" stroke="#f16d78" stroke-width="2" stroke-dasharray="4 3"/>
+   <circle cx="325" cy="35" r="5" fill="#f16d78"/>
+   <text x="345" y="30" fill="#f16d78" font-size="12">Wick above level</text>
+   <text x="420" y="115" fill="#22c995" font-size="12">Close back below</text>
+   <path d="M400 120L385 90" stroke="#22c995" stroke-width="2"/>
+  </svg>
+ </div>
+</section>
+
+<!-- RSI -->
+<section class="section">
+ <div class="block-en">
+  <h2>04 · RSI and Divergence <span class="weight">15 points</span></h2>
+  <p>RSI(14) is evaluated on 5m and 15m:</p>
+  <table><thead><tr><th>RSI value</th><th>LONG strength</th><th>SHORT strength</th></tr></thead><tbody>
+   <tr><td>RSI ≥ 55</td><td class="good">1.0</td><td>0</td></tr>
+   <tr><td>50 &lt; RSI &lt; 55</td><td class="good">0.5</td><td>0</td></tr>
+   <tr><td>45 &lt; RSI ≤ 50</td><td>0</td><td class="bad">0.5</td></tr>
+   <tr><td>RSI ≤ 45</td><td>0</td><td class="bad">1.0</td></tr>
+  </tbody></table>
+  <p>Bullish divergence adds 0.25 to LONG strength; bearish divergence adds 0.25 to SHORT strength. Strength is capped at 1.0. If bullish and bearish divergence are both present, the divergence component is neutral. The 5m and 15m results are averaged.</p>
+  <p class="note">Current implementation note: if only one timeframe is available, the status is PARTIAL, but the adapter does not currently reduce this criterion's Coverage fraction.</p>
+ </div>
+ <div class="block-fa">
+  <h2>۰۴ · RSI و واگرایی <span class="weight">۱۵ امتیاز</span></h2>
+  <p>شاخص RSI با دوره‌ی ۱۴ در تایم‌فریم‌های ۵ و ۱۵ دقیقه بررسی می‌شود:</p>
+  <table><thead><tr><th>مقدار RSI</th><th>قدرت LONG</th><th>قدرت SHORT</th></tr></thead><tbody>
+   <tr><td>RSI ≥ ۵۵</td><td class="good">۱٫۰</td><td>۰</td></tr>
+   <tr><td>۵۰ &lt; RSI &lt; ۵۵</td><td class="good">۰٫۵</td><td>۰</td></tr>
+   <tr><td>۴۵ &lt; RSI ≤ ۵۰</td><td>۰</td><td class="bad">۰٫۵</td></tr>
+   <tr><td>RSI ≤ ۴۵</td><td>۰</td><td class="bad">۱٫۰</td></tr>
+  </tbody></table>
+  <p>واگرایی صعودی ۰٫۲۵ به قدرت LONG و واگرایی نزولی ۰٫۲۵ به قدرت SHORT اضافه می‌کند. قدرت نهایی حداکثر ۱ است. اگر هر دو نوع واگرایی هم‌زمان وجود داشته باشند، بخش واگرایی خنثی می‌شود. نتیجه‌ی ۵ و ۱۵ دقیقه با میانگین ساده ترکیب می‌شود.</p>
+  <p class="note">نکته‌ی نسخه‌ی فعلی: اگر فقط یک تایم‌فریم موجود باشد، وضعیت PARTIAL است؛ اما Adapter فعلی سهم Coverage این معیار را کاهش نمی‌دهد.</p>
+ </div>
+<div class="block-ar" lang="ar" dir="rtl">
+<h2>04 · RSI والتباعد <span class="weight">15 نقطة</span></h2>
+<p>يتم تقييم RSI(14) على الإطارين 5m و15m:</p>
+<table><thead><tr><th>قيمة RSI</th><th>قوة LONG</th><th>قوة SHORT</th></tr></thead><tbody>
+<tr><td>RSI ≥ 55</td><td class="good">1.0</td><td>0</td></tr>
+<tr><td>50 &lt; RSI &lt; 55</td><td class="good">0.5</td><td>0</td></tr>
+<tr><td>45 &lt; RSI ≤ 50</td><td>0</td><td class="bad">0.5</td></tr>
+<tr><td>RSI ≤ 45</td><td>0</td><td class="bad">1.0</td></tr>
+</tbody></table>
+<p>يضيف التباعد الصعودي 0.25 إلى قوة LONG، بينما يضيف التباعد الهبوطي 0.25 إلى قوة SHORT. ولا تتجاوز القوة النهائية 1.0. وإذا ظهر النوعان معاً، يصبح مكوّن التباعد محايداً. ثم يتم حساب متوسط نتيجتي 5m و15m.</p>
+<p class="note">ملاحظة التنفيذ الحالي: إذا توفر إطار زمني واحد فقط، تكون الحالة PARTIAL، لكن Adapter لا يخفض حالياً نسبة Coverage لهذا المعيار.</p>
+</div>
+<div class="block-tr" lang="tr" dir="ltr">
+<h2>04 · RSI ve Uyumsuzluk <span class="weight">15 puan</span></h2>
+<p>RSI(14), 5m ve 15m zaman dilimlerinde değerlendirilir:</p>
+<table><thead><tr><th>RSI değeri</th><th>LONG gücü</th><th>SHORT gücü</th></tr></thead><tbody>
+<tr><td>RSI ≥ 55</td><td class="good">1.0</td><td>0</td></tr>
+<tr><td>50 &lt; RSI &lt; 55</td><td class="good">0.5</td><td>0</td></tr>
+<tr><td>45 &lt; RSI ≤ 50</td><td>0</td><td class="bad">0.5</td></tr>
+<tr><td>RSI ≤ 45</td><td>0</td><td class="bad">1.0</td></tr>
+</tbody></table>
+<p>Yükseliş yönlü uyumsuzluk LONG gücüne 0.25 ekler; düşüş yönlü uyumsuzluk SHORT gücüne 0.25 ekler. Nihai güç 1.0 değerini aşamaz. Her iki uyumsuzluk türü aynı anda görülürse uyumsuzluk bileşeni nötr kalır. Ardından 5m ve 15m sonuçlarının ortalaması alınır.</p>
+<p class="note">Mevcut uygulama notu: Yalnızca bir zaman dilimi mevcutsa durum PARTIAL olur; ancak Adapter şu anda bu kriterin Coverage değerini düşürmez.</p>
+</div>
+<div class="block-es">
+  <h2>04 · RSI y divergencia <span class="weight">15 puntos</span></h2>
+  <p>RSI(14) se evalúa en 5m y 15m:</p>
+  <table><thead><tr><th>Valor RSI</th><th>Fuerza LONG</th><th>Fuerza SHORT</th></tr></thead><tbody>
+   <tr><td>RSI ≥ 55</td><td class="good">1.0</td><td>0</td></tr>
+   <tr><td>50 &lt; RSI &lt; 55</td><td class="good">0.5</td><td>0</td></tr>
+   <tr><td>45 &lt; RSI ≤ 50</td><td>0</td><td class="bad">0.5</td></tr>
+   <tr><td>RSI ≤ 45</td><td>0</td><td class="bad">1.0</td></tr>
+  </tbody></table>
+  <p>La divergencia alcista añade 0.25 a la fuerza LONG; la divergencia bajista añade 0.25 a la fuerza SHORT. La fuerza está limitada a un máximo de 1.0. Si aparecen ambas divergencias, el componente de divergencia es neutral. Los resultados de 5m y 15m se promedian.</p>
+  <p class="note">Nota sobre la implementación actual: si solo hay un marco temporal disponible, el estado es PARTIAL, pero el adaptador actualmente no reduce la fracción de Coverage de este criterio.</p>
+ </div>
+<div class="block-zh" lang="zh" dir="ltr">
+<h2>04 · RSI 与背离 <span class="weight">15 分</span></h2>
+<p>在 5m 和 15m 时间周期上评估 RSI(14)：</p>
+<table><thead><tr><th>RSI 数值</th><th>LONG 强度</th><th>SHORT 强度</th></tr></thead><tbody>
+<tr><td>RSI ≥ 55</td><td class="good">1.0</td><td>0</td></tr>
+<tr><td>50 &lt; RSI &lt; 55</td><td class="good">0.5</td><td>0</td></tr>
+<tr><td>45 &lt; RSI ≤ 50</td><td>0</td><td class="bad">0.5</td></tr>
+<tr><td>RSI ≤ 45</td><td>0</td><td class="bad">1.0</td></tr>
+</tbody></table>
+<p>看涨背离会使 LONG 强度增加 0.25；看跌背离会使 SHORT 强度增加 0.25。最终强度最高不超过 1.0。如果两种背离同时出现，背离部分保持中性。最后对 5m 和 15m 的结果取平均值。</p>
+<p class="note">当前实现说明：如果只有一个时间周期的数据可用，状态会标记为 PARTIAL，但 Adapter 目前不会因此降低该指标的 Coverage。</p>
+</div>
+</section>
+
+<!-- VOLUME PROFILE -->
+<section class="section">
+ <div class="block-en">
+  <h2>05 · Volume Profile <span class="weight">15 points</span></h2>
+  <p>The current implementation estimates a Fixed Range Volume Profile from 15m OHLCV candles using 100 price bins and a 70% Value Area.</p>
+  <ul><li>Quote volume is distributed uniformly across each candle's high-low range.</li><li><b>POC</b>: price bin with the highest estimated volume.</li><li><b>VAH / VAL</b>: upper and lower boundaries of the 70% Value Area.</li><li>Price above VAH gives LONG strength 1; price below VAL gives SHORT strength 1; inside the Value Area is neutral.</li></ul>
+  <p>POC is used to construct the profile but is not itself a direct directional rule.</p>
+  <p class="note">This is an approximation. It is not true trade-level volume-at-price data.</p>
+ </div>
+ <div class="block-fa">
+  <h2>۰۵ · پروفایل حجم <span class="weight">۱۵ امتیاز</span></h2>
+  <p>پیاده‌سازی فعلی، پروفایل حجم محدوده‌ی ثابت را از کندل‌های OHLCV پانزده‌دقیقه‌ای تخمین می‌زند. این محاسبه از ۱۰۰ بازه‌ی قیمتی و Value Area معادل ۷۰٪ استفاده می‌کند.</p>
+  <ul><li>حجم مظنه‌ی هر کندل به‌صورت یکنواخت در محدوده‌ی سقف تا کف آن توزیع می‌شود.</li><li><b>POC</b>: بازه‌ی قیمتی با بیشترین حجم تخمینی.</li><li><b>VAH / VAL</b>: مرز بالایی و پایینی محدوده‌ی ارزش ۷۰ درصدی.</li><li>قیمت بالای VAH قدرت LONG برابر ۱؛ پایین VAL قدرت SHORT برابر ۱؛ داخل Value Area خنثی است.</li></ul>
+  <p>POC برای ساخت پروفایل استفاده می‌شود، اما به‌تنهایی قانون جهت‌دهی مستقیم نیست.</p>
+  <p class="note">این روش تخمینی است و داده‌ی واقعی حجم در سطح تک‌تک معاملات محسوب نمی‌شود.</p>
+ </div>
+<div class="block-ar" lang="ar" dir="rtl">
+<h2>05 · Volume Profile <span class="weight">15 نقطة</span></h2>
+<p>يقدّر التنفيذ الحالي Fixed Range Volume Profile باستخدام شموع OHLCV على إطار 15m، مع 100 نطاق سعري وValue Area بنسبة 70%.</p>
+<ul>
+<li>يتم توزيع Quote Volume بالتساوي على نطاق High-Low لكل شمعة.</li>
+<li><b>POC:</b> النطاق السعري الذي يحتوي على أعلى حجم تداول تقديري.</li>
+<li><b>VAH / VAL:</b> الحد العلوي والحد السفلي لمنطقة القيمة البالغة 70%.</li>
+<li>السعر فوق VAH يمنح LONG قوة 1؛ والسعر أسفل VAL يمنح SHORT قوة 1؛ أما داخل Value Area فالنتيجة محايدة.</li>
+</ul>
+<p>يُستخدم POC في بناء الملف الحجمي، لكنه ليس بحد ذاته قاعدة مباشرة لتحديد الاتجاه.</p>
+<p class="note">هذه طريقة تقديرية وليست بيانات حقيقية للحجم عند مستوى كل صفقة منفردة.</p>
+</div>
+<div class="block-tr" lang="tr" dir="ltr">
+<h2>05 · Volume Profile <span class="weight">15 puan</span></h2>
+<p>Mevcut uygulama, 15m OHLCV mumlarını kullanarak Fixed Range Volume Profile tahmini oluşturur. 100 fiyat aralığı ve %70 Value Area kullanılır.</p>
+<ul>
+<li>Her mumun Quote Volume değeri, High-Low aralığına eşit olarak dağıtılır.</li>
+<li><b>POC:</b> Tahmini işlem hacminin en yüksek olduğu fiyat aralığı.</li>
+<li><b>VAH / VAL:</b> %70 Value Area bölgesinin üst ve alt sınırları.</li>
+<li>Fiyat VAH üzerindeyse LONG gücü 1; VAL altındaysa SHORT gücü 1 olur. Value Area içindeki fiyat nötr sonuç verir.</li>
+</ul>
+<p>POC, hacim profilinin oluşturulmasında kullanılır ancak tek başına doğrudan bir yön belirleme kuralı değildir.</p>
+<p class="note">Bu yöntem tahmini bir hesaplamadır; gerçek işlem bazlı hacim verisi değildir.</p>
+</div>
+<div class="block-es">
+  <h2>05 · Volume Profile <span class="weight">15 puntos</span></h2>
+  <p>La implementación actual estima un Fixed Range Volume Profile a partir de velas OHLCV de 15m, utilizando 100 intervalos de precio y un Value Area del 70%.</p>
+  <ul><li>El volumen cotizado se distribuye uniformemente a lo largo del rango entre el máximo y el mínimo de cada vela.</li><li><b>POC</b>: intervalo de precio con el mayor volumen estimado.</li><li><b>VAH / VAL</b>: límites superior e inferior del Value Area del 70%.</li><li>Un precio por encima de VAH otorga una fuerza LONG de 1; por debajo de VAL otorga una fuerza SHORT de 1; dentro del Value Area es neutral.</li></ul>
+  <p>POC se utiliza para construir el perfil, pero no constituye por sí mismo una regla direccional directa.</p>
+  <p class="note">Se trata de una aproximación. No son datos reales de volumen por precio basados en operaciones individuales.</p>
+ </div>
+<div class="block-zh" lang="zh" dir="ltr">
+<h2>05 · Volume Profile <span class="weight">15 分</span></h2>
+<p>当前实现使用 15m OHLCV K 线估算 Fixed Range Volume Profile，划分为 100 个价格区间，Value Area 设置为 70%。</p>
+<ul>
+<li>每根 K 线的 Quote Volume 会平均分配到其 High-Low 价格范围内。</li>
+<li><b>POC：</b>估算成交量最高的价格区间。</li>
+<li><b>VAH / VAL：</b>70% Value Area 的上边界和下边界。</li>
+<li>价格高于 VAH 时，LONG 强度为 1；价格低于 VAL 时，SHORT 强度为 1；价格位于 Value Area 内时，结果为中性。</li>
+</ul>
+<p>POC 用于构建成交量分布，但它本身并不是直接的方向判断规则。</p>
+<p class="note">这是一种估算方法，并非真实的逐笔成交量数据。</p>
+</div>
+ <div class="diagram">
+  <svg viewBox="0 0 760 250" role="img" aria-label="Volume profile">
+   <path d="M110 20V220" stroke="#91a0b6" stroke-width="1"/>
+   <g fill="#28496b">
+    <rect x="110" y="35" width="90" height="13"/><rect x="110" y="52" width="145" height="13"/>
+    <rect x="110" y="69" width="190" height="13"/><rect x="110" y="86" width="245" height="13"/>
+    <rect x="110" y="103" width="300" height="13"/><rect x="110" y="120" width="225" height="13"/>
+    <rect x="110" y="137" width="180" height="13"/><rect x="110" y="154" width="135" height="13"/>
+    <rect x="110" y="171" width="95" height="13"/>
+   </g>
+   <path d="M90 28H450" stroke="#f16d78" stroke-dasharray="6 4" stroke-width="2"/>
+   <path d="M90 103H450" stroke="#e6bd68" stroke-width="2"/>
+   <path d="M90 185H450" stroke="#22c995" stroke-dasharray="6 4" stroke-width="2"/>
+   <g fill="#e7edf7" font-size="13"><text x="470" y="32" fill="#f16d78">VAH</text><text x="470" y="107" fill="#e6bd68">POC</text><text x="470" y="189" fill="#22c995">VAL</text><text x="480" y="60" fill="#91a0b6" font-size="11">Above VAH → LONG</text><text x="480" y="150" fill="#91a0b6" font-size="11">Inside value → Neutral</text><text x="480" y="210" fill="#91a0b6" font-size="11">Below VAL → SHORT</text></g>
+  </svg>
+ </div>
+</section>
+
+<!-- DAILY LEVELS -->
+<section class="section">
+ <div class="block-en">
+  <h2>06 · Daily Levels <span class="weight">10 points</span></h2>
+  <p>The levels are calculated from the previous daily candle:</p>
+  <ul><li><b>PDH</b>: Previous Day High.</li><li><b>PDL</b>: Previous Day Low.</li><li><b>PDM</b>: midpoint = (PDH + PDL) / 2.</li></ul>
+  <p>Price above PDH gives LONG strength 1. Price below PDL gives SHORT strength 1. Price inside or exactly on the boundaries is neutral.</p>
+  <p>The current function uses the last element supplied in the daily candle array as its reference; the upstream data stage must provide the intended closed candle.</p>
+ </div>
+ <div class="block-fa">
+  <h2>۰۶ · سطوح روزانه <span class="weight">۱۰ امتیاز</span></h2>
+  <p>سطوح از کندل روزانه‌ی قبلی محاسبه می‌شوند:</p>
+  <ul><li><b>PDH</b>: سقف روز قبل.</li><li><b>PDL</b>: کف روز قبل.</li><li><b>PDM</b>: نقطه‌ی میانی = (PDH + PDL) / 2.</li></ul>
+  <p>قیمت بالای PDH قدرت LONG برابر ۱ دارد. قیمت پایین PDL قدرت SHORT برابر ۱ دارد. قیمت داخل محدوده یا دقیقاً روی مرزها خنثی است.</p>
+  <p>تابع فعلی آخرین عضو آرایه‌ی کندل‌های روزانه‌ی دریافتی را مبنای محاسبه قرار می‌دهد؛ بنابراین مرحله‌ی دریافت داده باید کندل بسته‌شده‌ی موردنظر را در اختیار آن بگذارد.</p>
+ </div>
+<div class="block-ar" lang="ar" dir="rtl">
+<h2>06 · المستويات اليومية <span class="weight">10 نقاط</span></h2>
+<p>يتم حساب المستويات اعتماداً على شمعة اليوم السابق:</p>
+<ul>
+<li><b>PDH:</b> أعلى سعر في اليوم السابق.</li>
+<li><b>PDL:</b> أدنى سعر في اليوم السابق.</li>
+<li><b>PDM:</b> نقطة المنتصف = (PDH + PDL) / 2.</li>
+</ul>
+<p>السعر فوق PDH يمنح LONG قوة 1. والسعر أسفل PDL يمنح SHORT قوة 1. أما السعر داخل النطاق أو على حدوده تماماً فالنتيجة محايدة.</p>
+<p>تستخدم الدالة الحالية آخر عنصر في مصفوفة الشموع اليومية المستلمة كمرجع؛ لذلك يجب على مرحلة جلب البيانات توفير الشمعة المغلقة المقصودة.</p>
+</div>
+<div class="block-tr" lang="tr" dir="ltr">
+<h2>06 · Günlük Seviyeler <span class="weight">10 puan</span></h2>
+<p>Seviyeler önceki günün günlük mumu kullanılarak hesaplanır:</p>
+<ul>
+<li><b>PDH:</b> Önceki günün en yüksek fiyatı.</li>
+<li><b>PDL:</b> Önceki günün en düşük fiyatı.</li>
+<li><b>PDM:</b> Orta nokta = (PDH + PDL) / 2.</li>
+</ul>
+<p>Fiyat PDH üzerindeyse LONG gücü 1 olur. PDL altındaysa SHORT gücü 1 olur. Aralığın içinde veya tam sınırında bulunan fiyat nötr sonuç verir.</p>
+<p>Mevcut fonksiyon, alınan günlük mum dizisinin son elemanını referans olarak kullanır. Bu nedenle veri alma aşaması, amaçlanan kapanmış mumu sağlamalıdır.</p>
+</div>
+<div class="block-es">
+  <h2>06 · Niveles diarios <span class="weight">10 puntos</span></h2>
+  <p>Los niveles se calculan a partir de la vela diaria anterior:</p>
+  <ul><li><b>PDH</b>: máximo del día anterior (Previous Day High).</li><li><b>PDL</b>: mínimo del día anterior (Previous Day Low).</li><li><b>PDM</b>: punto medio = (PDH + PDL) / 2.</li></ul>
+  <p>Un precio por encima de PDH otorga una fuerza LONG de 1. Un precio por debajo de PDL otorga una fuerza SHORT de 1. Un precio dentro de los límites o exactamente sobre ellos es neutral.</p>
+  <p>La función actual utiliza como referencia el último elemento proporcionado en el array de velas diarias; la etapa de datos anterior debe proporcionar la vela cerrada prevista.</p>
+ </div>
+<div class="block-zh" lang="zh" dir="ltr">
+<h2>06 · 日线关键水平 <span class="weight">10 分</span></h2>
+<p>这些水平根据前一交易日的日线 K 线计算：</p>
+<ul>
+<li><b>PDH：</b>前一交易日最高价。</li>
+<li><b>PDL：</b>前一交易日最低价。</li>
+<li><b>PDM：</b>区间中点 = (PDH + PDL) / 2。</li>
+</ul>
+<p>价格高于 PDH 时，LONG 强度为 1；价格低于 PDL 时，SHORT 强度为 1。价格位于区间内部或恰好处于边界时，结果为中性。</p>
+<p>当前函数使用收到的日线 K 线数组中的最后一项作为参考。因此，数据获取阶段必须提供预期使用的已收盘 K 线。</p>
+</div>
+ <div class="diagram">
+  <svg viewBox="0 0 760 175" role="img" aria-label="Previous day levels">
+   <path d="M70 35H690" stroke="#f16d78" stroke-width="2"/><path d="M70 88H690" stroke="#e6bd68" stroke-width="2"/><path d="M70 140H690" stroke="#22c995" stroke-width="2"/>
+   <g font-size="14"><text x="15" y="40" fill="#f16d78">PDH</text><text x="15" y="93" fill="#e6bd68">PDM</text><text x="15" y="145" fill="#22c995">PDL</text></g>
+   <path d="M160 120L230 105L300 115L370 70L440 82L510 54L580 28L650 22" stroke="#65a9ff" stroke-width="3" fill="none"/>
+   <text x="475" y="125" fill="#91a0b6" font-size="12">Previous day range</text>
+  </svg>
+ </div>
+</section>
+
+<!-- PREMIUM DISCOUNT -->
+<section class="section">
+ <div class="block-en">
+  <h2>07 · Premium / Discount <span class="weight">10 points</span></h2>
+  <p>The engine finds the latest valid dealing range formed by confirmed swing high and swing low that encloses the current price. Its midpoint divides the range:</p>
+  <ul><li>Below midpoint (Discount) → LONG strength 1.</li><li>Above midpoint (Premium) → SHORT strength 1.</li><li>Exactly at midpoint → neutral.</li><li>No valid active range → missing.</li></ul>
+ </div>
+ <div class="block-fa">
+  <h2>۰۷ · پرمیوم / دیسکانت <span class="weight">۱۰ امتیاز</span></h2>
+  <p>موتور آخرین محدوده‌ی معاملاتی معتبر را پیدا می‌کند؛ محدوده‌ای که از سقف و کف سوئینگ تأییدشده تشکیل شده و قیمت فعلی را در بر می‌گیرد. نقطه‌ی میانی، محدوده را تقسیم می‌کند:</p>
+  <ul><li>پایین‌تر از نقطه‌ی میانی (Discount) ← قدرت LONG برابر ۱.</li><li>بالاتر از نقطه‌ی میانی (Premium) ← قدرت SHORT برابر ۱.</li><li>دقیقاً روی نقطه‌ی میانی ← خنثی.</li><li>نبود محدوده‌ی فعال معتبر ← داده‌ی مفقود.</li></ul>
+ </div>
+<div class="block-ar" lang="ar" dir="rtl">
+<h2>07 · Premium / Discount <span class="weight">10 نقاط</span></h2>
+<p>يحدد المحرك أحدث نطاق تداول صالح يتكوّن من قمة Swing وقاع Swing مؤكدين، ويشترط أن يحتوي النطاق على السعر الحالي. وتقسم نقطة المنتصف هذا النطاق إلى قسمين:</p>
+<ul>
+<li>أسفل نقطة المنتصف (Discount) ← قوة LONG تساوي 1.</li>
+<li>فوق نقطة المنتصف (Premium) ← قوة SHORT تساوي 1.</li>
+<li>عند نقطة المنتصف تماماً ← محايد.</li>
+<li>عدم وجود نطاق نشط صالح ← بيانات مفقودة.</li>
+</ul>
+</div>
+<div class="block-tr" lang="tr" dir="ltr">
+<h2>07 · Premium / Discount <span class="weight">10 puan</span></h2>
+<p>Motor, onaylanmış bir Swing tepesi ve Swing dibinden oluşan en güncel geçerli işlem aralığını belirler. Bu aralığın mevcut fiyatı içermesi gerekir. Orta nokta aralığı ikiye böler:</p>
+<ul>
+<li>Orta noktanın altı (Discount) → LONG gücü 1.</li>
+<li>Orta noktanın üstü (Premium) → SHORT gücü 1.</li>
+<li>Tam orta nokta → Nötr.</li>
+<li>Geçerli aktif aralık yoksa → Veri eksik.</li>
+</ul>
+</div>
+<div class="block-es">
+  <h2>07 · Premium / Discount <span class="weight">10 puntos</span></h2>
+  <p>El motor encuentra el rango operativo válido más reciente, formado por un máximo swing y un mínimo swing confirmados que contienen el precio actual. Su punto medio divide el rango:</p>
+  <ul><li>Por debajo del punto medio (Discount) → fuerza LONG 1.</li><li>Por encima del punto medio (Premium) → fuerza SHORT 1.</li><li>Exactamente en el punto medio → neutral.</li><li>Sin un rango activo válido → dato ausente.</li></ul>
+ </div>
+<div class="block-zh" lang="zh" dir="ltr">
+<h2>07 · Premium / Discount <span class="weight">10 分</span></h2>
+<p>引擎会寻找最近一个有效的交易区间。该区间由已确认的 Swing 高点和 Swing 低点组成，并且必须包含当前价格。区间中点将其分为两个部分：</p>
+<ul>
+<li>价格低于中点（Discount）→ LONG 强度为 1。</li>
+<li>价格高于中点（Premium）→ SHORT 强度为 1。</li>
+<li>价格恰好位于中点 → 中性。</li>
+<li>不存在有效的活动区间 → 数据缺失。</li>
+</ul>
+</div>
+ <div class="diagram">
+  <svg viewBox="0 0 760 180" role="img" aria-label="Premium discount range">
+   <rect x="95" y="18" width="570" height="70" fill="#48232e" opacity=".8"/>
+   <rect x="95" y="88" width="570" height="70" fill="#173c36" opacity=".9"/>
+   <path d="M95 88H665" stroke="#e6bd68" stroke-width="2" stroke-dasharray="7 4"/>
+   <g font-size="17" text-anchor="middle"><text x="380" y="58" fill="#ff9ba4">PREMIUM · SHORT BIAS</text><text x="380" y="130" fill="#69e2b8">DISCOUNT · LONG BIAS</text></g>
+   <text x="680" y="92" fill="#e6bd68" font-size="12">EQ</text>
+   <text x="95" y="13" fill="#91a0b6" font-size="11">Range High</text><text x="95" y="174" fill="#91a0b6" font-size="11">Range Low</text>
+  </svg>
+ </div>
+</section>
+
+<!-- ELLIOTT -->
+<section class="section">
+ <div class="block-en">
+  <h2>08 · Elliott Wave <span class="weight">5 points</span></h2>
+  <p>Elliott Wave is a low-weight confirmation criterion. It is evaluated on 15m and 1h using a five-wave impulse with six alternating pivots.</p>
+  <p>The implementation validates these Fibonacci relationships:</p>
+  <ul><li>Wave 2 retracement of Wave 1: 0.382–0.786.</li><li>Wave 3 extension of Wave 1: 1.0–2.618.</li><li>Wave 4 retracement of Wave 3: 0.236–0.5.</li><li>Wave 5 extension of Wave 1: 0.5–1.618.</li></ul>
+  <p>Confidence is derived from the fit of these four ratios, up to 100. A pattern is considered fresh for up to 12 candles; confidence ≥70 is considered quality. If the structure is invalid, confidence is zero.</p>
+  <p>15m and 1h results are combined. If only one is available, its Coverage fraction is 1/2. An evaluated but invalid pattern is neutral, not missing.</p>
+  <p class="note">Elliott confidence measures pattern fit. It is not the probability of a profitable trade.</p>
+ </div>
+ <div class="block-fa">
+  <h2>۰۸ · امواج الیوت <span class="weight">۵ امتیاز</span></h2>
+  <p>الیوت یک معیار تأییدی با وزن کم است. این معیار در تایم‌فریم‌های ۱۵ دقیقه و ۱ ساعت، با بررسی ساختار ایمپالس پنج‌موجی و شش پیوت متناوب ارزیابی می‌شود.</p>
+  <p>نسبت‌های فیبوناچی بررسی‌شده:</p>
+  <ul><li>اصلاح موج ۲ نسبت به موج ۱: از ۰٫۳۸۲ تا ۰٫۷۸۶.</li><li>امتداد موج ۳ نسبت به موج ۱: از ۱ تا ۲٫۶۱۸.</li><li>اصلاح موج ۴ نسبت به موج ۳: از ۰٫۲۳۶ تا ۰٫۵.</li><li>امتداد موج ۵ نسبت به موج ۱: از ۰٫۵ تا ۱٫۶۱۸.</li></ul>
+  <p>Confidence از میزان انطباق این چهار نسبت به دست می‌آید و حداکثر ۱۰۰ است. الگو تا ۱۲ کندل تازه محسوب می‌شود و Confidence حداقل ۷۰ کیفیت مناسب دارد. اگر ساختار معتبر نباشد، Confidence صفر است.</p>
+  <p>نتایج ۱۵ دقیقه و ۱ ساعت ترکیب می‌شوند. اگر فقط یکی موجود باشد، Coverage آن ۱/۲ است. الگوی بررسی‌شده اما نامعتبر، خنثی است و Missing محسوب نمی‌شود.</p>
+  <p class="note">Confidence الیوت میزان انطباق ساختار با الگو را نشان می‌دهد؛ احتمال سودآوری معامله نیست.</p>
+ </div>
+<div class="block-ar" lang="ar" dir="rtl">
+<h2>08 · موجات Elliott <span class="weight">5 نقاط</span></h2>
+<p>تُستخدم موجات Elliott كمعيار تأكيدي منخفض الوزن. ويتم تقييمها على الإطارين 15m و1h باستخدام موجة اندفاعية من خمس موجات وست نقاط Pivot متناوبة.</p>
+<p>يتحقق التنفيذ من علاقات Fibonacci التالية:</p>
+<ul>
+<li>تصحيح الموجة 2 بالنسبة إلى الموجة 1: من 0.382 إلى 0.786.</li>
+<li>امتداد الموجة 3 بالنسبة إلى الموجة 1: من 1.0 إلى 2.618.</li>
+<li>تصحيح الموجة 4 بالنسبة إلى الموجة 3: من 0.236 إلى 0.5.</li>
+<li>امتداد الموجة 5 بالنسبة إلى الموجة 1: من 0.5 إلى 1.618.</li>
+</ul>
+<p>يُشتق Confidence من مدى تطابق هذه النسب الأربع، وتصل قيمته القصوى إلى 100. ويُعتبر النمط حديثاً لمدة تصل إلى 12 شمعة؛ كما تُعد قيمة Confidence ≥ 70 مؤشراً على جودة النمط. وإذا كان الهيكل غير صالح، تصبح قيمة Confidence صفراً.</p>
+<p>يتم دمج نتيجتي 15m و1h. وإذا توفر إطار واحد فقط، تكون نسبة Coverage الخاصة به 1/2. أما النمط الذي تم تقييمه وتبيّن أنه غير صالح فيُعد محايداً، وليس بيانات مفقودة.</p>
+<p class="note">يقيس Elliott Confidence مدى تطابق النمط، وليس احتمال تحقيق الصفقة للربح.</p>
+</div>
+<div class="block-tr" lang="tr" dir="ltr">
+<h2>08 · Elliott Wave <span class="weight">5 puan</span></h2>
+<p>Elliott Wave, düşük ağırlıklı bir doğrulama kriteri olarak kullanılır. 15m ve 1h zaman dilimlerinde beş dalgalı bir impuls yapısı ve dönüşümlü altı Pivot noktası değerlendirilir.</p>
+<p>Mevcut uygulama aşağıdaki Fibonacci ilişkilerini kontrol eder:</p>
+<ul>
+<li>2. dalganın 1. dalgaya göre düzeltmesi: 0.382 ile 0.786 arası.</li>
+<li>3. dalganın 1. dalgaya göre uzaması: 1.0 ile 2.618 arası.</li>
+<li>4. dalganın 3. dalgaya göre düzeltmesi: 0.236 ile 0.5 arası.</li>
+<li>5. dalganın 1. dalgaya göre uzaması: 0.5 ile 1.618 arası.</li>
+</ul>
+<p>Confidence, bu dört oranın ne ölçüde eşleştiğine göre hesaplanır ve en fazla 100 olabilir. Formasyon en fazla 12 mum boyunca güncel kabul edilir. Confidence ≥ 70, formasyon kalitesinin yüksek olduğunu gösterir. Yapı geçersizse Confidence sıfır olur.</p>
+<p>15m ve 1h sonuçları birleştirilir. Yalnızca bir zaman dilimi mevcutsa Coverage değeri 1/2 olur. Değerlendirilip geçersiz bulunan bir formasyon, eksik veri değil nötr sonuç sayılır.</p>
+<p class="note">Elliott Confidence, formasyonun uyum düzeyini ölçer; işlemin kâr etme olasılığını göstermez.</p>
+</div>
+<div class="block-es">
+  <h2>08 · Elliott Wave <span class="weight">5 puntos</span></h2>
+  <p>Elliott Wave es un criterio de confirmación de bajo peso. Se evalúa en 15m y 1h mediante un impulso de cinco ondas con seis pivotes alternos.</p>
+  <p>La implementación valida las siguientes relaciones de Fibonacci:</p>
+  <ul><li>Retroceso de la onda 2 respecto a la onda 1: 0.382–0.786.</li><li>Extensión de la onda 3 respecto a la onda 1: 1.0–2.618.</li><li>Retroceso de la onda 4 respecto a la onda 3: 0.236–0.5.</li><li>Extensión de la onda 5 respecto a la onda 1: 0.5–1.618.</li></ul>
+  <p>La confianza se obtiene a partir del ajuste de estas cuatro proporciones, con un máximo de 100. Un patrón se considera reciente durante un máximo de 12 velas; una confianza ≥70 se considera de calidad. Si la estructura no es válida, la confianza es cero.</p>
+  <p>Los resultados de 15m y 1h se combinan. Si solo uno está disponible, su fracción de Coverage es 1/2. Un patrón evaluado pero no válido es neutral, no un dato ausente.</p>
+  <p class="note">La confianza de Elliott mide el ajuste del patrón. No representa la probabilidad de obtener una operación rentable.</p>
+ </div>
+<div class="block-zh" lang="zh" dir="ltr">
+<h2>08 · Elliott Wave <span class="weight">5 分</span></h2>
+<p>Elliott Wave 是一个低权重的确认指标。在 15m 和 1h 时间周期上，系统使用五浪推动结构和六个交替出现的 Pivot 点进行评估。</p>
+<p>当前实现检查以下 Fibonacci 关系：</p>
+<ul>
+<li>第 2 浪相对于第 1 浪的回撤：0.382 至 0.786。</li>
+<li>第 3 浪相对于第 1 浪的延伸：1.0 至 2.618。</li>
+<li>第 4 浪相对于第 3 浪的回撤：0.236 至 0.5。</li>
+<li>第 5 浪相对于第 1 浪的延伸：0.5 至 1.618。</li>
+</ul>
+<p>Confidence 根据这四组比例的匹配程度计算，最高为 100。形态在最多 12 根 K 线内被视为近期形态；Confidence ≥ 70 表示形态质量较高。如果结构无效，Confidence 将为零。</p>
+<p>系统会合并 15m 和 1h 的结果。如果只有一个时间周期可用，其 Coverage 为 1/2。已经评估但被判定为无效的形态属于中性结果，而不是数据缺失。</p>
+<p class="note">Elliott Confidence 衡量的是形态匹配程度，并不代表交易盈利的概率。</p>
+</div>
+ <div class="diagram">
+  <svg viewBox="0 0 760 230" role="img" aria-label="Five wave impulse">
+   <path d="M45 190L170 115L245 150L390 45L475 100L650 15" fill="none" stroke="#65a9ff" stroke-width="4"/>
+   <g fill="#e7edf7" font-size="14" text-anchor="middle">
+    <text x="45" y="211">0</text><text x="170" y="100">1</text><text x="245" y="172">2</text>
+    <text x="390" y="30">3</text><text x="475" y="122">4</text><text x="650" y="13">5</text>
+   </g>
+   <g fill="#22c995"><circle cx="170" cy="115" r="5"/><circle cx="390" cy="45" r="5"/><circle cx="650" cy="15" r="5"/></g>
+   <g fill="#f16d78"><circle cx="245" cy="150" r="5"/><circle cx="475" cy="100" r="5"/></g>
+  </svg>
+ </div>
+</section>
+
+<!-- SCORING -->
+<section class="section">
+ <div class="block-en">
+  <h2>09 · Score Calculation and Coverage</h2>
+  <p>Each criterion has a configured weight, a coverage fraction and a directional strength between 0 and 1.</p>
+  <div class="formula">Effective Weight = Configured Weight × Coverage Fraction</div>
+  <div class="formula">Score(direction) = 100 × Σ(Weight × Coverage × Strength(direction)) / Σ(Weight × Coverage)</div>
+  <p>Missing criteria are excluded from both numerator and denominator. Neutral criteria remain in the denominator with zero directional strength. Invalid data causes an error or skip; it is not silently converted to zero.</p>
+  <div class="formula">Overall Coverage = Σ Effective Weights / 100 × 100%</div>
+  <h3>Example: why Coverage matters</h3>
+  <p>If only MTF is available and it is fully bullish, LONG can score 100 while overall Coverage is only 25%. The score describes the direction of available evidence, not how much of the strategy was evaluated.</p>
+  <p class="note">Always read Score and Coverage together. A high score with low Coverage is based on limited evidence.</p>
+ </div>
+ <div class="block-fa">
+  <h2>۰۹ · محاسبه‌ی امتیاز و Coverage</h2>
+  <p>هر معیار دارای وزن تنظیم‌شده، ضریب پوشش و قدرت جهت‌دار بین صفر تا یک است.</p>
+  <div class="formula">Effective Weight = Configured Weight × Coverage Fraction</div>
+  <div class="formula">Score(direction) = 100 × Σ(Weight × Coverage × Strength(direction)) / Σ(Weight × Coverage)</div>
+  <p>معیارهای Missing از صورت و مخرج حذف می‌شوند. معیارهای Neutral در مخرج باقی می‌مانند، اما قدرت جهت‌دار آن‌ها صفر است. داده‌ی نامعتبر باعث خطا یا رد ارزیابی می‌شود و بی‌سروصدا صفر فرض نمی‌شود.</p>
+  <div class="formula">Overall Coverage = Σ Effective Weights / 100 × 100%</div>
+  <h3>مثال: چرا Coverage اهمیت دارد؟</h3>
+  <p>اگر فقط MTF در دسترس باشد و کاملاً صعودی باشد، امتیاز LONG می‌تواند ۱۰۰ شود، در حالی که Coverage کل فقط ۲۵٪ است. امتیاز، جهت شواهد موجود را نشان می‌دهد؛ نه میزان کامل بودن ارزیابی استراتژی.</p>
+  <p class="note">امتیاز و Coverage را همیشه کنار هم بخوان. امتیاز بالا با Coverage پایین بر پایه‌ی شواهد محدود محاسبه شده است.</p>
+ </div>
+<div class="block-ar" lang="ar" dir="rtl">
+<h2>09 · حساب Score وCoverage</h2>
+<p>لكل معيار وزن محدد، ونسبة Coverage، وقوة اتجاهية تتراوح بين 0 و1.</p>
+<div class="formula">Effective Weight = Configured Weight × Coverage Fraction</div>
+<div class="formula">Score(direction) = 100 × Σ(Weight × Coverage × Strength(direction)) / Σ(Weight × Coverage)</div>
+<p>تُستبعد المعايير المفقودة من البسط والمقام. أما المعايير المحايدة فتبقى في المقام مع قوة اتجاهية تساوي صفراً. وتؤدي البيانات غير الصالحة إلى خطأ أو تخطي التقييم، ولا يتم تحويلها بصمت إلى صفر.</p>
+<div class="formula">Overall Coverage = Σ Effective Weights / 100 × 100%</div>
+<h3>مثال: لماذا تُعد Coverage مهمة؟</h3>
+<p>إذا كان MTF وحده متاحاً وكانت نتيجته صعودية بالكامل، فقد تصل LONG إلى 100، بينما لا تتجاوز Coverage الإجمالية 25%. فالنتيجة تعبّر عن اتجاه الأدلة المتاحة، وليس عن نسبة أجزاء الاستراتيجية التي تم تقييمها.</p>
+<p class="note">اقرأ Score وCoverage معاً دائماً. فالنتيجة المرتفعة مع Coverage منخفضة تعتمد على أدلة محدودة.</p>
+</div>
+<div class="block-tr" lang="tr" dir="ltr">
+<h2>09 · Score Hesaplama ve Coverage</h2>
+<p>Her kriterin belirlenmiş bir ağırlığı, Coverage oranı ve 0 ile 1 arasında değişen yönsel gücü vardır.</p>
+<div class="formula">Effective Weight = Configured Weight × Coverage Fraction</div>
+<div class="formula">Score(direction) = 100 × Σ(Weight × Coverage × Strength(direction)) / Σ(Weight × Coverage)</div>
+<p>Eksik kriterler pay ve paydadan çıkarılır. Nötr kriterler ise sıfır yönsel güçle paydada kalır. Geçersiz veriler hata veya değerlendirmeyi atlama sonucunu doğurur; sessizce sıfıra dönüştürülmez.</p>
+<div class="formula">Overall Coverage = Σ Effective Weights / 100 × 100%</div>
+<h3>Örnek: Coverage neden önemlidir?</h3>
+<p>Yalnızca MTF mevcutsa ve sonucu tamamen yükseliş yönündeyse LONG puanı 100'e ulaşabilir; ancak genel Coverage en fazla %25 olur. Puan, değerlendirilen strateji bileşenlerinin oranını değil, mevcut kanıtların yönünü gösterir.</p>
+<p class="note">Score ve Coverage değerlerini daima birlikte okuyun. Düşük Coverage ile yüksek puan, sınırlı kanıta dayanır.</p>
+</div>
+<div class="block-es">
+  <h2>09 · Cálculo de la puntuación y Coverage</h2>
+  <p>Cada criterio tiene un peso configurado, una fracción de Coverage y una fuerza direccional entre 0 y 1.</p>
+  <div class="formula">Peso efectivo = Peso configurado × Fracción de Coverage</div>
+  <div class="formula">Puntuación(dirección) = 100 × Σ(Peso × Coverage × Fuerza(dirección)) / Σ(Peso × Coverage)</div>
+  <p>Los criterios sin datos se excluyen tanto del numerador como del denominador. Los criterios neutrales permanecen en el denominador con una fuerza direccional de cero. Los datos no válidos provocan un error o se omiten; no se convierten silenciosamente en cero.</p>
+  <div class="formula">Coverage total = Σ Pesos efectivos / 100 × 100%</div>
+  <h3>Ejemplo: por qué importa Coverage</h3>
+  <p>Si solo está disponible MTF y es completamente alcista, LONG puede obtener una puntuación de 100 mientras que el Coverage total es de solo 25%. La puntuación describe la dirección de la evidencia disponible, no cuánto de la estrategia se ha evaluado.</p>
+  <p class="note">Lee siempre la puntuación y Coverage conjuntamente. Una puntuación alta con un Coverage bajo se basa en evidencia limitada.</p>
+ </div>
+<div class="block-zh" lang="zh" dir="ltr">
+<h2>09 · Score 计算与 Coverage</h2>
+<p>每项指标都有指定权重、Coverage 比例，以及介于 0 和 1 之间的方向强度。</p>
+<div class="formula">Effective Weight = Configured Weight × Coverage Fraction</div>
+<div class="formula">Score(direction) = 100 × Σ(Weight × Coverage × Strength(direction)) / Σ(Weight × Coverage)</div>
+<p>缺失的指标会从分子和分母中排除。中性指标仍保留在分母中，但其方向强度为零。无效数据会导致错误或跳过评估，不会被静默转换为零。</p>
+<div class="formula">Overall Coverage = Σ Effective Weights / 100 × 100%</div>
+<h3>示例：为什么 Coverage 很重要？</h3>
+<p>如果只有 MTF 可用，而且其结果完全看涨，LONG 得分可能达到 100，但整体 Coverage 最高只有 25%。得分反映的是现有证据的方向，而不是已经完成评估的策略部分所占比例。</p>
+<p class="note">始终同时查看 Score 和 Coverage。高得分但 Coverage 较低，意味着结论依赖的证据有限。</p>
+</div>
+ <div class="diagram">
+  <svg viewBox="0 0 760 170" role="img" aria-label="Score and coverage example">
+   <text x="25" y="30" fill="#e7edf7" font-size="14">LONG Score</text>
+   <rect x="160" y="15" width="500" height="22" rx="5" fill="#1b2a3e"/><rect x="160" y="15" width="500" height="22" rx="5" fill="#22c995"/>
+   <text x="675" y="32" fill="#22c995" font-size="14">100</text>
+   <text x="25" y="80" fill="#e7edf7" font-size="14">Coverage</text>
+   <rect x="160" y="65" width="500" height="22" rx="5" fill="#1b2a3e"/><rect x="160" y="65" width="125" height="22" rx="5" fill="#65a9ff"/>
+   <text x="300" y="82" fill="#65a9ff" font-size="14">25%</text>
+   <text x="160" y="125" fill="#91a0b6" font-size="12">Illustrative case: only the 25-point MTF criterion is available.</text>
+  </svg>
+ </div>
+</section>
+
+<!-- BTC AND FILTER -->
+<section class="section">
+ <div class="block-en">
+  <h2>10 · BTC Market Context</h2>
+  <p>The system evaluates <b>BTC-SWAP-USDT</b> using 1H and 4H SMA50:</p>
+  <ul><li>Both bullish → BULLISH.</li><li>Both bearish → BEARISH.</li><li>Any other combination → MIXED.</li></ul>
+  <p>The configured <b>btc_conflict_penalty is 0</b>. BTC context is informational and does not currently change symbol scores.</p>
+  <h2 style="margin-top:24px">11 · Watchlist Qualification</h2>
+  <p>A symbol qualifies for the main Watchlist when:</p>
+  <div class="formula">Coverage &gt; 0 AND (LONG Score ≥ 65 OR SHORT Score ≥ 65)</div>
+  <p>The direction with the higher score is selected as the best direction. If both scores are equal, LONG is selected by default. Results are sorted by descending best score.</p>
+  <p>Symbol search can show recently evaluated symbols below the threshold. This does not mean they qualify for the main Watchlist.</p>
+ </div>
+ <div class="block-fa">
+  <h2>۱۰ · شرایط کلی بازار BTC</h2>
+  <p>سیستم نماد <b>BTC-SWAP-USDT</b> را با استفاده از SMA50 در تایم‌فریم‌های ۱ و ۴ ساعت بررسی می‌کند:</p>
+  <ul><li>هر دو صعودی باشند ← BULLISH.</li><li>هر دو نزولی باشند ← BEARISH.</li><li>هر ترکیب دیگری ← MIXED.</li></ul>
+  <p>مقدار تنظیم‌شده‌ی <b>btc_conflict_penalty برابر صفر</b> است. بنابراین شرایط BTC صرفاً اطلاعاتی است و در حال حاضر امتیاز نمادها را تغییر نمی‌دهد.</p>
+  <h2 style="margin-top:24px">۱۱ · شرایط ورود به واچ‌لیست</h2>
+  <p>یک نماد زمانی وارد واچ‌لیست اصلی می‌شود که:</p>
+  <div class="formula">Coverage &gt; 0 AND (LONG Score ≥ 65 OR SHORT Score ≥ 65)</div>
+  <p>جهتی که امتیاز بالاتری دارد به‌عنوان جهت برتر انتخاب می‌شود. اگر دو امتیاز برابر باشند، به‌صورت پیش‌فرض LONG انتخاب می‌شود. نتایج بر اساس امتیاز برتر و به‌صورت نزولی مرتب می‌شوند.</p>
+  <p>جست‌وجوی نماد می‌تواند نمادهای ارزیابی‌شده‌ی اخیر را که امتیازشان پایین‌تر از حد نصاب است نیز نشان دهد. این موضوع به معنی واجد شرایط بودن آن‌ها برای واچ‌لیست اصلی نیست.</p>
+ </div>
+<div class="block-ar" lang="ar" dir="rtl">
+<h2>10 · سياق سوق BTC</h2>
+<p>يقيّم النظام الرمز <b>BTC-SWAP-USDT</b> باستخدام SMA50 على الإطارين 1H و4H:</p>
+<ul>
+<li>إذا كان كلاهما صعودياً ← BULLISH.</li>
+<li>إذا كان كلاهما هبوطياً ← BEARISH.</li>
+<li>أي تركيبة أخرى ← MIXED.</li>
+</ul>
+<p>قيمة <b>btc_conflict_penalty تساوي 0</b>. لذلك فإن سياق BTC معلوماتي فقط ولا يغيّر حالياً درجات الرموز.</p>
+<h2 style="margin-top:24px">11 · شروط التأهل لقائمة المراقبة</h2>
+<p>يتأهل الرمز إلى قائمة المراقبة الرئيسية عندما يتحقق الشرط التالي:</p>
+<div class="formula">Coverage &gt; 0 AND (LONG Score ≥ 65 OR SHORT Score ≥ 65)</div>
+<p>يتم اختيار الاتجاه صاحب النتيجة الأعلى باعتباره الاتجاه الأفضل. وإذا تساوت النتيجتان، يتم اختيار LONG افتراضياً. ثم تُرتب النتائج تنازلياً حسب أعلى نتيجة.</p>
+<p>قد يُظهر البحث عن رمز بعض الرموز التي تم تقييمها مؤخراً رغم أن نتائجها أقل من الحد المطلوب. وهذا لا يعني أنها مؤهلة لقائمة المراقبة الرئيسية.</p>
+</div>
+<div class="block-tr" lang="tr" dir="ltr">
+<h2>10 · BTC Piyasa Bağlamı</h2>
+<p>Sistem, <b>BTC-SWAP-USDT</b> sembolünü 1H ve 4H zaman dilimlerindeki SMA50 kullanarak değerlendirir:</p>
+<ul>
+<li>Her iki zaman dilimi de yükseliş yönündeyse → BULLISH.</li>
+<li>Her iki zaman dilimi de düşüş yönündeyse → BEARISH.</li>
+<li>Diğer tüm kombinasyonlar → MIXED.</li>
+</ul>
+<p><b>btc_conflict_penalty değeri 0'dır.</b> Bu nedenle BTC piyasa bağlamı şu anda yalnızca bilgilendirme amaçlıdır ve sembollerin puanlarını değiştirmez.</p>
+<h2 style="margin-top:24px">11 · Watchlist'e Girme Koşulları</h2>
+<p>Bir sembol, aşağıdaki koşul sağlandığında ana Watchlist'e girer:</p>
+<div class="formula">Coverage &gt; 0 AND (LONG Score ≥ 65 OR SHORT Score ≥ 65)</div>
+<p>En yüksek puana sahip yön, tercih edilen yön olarak seçilir. İki puan eşitse varsayılan olarak LONG seçilir. Ardından sonuçlar en yüksek puana göre azalan sırada listelenir.</p>
+<p>Bir sembolü ararken, son değerlendirmesi yapılmış ancak puanı gerekli eşiğin altında kalan bazı semboller de görüntülenebilir. Bu, söz konusu sembollerin ana Watchlist koşullarını karşıladığı anlamına gelmez.</p>
+</div>
+<div class="block-es">
+  <h2>10 · Contexto del mercado BTC</h2>
+  <p>El sistema evalúa <b>BTC-SWAP-USDT</b> utilizando SMA50 en 1H y 4H:</p>
+  <ul><li>Ambas alcistas → BULLISH.</li><li>Ambas bajistas → BEARISH.</li><li>Cualquier otra combinación → MIXED.</li></ul>
+  <p>El valor configurado de <b>btc_conflict_penalty es 0</b>. El contexto de BTC es informativo y actualmente no modifica las puntuaciones de los símbolos.</p>
+  <h2 style="margin-top:24px">11 · Requisitos para entrar en la Watchlist</h2>
+  <p>Un símbolo cumple los requisitos para aparecer en la Watchlist principal cuando:</p>
+  <div class="formula">Coverage &gt; 0 AND (LONG Score ≥ 65 OR SHORT Score ≥ 65)</div>
+  <p>La dirección con la puntuación más alta se selecciona como la mejor dirección. Si ambas puntuaciones son iguales, LONG se selecciona por defecto. Los resultados se ordenan de mayor a menor según la mejor puntuación.</p>
+  <p>La búsqueda de símbolos puede mostrar símbolos evaluados recientemente que estén por debajo del umbral. Esto no significa que cumplan los requisitos para la Watchlist principal.</p>
+ </div>
+<div class="block-zh" lang="zh" dir="ltr">
+<h2>10 · BTC 市场环境</h2>
+<p>系统使用 1H 和 4H 时间周期上的 SMA50 评估交易品种 <b>BTC-SWAP-USDT</b>：</p>
+<ul>
+<li>两个时间周期均看涨 → BULLISH。</li>
+<li>两个时间周期均看跌 → BEARISH。</li>
+<li>其他组合 → MIXED。</li>
+</ul>
+<p><b>btc_conflict_penalty 的值为 0</b>。因此，BTC 市场环境目前仅用于信息参考，不会改变其他交易品种的得分。</p>
+<h2 style="margin-top:24px">11 · Watchlist 入选条件</h2>
+<p>交易品种满足以下条件时，才会进入主 Watchlist：</p>
+<div class="formula">Coverage &gt; 0 AND (LONG Score ≥ 65 OR SHORT Score ≥ 65)</div>
+<p>系统会选择得分较高的方向作为首选方向。如果两个方向得分相同，默认选择 LONG。随后按照较高方向得分从高到低排序。</p>
+<p>搜索某个交易品种时，可能会显示一些最近评估过但得分低于门槛的品种。这并不意味着它们符合主 Watchlist 的入选条件。</p>
+</div>
+</section>
+
+<!-- LIMITATIONS -->
+<section class="section">
+ <div class="block-en">
+  <h2>12 · Scope and Current Limitations</h2>
+  <ul>
+   <li>A Watchlist score is not a probability of winning and does not guarantee a profitable trade.</li>
+   <li>High score can coexist with low Coverage.</li>
+   <li>BTC context currently has zero conflict penalty.</li>
+   <li>When one RSI timeframe is unavailable, current adapter status is PARTIAL but its Coverage fraction is not reduced.</li>
+   <li>Volume Profile is an OHLCV-based estimate, not true trade-level volume-at-price.</li>
+   <li>Elliott confidence is a pattern-fit measure, not a probability forecast.</li>
+   <li>FVG is not automatically detected or scored. It is a manual analysis input.</li>
+   <li>Standalone candle patterns and manual confirmations are not included in the automatic Watchlist score.</li>
+  </ul>
+  <p class="note">The Watchlist is a market-screening layer. A qualifying symbol still requires separate setup analysis and entry confirmation.</p>
+ </div>
+ <div class="block-fa">
+  <h2>۱۲ · محدوده‌ی عملکرد و محدودیت‌های فعلی</h2>
+  <ul>
+   <li>امتیاز واچ‌لیست احتمال برد نیست و سودآوری معامله را تضمین نمی‌کند.</li>
+   <li>امتیاز بالا می‌تواند هم‌زمان با Coverage پایین وجود داشته باشد.</li>
+   <li>جریمه‌ی تعارض با BTC در حال حاضر صفر است.</li>
+   <li>اگر یکی از تایم‌فریم‌های RSI موجود نباشد، وضعیت Adapter برابر PARTIAL می‌شود، اما ضریب Coverage آن در نسخه‌ی فعلی کاهش پیدا نمی‌کند.</li>
+   <li>پروفایل حجم یک تخمین مبتنی بر OHLCV است، نه داده‌ی واقعی حجم در سطح معاملات.</li>
+   <li>Confidence الیوت معیار انطباق الگو است، نه پیش‌بینی احتمال موفقیت.</li>
+   <li>FVG به‌صورت خودکار شناسایی یا امتیازدهی نمی‌شود و ورودی تحلیل دستی است.</li>
+   <li>الگوهای مستقل کندلی و تأییدهای دستی در امتیاز خودکار واچ‌لیست لحاظ نمی‌شوند.</li>
+  </ul>
+  <p class="note">واچ‌لیست لایه‌ی غربالگری بازار است. حتی نماد واجد شرایط نیز به تحلیل جداگانه‌ی Setup و تأیید ورود نیاز دارد.</p>
+ </div>
+<div class="block-ar" lang="ar" dir="rtl">
+<h2>12 · نطاق العمل والقيود الحالية</h2>
+<ul>
+<li>درجة Watchlist ليست احتمالاً للفوز ولا تضمن تحقيق صفقة رابحة.</li>
+<li>قد تتزامن النتيجة المرتفعة مع Coverage منخفضة.</li>
+<li>عقوبة التعارض مع BTC تساوي صفراً حالياً.</li>
+<li>عند عدم توفر أحد إطاري RSI، تصبح حالة Adapter هي PARTIAL، لكن نسبة Coverage لا تنخفض في التنفيذ الحالي.</li>
+<li>Volume Profile تقدير مبني على OHLCV، وليس بيانات حقيقية للحجم على مستوى الصفقات.</li>
+<li>يقيس Elliott Confidence مدى تطابق النمط، وليس توقعاً لاحتمال الربح.</li>
+<li>لا يتم اكتشاف FVG أو منحه درجة تلقائياً؛ بل يُستخدم كمدخل للتحليل اليدوي.</li>
+<li>لا تدخل أنماط الشموع المستقلة والتأكيدات اليدوية ضمن درجة Watchlist الآلية.</li>
+</ul>
+<p class="note">قائمة المراقبة هي طبقة لفحص السوق. وحتى الرمز المؤهل يحتاج إلى تحليل Setup منفصل وتأكيد للدخول.</p>
+</div>
+<div class="block-tr" lang="tr" dir="ltr">
+<h2>12 · Kapsam ve Mevcut Sınırlamalar</h2>
+<ul>
+<li>Watchlist puanı kazanma olasılığı değildir ve kârlı işlem garantisi vermez.</li>
+<li>Yüksek puana düşük Coverage eşlik edebilir.</li>
+<li>BTC çelişki cezası şu anda sıfırdır.</li>
+<li>RSI zaman dilimlerinden yalnızca biri mevcut olduğunda Adapter durumu PARTIAL olur; ancak mevcut uygulamada Coverage düşmez.</li>
+<li>Volume Profile, OHLCV verilerine dayalı bir tahmindir; gerçek işlem bazlı hacim verisi değildir.</li>
+<li>Elliott Confidence, formasyon uyumunu ölçer; kâr olasılığı tahmini değildir.</li>
+<li>FVG otomatik olarak tespit edilmez veya puanlanmaz; manuel analiz girdisi olarak kullanılır.</li>
+<li>Bağımsız mum formasyonları ve manuel teyitler otomatik Watchlist puanına dahil değildir.</li>
+</ul>
+<p class="note">Watchlist bir piyasa tarama katmanıdır. Koşulları karşılayan bir sembol bile ayrı bir Setup analizi ve giriş teyidi gerektirir.</p>
+</div>
+<div class="block-es">
+  <h2>12 · Alcance y limitaciones actuales</h2>
+  <ul>
+   <li>La puntuación de la Watchlist no es una probabilidad de ganar y no garantiza una operación rentable.</li>
+   <li>Una puntuación alta puede coexistir con un Coverage bajo.</li>
+   <li>El contexto de BTC actualmente tiene una penalización por conflicto de cero.</li>
+   <li>Cuando uno de los marcos temporales de RSI no está disponible, el estado actual del adaptador es PARTIAL, pero su fracción de Coverage no se reduce.</li>
+   <li>Volume Profile es una estimación basada en OHLCV, no datos reales de volumen por precio a nivel de operación.</li>
+   <li>La confianza de Elliott mide el ajuste del patrón, no es una previsión probabilística.</li>
+   <li>FVG no se detecta ni se puntúa automáticamente. Es un elemento de análisis manual.</li>
+   <li>Los patrones de velas independientes y las confirmaciones manuales no están incluidos en la puntuación automática de la Watchlist.</li>
+  </ul>
+  <p class="note">La Watchlist es una capa de filtrado del mercado. Un símbolo que cumple los requisitos todavía necesita un análisis independiente de la configuración y una confirmación de entrada.</p>
+ </div>
+<div class="block-zh" lang="zh" dir="ltr">
+<h2>12 · 当前范围与限制</h2>
+<ul>
+<li>Watchlist 得分不是胜率，也不保证交易盈利。</li>
+<li>高得分可能同时伴随较低的 Coverage。</li>
+<li>当前 BTC 冲突惩罚值为零。</li>
+<li>如果 RSI 只有一个时间周期可用，Adapter 状态会变为 PARTIAL，但当前实现不会降低 Coverage。</li>
+<li>Volume Profile 是基于 OHLCV 的估算，并非真实的逐笔成交量数据。</li>
+<li>Elliott Confidence 衡量形态匹配程度，并不是盈利概率预测。</li>
+<li>系统不会自动检测 FVG，也不会为其自动评分；FVG 仅作为人工分析的输入。</li>
+<li>独立的 K 线形态和人工确认不计入自动 Watchlist 得分。</li>
+</ul>
+<p class="note">Watchlist 是市场筛选层。即使某个交易品种符合入选条件，仍然需要单独分析 Setup 并确认入场。</p>
+</div>
+</section>
+<footer>M-CORE · WATCHLIST STRATEGY · VERSION 0.93</footer>
+</main>
+
+<script>
+const languageChoices = document.querySelectorAll(".lang-choice");
+
+function setGuideLanguage(lang) {
+  document.body.classList.remove("fa", "ar", "zh", "tr", "es");
+  if (lang !== "en") document.body.classList.add(lang);
+
+  document.documentElement.lang = lang;
+  const rtl = lang === "fa" || lang === "ar";
+  document.documentElement.dir = rtl ? "rtl" : "ltr";
+
+  languageChoices.forEach(button => {
+    button.classList.toggle("active", button.dataset.lang === lang);
+  });
+}
+
+languageChoices.forEach(button => {
+  button.addEventListener("click", () => setGuideLanguage(button.dataset.lang));
+});
+
+setGuideLanguage("en");
+</script>
+</body>
+</html>
