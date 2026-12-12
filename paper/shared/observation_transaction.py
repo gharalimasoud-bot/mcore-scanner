@@ -22,6 +22,10 @@ class StrategyConnection:
     def total_changes(self):
         return self.connection.total_changes
 
+    @property
+    def in_transaction(self):
+        return self.connection.in_transaction
+
     def commit(self):
         # Lab C publishes its in-process symbol cache at this boundary. Only
         # this worker consumes that cache, and it won't accept another event
