@@ -49,6 +49,18 @@ class ObservationTransaction:
         self.batch_checkpoint = None
         self.db.create_function("execution_mark_ns", 0, time.time_ns)
         self.db.create_function("execution_context_value", 1, lambda index: self.execution_context[index])
+        self.entry_symbols = set()
+        self.db.create_function("remember_waiting_entry", 1, self.entry_symbols.add)
+        if self.db.execute("SELECT 1 FROM sqlite_schema WHERE name='ob_setups'").fetchone():
+            self.refresh_entry_symbols()
+            self.db.executescript("""
+                CREATE TEMP TRIGGER remember_entry_insert AFTER INSERT ON main.ob_setups
+                WHEN NEW.status='WAITING_1M_RETEST'
+                BEGIN SELECT remember_waiting_entry(NEW.symbol); END;
+                CREATE TEMP TRIGGER remember_entry_update AFTER UPDATE OF status,symbol ON main.ob_setups
+                WHEN NEW.status='WAITING_1M_RETEST'
+                BEGIN SELECT remember_waiting_entry(NEW.symbol); END;
+            """)
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS observation_progress (
                 id INTEGER PRIMARY KEY CHECK(id=1), sequence INTEGER NOT NULL,
@@ -98,6 +110,15 @@ class ObservationTransaction:
                 updated_ns INTEGER NOT NULL
             )""")
         self.market_price = None
+
+    def refresh_entry_symbols(self):
+        # The triggers only add candidates. An inner rollback can leave a
+        # false positive, which the original entry SQL filters out, but
+        # cannot cause a pending symbol to be skipped.
+        self.entry_symbols.clear()
+        self.entry_symbols.update(row[0] for row in self.db.execute(
+            "SELECT DISTINCT symbol FROM ob_setups WHERE status='WAITING_1M_RETEST'"
+        ))
 
     @contextmanager
     def connect(self):
@@ -155,9 +176,10 @@ class ObservationTransaction:
     def finish(self, sequence, digest, state, *, commit=True):
         self.active = False
         self.execution_context = (None,) * 6
-        self.db.executemany("INSERT OR REPLACE INTO observation_state VALUES(?,?)", (
-            (key, json.dumps(value, separators=(",", ":"))) for key, value in state.items()
-        ))
+        if state:
+            self.db.executemany("INSERT OR REPLACE INTO observation_state VALUES(?,?)", (
+                (key, json.dumps(value, separators=(",", ":"))) for key, value in state.items()
+            ))
         if self.market_price is not None:
             self.db.execute("""INSERT OR REPLACE INTO main_market_prices
                 VALUES(?,?,?,?,?,?,?,?,?)""", (*self.market_price, time.time_ns()))

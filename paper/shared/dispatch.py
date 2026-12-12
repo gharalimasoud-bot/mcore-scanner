@@ -165,7 +165,8 @@ class Feed:
                         committed = self.journal_commits.get(sequence)
                         journal_stamp = f',"journal_committed_ns":{committed}' if committed is not None else ""
                         more = ',"batch_more":true' if index + 1 < len(batch) else ""
-                        frames.append(f'{{"digest":"{digest}","observation":{payload},"sequence":{sequence}{journal_stamp}{more}}}\n')
+                        mirror = ',"mirror_tail":true' if sequence == self.sequence else ""
+                        frames.append(f'{{"digest":"{digest}","observation":{payload},"sequence":{sequence}{journal_stamp}{more}{mirror}}}\n')
                     process.stdin.write("".join(frames).encode())
                     await asyncio.wait_for(process.stdin.drain(), 180)
                     if await self.receive(process) != {"sequence": sequence, "digest": digest}:

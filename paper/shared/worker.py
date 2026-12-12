@@ -10,7 +10,6 @@ from contextlib import ExitStack, contextmanager, nullcontext
 import sys
 from pathlib import Path
 
-from dispatch import canonical
 from entry_v097 import EntryRules, prepare
 from observation_transaction import ObservationTransaction, read_legacy
 
@@ -107,14 +106,18 @@ async def run(variant, root):
                       "database": str(database.DB_PATH.resolve())}), flush=True)
 
     batch_lock = ExitStack()
+    last_mirror = time.monotonic()
     try:
-        for line in sys.stdin:
+        for line in sys.stdin.buffer:
             started_ns = time.time_ns()
             envelope = json.loads(line)
             if envelope["sequence"] != sequence + 1:
                 raise RuntimeError(f"{variant}: missing or duplicate shared sequence")
             event = envelope["observation"]
-            expected = hashlib.sha256(((digest or "") + canonical(event)).encode()).hexdigest()
+            observation_key = b',"observation":'
+            start = line.index(observation_key) + len(observation_key)
+            end = line.rindex(b',"sequence":')
+            expected = hashlib.sha256((digest or "").encode() + line[start:end]).hexdigest()
             if expected != envelope["digest"]:
                 raise RuntimeError(f"{variant}: invalid observation digest")
             if not transaction.db.in_transaction:
@@ -149,6 +152,7 @@ async def run(variant, root):
                 strategy.initialize_live_cursors(symbols, now)
                 strategy.process_new_5m_bos(symbols, now)
                 entry.advance_5m(now)
+                transaction.refresh_entry_symbols()
                 five_minute_done = time.monotonic_ns()
                 if variant == "lab-c":
                     cutoffs = {symbol: pending[0][1] for symbol, pending in deferred.items()}
@@ -184,7 +188,8 @@ async def run(variant, root):
                     last_ticks[symbol] = (price, timestamp)
                     update_ticker(symbol, last_price=price, event_time_ms=timestamp,
                                   updated_at_ms=event["observed"])
-                entry.tick(symbol, price, timestamp)
+                if symbol in transaction.entry_symbols:
+                    entry.tick(symbol, price, timestamp)
                 if variant == "lab-c":
                     if strategy.execution_symbol_is_relevant(symbol):
                         if symbol in deferred:
@@ -210,7 +215,10 @@ async def run(variant, root):
             if more:
                 continue
             batch_lock.close()
-            mirror(sequence, digest)
+            clock = time.monotonic()
+            if envelope.get("mirror_tail") or clock - last_mirror >= 0.020:
+                mirror(sequence, digest)
+                last_mirror = clock
             print(json.dumps({"sequence": sequence, "digest": digest}), flush=True)
     finally:
         transaction.db.close()
