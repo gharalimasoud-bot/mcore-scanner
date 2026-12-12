@@ -1,6 +1,6 @@
-"""Lossless prefix compaction for a stopped dispatcher or a disposable restore."""
+"""Lossless prefix compaction for the live dispatcher or a disposable restore."""
 import argparse
-from contextlib import closing
+from contextlib import ExitStack, closing
 import fcntl
 import gzip
 import hashlib
@@ -48,56 +48,76 @@ def write_batch(db, boundary):
     compressed = gzip.compress(encoded, compresslevel=4, mtime=0)
     if gzip.decompress(compressed) != encoded:
         raise RuntimeError("Journal archive verification failed")
+    watermarks = {}
+    for _, _, payload, _ in rows:
+        for symbol, interval, timestamp in candle_watermarks(payload):
+            key = symbol, interval
+            watermarks[key] = max(timestamp, watermarks.get(key, 0))
+    # Compression and payload parsing finish before acquiring the writer lock.
+    db.execute("BEGIN IMMEDIATE")
     db.execute("INSERT INTO observation_archive VALUES (?,?,?,?)", (sequence + 1, last, last_digest, compressed))
     db.executemany("""INSERT INTO archived_candle_watermarks VALUES (?,?,?)
         ON CONFLICT(symbol,interval) DO UPDATE SET timestamp=max(timestamp,excluded.timestamp)""",
-        (watermark for _, _, payload, _ in rows for watermark in candle_watermarks(payload)))
+        ((symbol, interval, timestamp) for (symbol, interval), timestamp in watermarks.items()))
     deleted = db.execute("DELETE FROM observations WHERE sequence BETWEEN ? AND ?", (sequence + 1, last))
     if deleted.rowcount != len(rows):
         raise RuntimeError("Compaction lost its source range")
     return len(rows)
 
 
-def compact(journal, accounts, maximum_batches):
-    with journal.with_suffix(".lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        with closing(connect(journal, True)) as db:
-            db.execute("PRAGMA synchronous=FULL")
-            tail = db.execute(f"SELECT {COLUMNS} FROM observations ORDER BY sequence DESC LIMIT 1").fetchone()
-            if not tail or tail[3] != 1:
-                raise RuntimeError("Compaction requires an acknowledged journal tail")
-            for profile in ACCOUNTS:
-                path = accounts / profile / "data" / "feed-progress.sqlite3"
-                with closing(connect(path, False)) as worker:
-                    checkpoint = worker.execute("SELECT sequence,digest FROM progress").fetchone()
-                if checkpoint != tail[:2]:
-                    raise RuntimeError(f"Compaction blocked by {profile} checkpoint: {checkpoint}")
-            warmup = db.execute("""SELECT sequence FROM observations
-                WHERE json_extract(payload,'$.kind')='tick' ORDER BY sequence DESC
-                LIMIT 1 OFFSET ?""", (TICK_WARMUP - 1,)).fetchone()
-            if not warmup:
-                return 0
-            db.executescript("""
-                CREATE TABLE IF NOT EXISTS observation_archive (
-                    first INTEGER PRIMARY KEY,last INTEGER NOT NULL UNIQUE,
-                    digest TEXT NOT NULL,compressed BLOB NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS archived_candle_watermarks (
-                    symbol TEXT NOT NULL,interval TEXT NOT NULL,timestamp INTEGER NOT NULL,
-                    PRIMARY KEY(symbol,interval)
-                );
-            """)
-            total = 0
-            for _ in range(maximum_batches):
-                if shutil.disk_usage(journal.parent).free < 5 * 1024**3:
-                    raise RuntimeError("Compaction would breach the disk reserve")
-                with db:
-                    db.execute("BEGIN IMMEDIATE")
-                    count = write_batch(db, min(warmup[0], tail[0]) - 1)
-                total += count
-                if count < BATCH:
-                    break
-            return total
+def compact(journal, accounts, maximum_batches, *, online=False):
+    with ExitStack() as stack:
+        locks = [journal.with_suffix(".archive.lock")]
+        if not online:
+            locks.insert(0, journal.with_suffix(".lock"))
+        for path in locks:
+            lock = stack.enter_context(path.open("a"))
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        db = stack.enter_context(closing(connect(journal, True)))
+        return compact_prefix(db, journal, accounts, maximum_batches, online)
+
+
+def compact_prefix(db, journal, accounts, maximum_batches, online):
+    db.execute("PRAGMA synchronous=FULL")
+    db.execute("PRAGMA busy_timeout=1000")
+    tail = db.execute(f"SELECT {COLUMNS} FROM observations WHERE acknowledged=1 ORDER BY sequence DESC LIMIT 1").fetchone()
+    if not tail:
+        return 0
+    boundary = tail[0]
+    for profile in ACCOUNTS:
+        path = accounts / profile / "data" / "feed-progress.sqlite3"
+        with closing(connect(path, False)) as worker:
+            worker.execute("PRAGMA busy_timeout=1000")
+            checkpoint = worker.execute("SELECT sequence,digest FROM progress").fetchone()
+        receipt = db.execute("SELECT digest FROM observations WHERE sequence=?", (checkpoint[0],)).fetchone() if checkpoint else None
+        if not checkpoint or receipt != (checkpoint[1],) or (not online and checkpoint != tail[:2]):
+            raise RuntimeError(f"Compaction blocked by {profile} checkpoint: {checkpoint}")
+        boundary = min(boundary, checkpoint[0])
+    warmup = db.execute("""SELECT sequence FROM observations
+        WHERE json_extract(payload,'$.kind')='tick' ORDER BY sequence DESC
+        LIMIT 1 OFFSET ?""", (TICK_WARMUP - 1,)).fetchone()
+    if not warmup:
+        return 0
+    db.executescript("""
+        CREATE TABLE IF NOT EXISTS observation_archive (
+            first INTEGER PRIMARY KEY,last INTEGER NOT NULL UNIQUE,
+            digest TEXT NOT NULL,compressed BLOB NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS archived_candle_watermarks (
+            symbol TEXT NOT NULL,interval TEXT NOT NULL,timestamp INTEGER NOT NULL,
+            PRIMARY KEY(symbol,interval)
+        );
+    """)
+    total = 0
+    for _ in range(maximum_batches):
+        if shutil.disk_usage(journal.parent).free < 5 * 1024**3:
+            raise RuntimeError("Compaction would breach the disk reserve")
+        with db:
+            count = write_batch(db, min(warmup[0], boundary) - 1)
+        total += count
+        if count < BATCH:
+            break
+    return total
 
 
 def replay_rows(db):
@@ -124,5 +144,6 @@ if __name__ == "__main__":
     parser.add_argument("--journal", required=True, type=Path)
     parser.add_argument("--accounts", required=True, type=Path)
     parser.add_argument("--batches", type=int, default=16, choices=range(1, 257), metavar="1..256")
+    parser.add_argument("--online", action="store_true", help="requires the archive-aware producer on disk")
     args = parser.parse_args()
-    print(compact(args.journal, args.accounts, args.batches))
+    print(compact(args.journal, args.accounts, args.batches, online=args.online))

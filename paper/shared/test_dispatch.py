@@ -198,3 +198,23 @@ def test_archive_keeps_audit_history_and_allows_worker_restart(tmp_path, compari
         db.execute("UPDATE observation_archive SET digest='damaged'")
         with pytest.raises(RuntimeError, match="Archive anchor differs"):
             list(journal_archive.replay_rows(db))
+
+
+def test_online_archive_keeps_lagging_checkpoint_and_unacknowledged_tail(tmp_path, comparison, monkeypatch):
+    import fcntl
+    import journal_archive
+
+    monkeypatch.setattr(journal_archive, "TICK_WARMUP", 2)
+    deliver(tmp_path, comparison, [tick(100 + index, NOW + index) for index in range(1, 8)])
+    journal = tmp_path / "market.sqlite3"
+    with sqlite3.connect(journal) as db:
+        digest = db.execute("SELECT digest FROM observations WHERE sequence=3").fetchone()[0]
+        db.execute("UPDATE observations SET acknowledged=0 WHERE sequence=7")
+    with sqlite3.connect(comparison["lab-c"] / "data" / "feed-progress.sqlite3") as db:
+        db.execute("UPDATE progress SET sequence=3,digest=?", (digest,))
+    with journal.with_suffix(".lock").open("a") as live:
+        fcntl.flock(live, fcntl.LOCK_EX)
+        assert journal_archive.compact(journal, tmp_path / "accounts", 1, online=True) == 2
+    with sqlite3.connect(journal) as db:
+        assert db.execute("SELECT MIN(sequence) FROM observations").fetchone() == (3,)
+        assert list(journal_archive.replay_rows(db))[-1][3] == 0
