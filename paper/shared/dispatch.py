@@ -45,6 +45,7 @@ class Feed:
             (self.acknowledged,),
         ))
         self.pending_bytes = sum(size for _, size in self.pending)
+        self.journal_commits = {}
         self.max_lag = max_lag
         self.synchronized = synchronized
         self.processes = {}
@@ -144,7 +145,9 @@ class Feed:
                         raise RuntimeError(f"Missing observation {sequence + 1}")
                     sequence += 1
                     digest, payload = row
-                    line = f'{{"digest":"{digest}","observation":{payload},"sequence":{sequence}}}\n'
+                    committed = self.journal_commits.get(sequence)
+                    journal_stamp = f',"journal_committed_ns":{committed}' if committed is not None else ""
+                    line = f'{{"digest":"{digest}","observation":{payload},"sequence":{sequence}{journal_stamp}}}\n'
                     process.stdin.write(line.encode())
                     await asyncio.wait_for(process.stdin.drain(), 180)
                     if await self.receive(process) != {"sequence": sequence, "digest": digest}:
@@ -166,7 +169,8 @@ class Feed:
                                 (self.acknowledged + 1, through))
             self.acknowledged = through
             while self.pending and self.pending[0][0] <= through:
-                _, size = self.pending.popleft()
+                sequence, size = self.pending.popleft()
+                self.journal_commits.pop(sequence, None)
                 self.pending_bytes -= size
         self.changed.set()
 
@@ -191,6 +195,8 @@ class Feed:
         digest = hashlib.sha256(((self.digest or "") + payload).encode()).hexdigest()
         with self.db:
             self.db.execute("INSERT INTO observations VALUES(?,?,?,0)", (sequence, digest, payload))
+        if "received_ns" in event:
+            self.journal_commits[sequence] = time.time_ns()
         self.sequence, self.digest = sequence, digest
         size = len(payload.encode())
         self.pending.append((sequence, size))

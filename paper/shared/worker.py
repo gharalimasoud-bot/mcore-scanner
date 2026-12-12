@@ -6,7 +6,7 @@ import os
 import sqlite3
 import subprocess
 import time
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext
 import sys
 from pathlib import Path
 
@@ -76,10 +76,14 @@ async def run(variant, root):
         writer = strategy._trade_writer
         strategy._trade_writer = nullcontext
 
+    mirror_db = sqlite3.connect(root / "data" / "feed-progress.sqlite3", timeout=30)
+    mirror_db.execute("PRAGMA journal_mode=WAL")
+    mirror_db.execute("PRAGMA synchronous=FULL")
+
     def mirror(sequence, digest):
         if sequence:
-            with closing(sqlite3.connect(root / "data" / "feed-progress.sqlite3", timeout=30)) as db, db:
-                db.execute("INSERT OR REPLACE INTO progress VALUES(1,?,?)", (sequence, digest))
+            with mirror_db:
+                mirror_db.execute("INSERT OR REPLACE INTO progress VALUES(1,?,?)", (sequence, digest))
 
     if legacy != (sequence, digest):
         mirror(sequence, digest)
@@ -177,6 +181,7 @@ async def run(variant, root):
             mirror(sequence, digest)
             print(json.dumps({"sequence": sequence, "digest": digest}), flush=True)
     finally:
+        mirror_db.close()
         transaction.db.close()
         await engine.close()
 

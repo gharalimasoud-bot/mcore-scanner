@@ -94,7 +94,8 @@ class ObservationTransaction:
             self.db.execute("""CREATE TABLE IF NOT EXISTS main_market_prices (
                 symbol TEXT PRIMARY KEY, price REAL NOT NULL, venue_ms INTEGER NOT NULL,
                 sequence INTEGER NOT NULL, received_ns INTEGER, admission_ns INTEGER,
-                started_ns INTEGER NOT NULL, updated_ns INTEGER NOT NULL
+                journal_committed_ns INTEGER, started_ns INTEGER NOT NULL,
+                updated_ns INTEGER NOT NULL
             )""")
         self.market_price = None
 
@@ -146,7 +147,7 @@ class ObservationTransaction:
             self.market_price = (
                 observation["symbol"], observation["price"], observation["timestamp"],
                 envelope["sequence"], observation.get("received_ns"),
-                observation.get("journal_admission_ns"), started_ns,
+                observation.get("journal_admission_ns"), envelope.get("journal_committed_ns"), started_ns,
             )
 
     def finish(self, sequence, digest, state):
@@ -158,7 +159,7 @@ class ObservationTransaction:
                         (sequence, digest))
         if self.market_price is not None:
             self.db.execute("""INSERT OR REPLACE INTO main_market_prices
-                VALUES(?,?,?,?,?,?,?,?)""", (*self.market_price, time.time_ns()))
+                VALUES(?,?,?,?,?,?,?,?,?)""", (*self.market_price, time.time_ns()))
             self.market_price = None
         self.db.commit()
         committed_ns = time.time_ns()
