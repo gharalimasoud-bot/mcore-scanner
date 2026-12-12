@@ -25,7 +25,7 @@ Nice=10
 IOSchedulingClass=idle
 NoNewPrivileges=yes
 ProtectSystem=strict
-ReadWritePaths=/var/backups/mcore-v097
+ReadWritePaths=/var/backups/mcore-v097 $root
 PrivateTmp=yes
 Environment=PYTHONDONTWRITEBYTECODE=1
 EOF

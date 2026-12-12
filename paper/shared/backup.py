@@ -47,49 +47,63 @@ def copy_databases(root, staging):
             relative = Path("accounts") / profile / "data" / name
             paths[relative] = root / relative
 
-    with closing(connect(journal, False)) as monitor:
-        for _ in range(120):
+    with closing(connect(journal, True)) as gate:
+        for _ in range(600):
             try:
                 with ExitStack() as stack:
-                    sources = {}
-                    for relative, path in paths.items():
-                        db = stack.enter_context(closing(connect(path, False)))
-                        db.execute("BEGIN")
-                        db.execute("SELECT COUNT(*) FROM sqlite_schema").fetchone()
-                        sources[relative] = db
-                    tail = sources[Path("market.sqlite3")].execute(TAIL).fetchone()
-                    if not tail or tail[2] != 1 or monitor.execute(TAIL).fetchone() != tail:
-                        time.sleep(0.1)
-                        continue
-                    if any(db.execute("SELECT sequence,digest FROM progress").fetchone() != tail[:2]
-                           for path, db in sources.items() if path.name == "feed-progress.sqlite3"):
-                        time.sleep(0.1)
-                        continue
-                    for relative, db in sources.items():
-                        target = staging / relative
-                        target.parent.mkdir(parents=True, exist_ok=True)
-                        pages = db.execute("PRAGMA page_count").fetchone()[0]
-                        size = db.execute("PRAGMA page_size").fetchone()[0]
-                        check_space(staging, 2 * pages * size)
-                        started = time.monotonic()
-
-                        def guard(status, remaining, total):
-                            if time.monotonic() - started > 120:
-                                raise TimeoutError(f"Backup deadline exceeded for {relative}")
-                            check_space(staging, remaining * size)
-
-                        with closing(sqlite3.connect(target)) as backup:
-                            db.backup(backup, pages=4096, progress=guard, sleep=0.05)
-                            backup.execute("PRAGMA journal_mode=DELETE").fetchone()
-                        sync(target)
-                    return tail[:2], list(paths)
+                    sources = {relative: stack.enter_context(closing(connect(path, False)))
+                               for relative, path in paths.items()}
+                    # Serialize snapshot acquisition with the dispatcher INSERT.
+                    # Release the write reservation before copying any database.
+                    gate.execute("BEGIN IMMEDIATE")
+                    try:
+                        tail = gate.execute(TAIL).fetchone()
+                        if tail and tail[2] == 1:
+                            for db in sources.values():
+                                db.execute("BEGIN")
+                                db.execute("SELECT COUNT(*) FROM sqlite_schema").fetchone()
+                            for path, db in sources.items():
+                                if path.name == "feed-progress.sqlite3":
+                                    if db.execute("SELECT sequence,digest FROM progress").fetchone() != tail[:2]:
+                                        raise RuntimeError(f"Checkpoint mismatch for {path}")
+                                    # These tiny databases can use rollback journals.
+                                    # Copy and close them before releasing the gate.
+                                    image = stack.enter_context(closing(sqlite3.connect(":memory:")))
+                                    db.backup(image)
+                                    db.close()
+                                    sources[path] = image
+                    finally:
+                        gate.rollback()
+                    if tail and tail[2] == 1:
+                        for path, db in sources.items():
+                            copy_database(db, staging, path)
+                        return tail[:2], list(paths)
             except sqlite3.OperationalError as error:
                 if error.sqlite_errorcode & 255 not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
                     raise
                 if any(staging.iterdir()):
                     raise
-                time.sleep(0.1)
+            time.sleep(0.013)
     raise RuntimeError("Could not pin a common acknowledged checkpoint")
+
+
+def copy_database(db, staging, relative):
+    target = staging / relative
+    target.parent.mkdir(parents=True, exist_ok=True)
+    pages = db.execute("PRAGMA page_count").fetchone()[0]
+    size = db.execute("PRAGMA page_size").fetchone()[0]
+    check_space(staging, 2 * pages * size)
+    started = time.monotonic()
+
+    def guard(status, remaining, total):
+        if time.monotonic() - started > 120:
+            raise TimeoutError(f"Backup deadline exceeded for {relative}")
+        check_space(staging, remaining * size)
+
+    with closing(sqlite3.connect(target)) as backup:
+        db.backup(backup, pages=4096, progress=guard, sleep=0.05)
+        backup.execute("PRAGMA journal_mode=DELETE").fetchone()
+    sync(target)
 
 
 def verify_restore(staging, files, tail):
