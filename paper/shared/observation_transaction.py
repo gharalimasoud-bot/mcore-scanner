@@ -1,6 +1,7 @@
 """One recoverable transaction per paper observation."""
 from contextlib import contextmanager, closing
 import json
+import os
 import sqlite3
 from threading import RLock
 import time
@@ -35,6 +36,7 @@ class StrategyConnection:
 
 class ObservationTransaction:
     def __init__(self, database):
+        self.track_market_prices = os.environ.get("MCORE_PAPER_PROFILE") == "main"
         self.db = sqlite3.connect(database.DB_PATH, timeout=30, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA foreign_keys=ON")
@@ -88,6 +90,13 @@ class ObservationTransaction:
             END;
         """)
         self.active = False
+        if self.track_market_prices:
+            self.db.execute("""CREATE TABLE IF NOT EXISTS main_market_prices (
+                symbol TEXT PRIMARY KEY, price REAL NOT NULL, venue_ms INTEGER NOT NULL,
+                sequence INTEGER NOT NULL, received_ns INTEGER, admission_ns INTEGER,
+                started_ns INTEGER NOT NULL, updated_ns INTEGER NOT NULL
+            )""")
+        self.market_price = None
 
     @contextmanager
     def connect(self):
@@ -133,6 +142,12 @@ class ObservationTransaction:
             observation.get("journal_admission_ns"), started_ns,
         ))
         self.active = True
+        if self.track_market_prices and observation["kind"] == "tick":
+            self.market_price = (
+                observation["symbol"], observation["price"], observation["timestamp"],
+                envelope["sequence"], observation.get("received_ns"),
+                observation.get("journal_admission_ns"), started_ns,
+            )
 
     def finish(self, sequence, digest, state):
         self.active = False
@@ -141,6 +156,10 @@ class ObservationTransaction:
         ))
         self.db.execute("INSERT OR REPLACE INTO observation_progress VALUES(1,?,?)",
                         (sequence, digest))
+        if self.market_price is not None:
+            self.db.execute("""INSERT OR REPLACE INTO main_market_prices
+                VALUES(?,?,?,?,?,?,?,?)""", (*self.market_price, time.time_ns()))
+            self.market_price = None
         self.db.commit()
         committed_ns = time.time_ns()
         # A kill here leaves the actual trade and its timing marks intact.

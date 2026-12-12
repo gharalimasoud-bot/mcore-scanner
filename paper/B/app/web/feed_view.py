@@ -5,6 +5,27 @@ import os
 from pathlib import Path
 import sqlite3
 
+from app.core.database import DB_PATH
+from app.trading.paper_profile import PROFILE
+
+
+def main_market_prices(symbols):
+    if not symbols or PROFILE != "main":
+        return {}
+    uri = DB_PATH.resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True, timeout=0.1)) as db:
+        if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='main_market_prices'").fetchone():
+            return {}
+        marks = db.execute(
+            """SELECT symbol, price, venue_ms, sequence, updated_ns
+               FROM main_market_prices WHERE symbol IN ({})""".format(
+                ",".join("?" for _ in symbols)
+            ), tuple(symbols),
+        )
+        return {symbol: {"price": price, "venue_ms": venue_ms, "sequence": sequence,
+                         "updated_ns": str(updated_ns)}
+                for symbol, price, venue_ms, sequence, updated_ns in marks}
+
 
 def recent_tick(symbol: str, as_of_ms: int):
     journal = os.environ.get("MCORE_PAPER_JOURNAL")

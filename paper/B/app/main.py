@@ -5,7 +5,7 @@ import os
 import time
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse
 
@@ -17,9 +17,10 @@ from app.trading.v093_service import (
     close_v093_trade, list_equity_snapshots,
 )
 from app.watchlist.service import get_watchlist, search_watchlist
-from app.trading.paper_risk import BTC_SYMBOL, btc_intervals, slot_allocation
+from app.trading.paper_risk import BTC_SYMBOL, FEE_RATE, btc_intervals, slot_allocation
+from app.strategy.ob_hybrid import net_pnl
 from app.web.history_export import history_export
-from app.web.feed_view import recent_mark
+from app.web.feed_view import main_market_prices, recent_mark
 
 logger = logging.getLogger("mcore.engine.lifecycle")
 app = FastAPI(title="M-CORE v0.97", version="0.97")
@@ -153,12 +154,23 @@ def v093_setup_history(page: int | None = Query(default=None, ge=1)):
 
 
 @app.get("/api/v093/trades/active")
-def v093_active_trades():
+def v093_active_trades(response: Response):
     trades = list_v093_trades("ACTIVE")
+    response.headers["Cache-Control"] = "no-store"
+    prices = main_market_prices({trade["symbol"] for trade in trades})
+    published_ns = time.time_ns()
     for trade in trades:
         quantity = trade["initial_quantity"]
         trade["remaining_margin_usd"] = trade["margin_usd"] * trade["remaining_quantity"] / quantity if quantity else 0
-    return {"trades": trades}
+        mark = prices.get(trade["symbol"])
+        if mark is not None:
+            mark["age_ms"] = published_ns // 1_000_000 - mark["venue_ms"]
+            trade["market_price"] = mark
+            trade["market_unrealized_pnl"] = net_pnl(
+                trade["entry_price"], mark["price"], trade["direction"],
+                trade["remaining_quantity"], FEE_RATE,
+            )
+    return {"trades": trades, "published_ns": str(published_ns)}
 
 
 @app.get("/api/v093/trades/history")

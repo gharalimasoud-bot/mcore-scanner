@@ -295,7 +295,8 @@ tx = ObservationTransaction(SimpleNamespace(DB_PATH=sys.argv[1]))
 assert tx.initialize(None) == (0, None)
 now = time.time_ns()
 tx.begin({"sequence": 1, "observation": {
-    "kind": "tick", "timestamp": now//1_000_000 - 2,
+    "kind": "tick", "symbol": "BTC-SWAP-USDT", "price": 100,
+    "timestamp": now//1_000_000 - 2,
     "received_ns": now-1_000_000, "journal_admission_ns": now-1000}}, now, (0, None))
 with tx.connect() as db:
     db.execute("INSERT INTO v093_trades VALUES('t',1)")
@@ -305,7 +306,8 @@ if sys.argv[2] == "True":
     tx.finish(1, "digest", {})
 os.kill(os.getpid(), signal.SIGKILL)
 """
-    result = subprocess.run([sys.executable, "-c", script, str(db_path), str(committed)], cwd=HERE)
+    result = subprocess.run([sys.executable, "-c", script, str(db_path), str(committed)], cwd=HERE,
+                            env={**os.environ, "MCORE_PAPER_PROFILE": "main"})
     assert result.returncode == -signal.SIGKILL
     with sqlite3.connect(db_path) as db:
         assert db.execute("SELECT COUNT(*) FROM v093_trades").fetchone()[0] == int(committed)
@@ -314,6 +316,9 @@ os.kill(os.getpid(), signal.SIGKILL)
         )
         events = db.execute("SELECT execution FROM paper_execution_latency ORDER BY id").fetchall()
         assert events == ([("Entry",), ("TP",), ("SL",)] if committed else [])
+        assert db.execute("SELECT symbol,price,sequence FROM main_market_prices").fetchall() == (
+            [("BTC-SWAP-USDT", 100, 1)] if committed else []
+        )
         assert db.execute("SELECT COUNT(*) FROM paper_execution_commits").fetchone()[0] == int(committed)
     assert summarize([None, 2, 5]) == {"samples": 2, "p95": 5, "max": 5}
 
