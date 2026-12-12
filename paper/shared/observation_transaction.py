@@ -1,0 +1,156 @@
+"""One recoverable transaction per paper observation."""
+from contextlib import contextmanager, closing
+import json
+import sqlite3
+from threading import RLock
+import time
+
+
+class StrategyConnection:
+    """Expose strategy operations while reserving commit for the worker."""
+    def __init__(self, connection):
+        self.connection = connection
+        self.executemany = connection.executemany
+
+    def execute(self, sql, parameters=()):
+        if sql.strip().upper() == "BEGIN IMMEDIATE":
+            # The worker already holds the writer reservation.
+            return None
+        return self.connection.execute(sql, parameters)
+
+    @property
+    def total_changes(self):
+        return self.connection.total_changes
+
+    def commit(self):
+        # Lab C publishes its in-process symbol cache at this boundary. Only
+        # this worker consumes that cache, and it won't accept another event
+        # until the outer transaction commits.
+        pass
+
+
+class ObservationTransaction:
+    def __init__(self, database):
+        self.db = sqlite3.connect(database.DB_PATH, timeout=30, check_same_thread=False)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA foreign_keys=ON")
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA synchronous=FULL")
+        self.lock = RLock()
+        self.connection = StrategyConnection(self.db)
+        self.db.create_function("execution_mark_ns", 0, time.time_ns)
+        self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS observation_progress (
+                id INTEGER PRIMARY KEY CHECK(id=1), sequence INTEGER NOT NULL,
+                digest TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS observation_state (
+                key TEXT PRIMARY KEY, value TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS paper_execution_latency (
+                id INTEGER PRIMARY KEY, sequence INTEGER NOT NULL, trade_id TEXT NOT NULL,
+                execution TEXT NOT NULL, strategy_time_ms INTEGER NOT NULL,
+                observation_kind TEXT NOT NULL, decision_mark_ns INTEGER NOT NULL,
+                venue_timestamp_ms INTEGER, received_ns INTEGER,
+                journal_admission_ns INTEGER, worker_started_ns INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS paper_execution_latency_sequence
+                ON paper_execution_latency(sequence);
+            CREATE TABLE IF NOT EXISTS paper_execution_commits (
+                sequence INTEGER PRIMARY KEY, committed_ns INTEGER NOT NULL
+            );
+            CREATE TEMP TABLE execution_context (
+                sequence INTEGER, kind TEXT, venue_ms INTEGER, received_ns INTEGER,
+                journal_ns INTEGER, started_ns INTEGER
+            );
+            CREATE TEMP TRIGGER measure_entry AFTER INSERT ON main.v093_trades
+            BEGIN
+                INSERT INTO paper_execution_latency
+                    SELECT NULL, sequence, NEW.trade_id, 'Entry', NEW.opened_at_ms,
+                        kind, execution_mark_ns(), venue_ms, received_ns, journal_ns, started_ns
+                    FROM execution_context;
+            END;
+            CREATE TEMP TRIGGER measure_exit AFTER INSERT ON main.v093_trade_events
+            WHEN NEW.pnl IS NOT NULL AND NEW.price IS NOT NULL AND
+                (NEW.event_type IN ('STOP_LOSS','EMERGENCY_STOP') OR
+                 NEW.event_type GLOB 'TP[1-8]')
+            BEGIN
+                INSERT INTO paper_execution_latency
+                    SELECT NULL, sequence, NEW.trade_id,
+                        CASE WHEN NEW.event_type GLOB 'TP[1-8]' THEN 'TP' ELSE 'SL' END,
+                        NEW.timestamp_ms, kind, execution_mark_ns(), venue_ms,
+                        received_ns, journal_ns, started_ns
+                    FROM execution_context;
+            END;
+        """)
+        self.active = False
+
+    @contextmanager
+    def connect(self):
+        if not self.active:
+            with self.original_connect() as db:
+                yield db
+            return
+        with self.lock:
+            self.db.execute("SAVEPOINT strategy")
+            try:
+                yield self.connection
+            except BaseException:
+                self.db.execute("ROLLBACK TO strategy")
+                raise
+            finally:
+                self.db.execute("RELEASE strategy")
+
+    def initialize(self, legacy):
+        row = self.db.execute("SELECT sequence,digest FROM observation_progress").fetchone()
+        if row:
+            return tuple(row)
+        if legacy:
+            with self.db:
+                self.db.execute("INSERT INTO observation_progress VALUES(1,?,?)", legacy)
+            return legacy
+        return 0, None
+
+    def state(self):
+        return {key: json.loads(value) for key, value in self.db.execute(
+            "SELECT key,value FROM observation_state"
+        )}
+
+    def begin(self, envelope, started_ns, previous):
+        observation = envelope["observation"]
+        venue = observation.get("timestamp") if observation["kind"] in ("clock", "tick") else None
+        self.db.execute("BEGIN IMMEDIATE")
+        row = self.db.execute("SELECT sequence,digest FROM observation_progress").fetchone()
+        if (tuple(row) if row else (0, None)) != previous:
+            raise RuntimeError("Account checkpoint advanced during worker startup")
+        self.db.execute("DELETE FROM execution_context")
+        self.db.execute("INSERT INTO execution_context VALUES(?,?,?,?,?,?)", (
+            envelope["sequence"], observation["kind"], venue, observation.get("received_ns"),
+            observation.get("journal_admission_ns"), started_ns,
+        ))
+        self.active = True
+
+    def finish(self, sequence, digest, state):
+        self.active = False
+        self.db.executemany("INSERT OR REPLACE INTO observation_state VALUES(?,?)", (
+            (key, json.dumps(value, separators=(",", ":"))) for key, value in state.items()
+        ))
+        self.db.execute("INSERT OR REPLACE INTO observation_progress VALUES(1,?,?)",
+                        (sequence, digest))
+        self.db.commit()
+        committed_ns = time.time_ns()
+        # A kill here leaves the actual trade and its timing marks intact.
+        # Commit completion is NULL in the report when it wasn't observed.
+        if self.db.execute("SELECT 1 FROM paper_execution_latency WHERE sequence=? LIMIT 1",
+                           (sequence,)).fetchone():
+            with self.db:
+                self.db.execute("INSERT INTO paper_execution_commits VALUES(?,?)",
+                                (sequence, committed_ns))
+
+
+def read_legacy(root):
+    path = root / "data" / "feed-progress.sqlite3"
+    with closing(sqlite3.connect(path, timeout=30)) as db, db:
+        db.execute("""CREATE TABLE IF NOT EXISTS progress
+                    (id INTEGER PRIMARY KEY CHECK(id=1), sequence INTEGER NOT NULL, digest TEXT NOT NULL)""")
+        return db.execute("SELECT sequence,digest FROM progress").fetchone()

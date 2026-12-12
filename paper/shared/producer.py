@@ -46,7 +46,7 @@ async def stream(feed, source, duration=None):
             return
         # Backpressure keeps accepted observations in their arrival order.
         # The dispatcher still applies the existing common tick freshness gate.
-        await queue.put(event)
+        await queue.put({"received_ns": time.time_ns(), **event})
 
     async def clock():
         while True:
@@ -79,8 +79,9 @@ async def stream(feed, source, duration=None):
             return
         tick = payload["data"]
         try:
-            event = {"kind": "tick", "symbol": str(tick["s"]), "price": float(tick["c"]),
-                     "timestamp": int(tick["E"]), "observed": time.time_ns() // 1_000_000}
+            received_ns = time.time_ns()
+            event = {"received_ns": received_ns, "kind": "tick", "symbol": str(tick["s"]), "price": float(tick["c"]),
+                     "timestamp": int(tick["E"]), "observed": received_ns // 1_000_000}
         except (ValueError, KeyError, TypeError):
             return
         if not event["symbol"].endswith("-SWAP-USDT"):
@@ -130,7 +131,10 @@ async def stream(feed, source, duration=None):
 
     async def stop_after_drain():
         await stopping.wait()
-        await queue.join()
+        try:
+            await asyncio.wait_for(queue.join(), 15)
+        except TimeoutError:
+            pass
         raise FeedStopped
 
     async def metadata():

@@ -58,23 +58,43 @@ def copy_databases(root, staging):
                     gate.execute("BEGIN IMMEDIATE")
                     try:
                         tail = gate.execute(TAIL).fetchone()
-                        if tail and tail[2] == 1:
+                        independent = gate.execute(
+                            "SELECT 1 FROM sqlite_schema WHERE name='independent_dispatch'"
+                        ).fetchone() and gate.execute("SELECT 1 FROM independent_dispatch").fetchone()
+                        usable = tail and (independent or tail[2] == 1)
+                        if usable:
                             for db in sources.values():
                                 db.execute("BEGIN")
                                 db.execute("SELECT COUNT(*) FROM sqlite_schema").fetchone()
-                            for path, db in sources.items():
-                                if path.name == "feed-progress.sqlite3":
-                                    if db.execute("SELECT sequence,digest FROM progress").fetchone() != tail[:2]:
+                            market = sources[Path("market.sqlite3")]
+                            floor = market.execute(
+                                "SELECT COALESCE(MAX(sequence),0) FROM observations WHERE acknowledged=1"
+                            ).fetchone()[0]
+                            for profile, filename in ACCOUNTS.items():
+                                relative = Path("accounts") / profile / "data"
+                                path = relative / "feed-progress.sqlite3"
+                                legacy = sources[path]
+                                image = stack.enter_context(closing(sqlite3.connect(":memory:")))
+                                if independent:
+                                    checkpoint = sources[relative / filename].execute(
+                                        "SELECT sequence,digest FROM observation_progress"
+                                    ).fetchone()
+                                    validate_checkpoint(market, checkpoint, floor)
+                                    image.execute("""CREATE TABLE progress (
+                                        id INTEGER PRIMARY KEY CHECK(id=1), sequence INTEGER NOT NULL,
+                                        digest TEXT NOT NULL)""")
+                                    if checkpoint:
+                                        image.execute("INSERT INTO progress VALUES(1,?,?)", checkpoint)
+                                    image.commit()
+                                else:
+                                    if legacy.execute("SELECT sequence,digest FROM progress").fetchone() != tail[:2]:
                                         raise RuntimeError(f"Checkpoint mismatch for {path}")
-                                    # These tiny databases can use rollback journals.
-                                    # Copy and close them before releasing the gate.
-                                    image = stack.enter_context(closing(sqlite3.connect(":memory:")))
-                                    db.backup(image)
-                                    db.close()
-                                    sources[path] = image
+                                    legacy.backup(image)
+                                legacy.close()
+                                sources[path] = image
                     finally:
                         gate.rollback()
-                    if tail and tail[2] == 1:
+                    if usable:
                         for path, db in sources.items():
                             copy_database(db, staging, path)
                         return tail[:2], list(paths)
@@ -84,7 +104,7 @@ def copy_databases(root, staging):
                 if any(staging.iterdir()):
                     raise
             time.sleep(0.013)
-    raise RuntimeError("Could not pin a common acknowledged checkpoint")
+    raise RuntimeError("Could not pin a consistent recovery set")
 
 
 def copy_database(db, staging, relative):
@@ -106,6 +126,16 @@ def copy_database(db, staging, relative):
     sync(target)
 
 
+def validate_checkpoint(market, checkpoint, floor):
+    if checkpoint is None and floor == 0:
+        return
+    if checkpoint and checkpoint[0] >= floor and market.execute(
+        "SELECT digest FROM observations WHERE sequence=?", (checkpoint[0],)
+    ).fetchone() == (checkpoint[1],):
+        return
+    raise RuntimeError(f"Invalid restored worker checkpoint {checkpoint}")
+
+
 def verify_restore(staging, files, tail):
     check_space(staging, sum((staging / path).stat().st_size for path in files))
     with tempfile.TemporaryDirectory(prefix=".restore-", dir=staging) as temp:
@@ -116,12 +146,24 @@ def verify_restore(staging, files, tail):
             with closing(connect(restored, False)) as db:
                 if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
                     raise RuntimeError(f"Restore integrity check failed for {path}")
-                if path.name == "market.sqlite3":
-                    if db.execute(TAIL).fetchone() != (*tail, 1):
-                        raise RuntimeError("Restored market checkpoint differs")
-                if path.name == "feed-progress.sqlite3":
-                    if db.execute("SELECT sequence,digest FROM progress").fetchone() != tail:
-                        raise RuntimeError(f"Restored checkpoint differs for {path}")
+        with closing(connect(Path(temp) / "market.sqlite3", False)) as market:
+            if market.execute(TAIL).fetchone()[:2] != tail:
+                raise RuntimeError("Restored market checkpoint differs")
+            floor = market.execute(
+                "SELECT COALESCE(MAX(sequence),0) FROM observations WHERE acknowledged=1"
+            ).fetchone()[0]
+            for profile, filename in ACCOUNTS.items():
+                root = Path(temp) / "accounts" / profile / "data"
+                with closing(connect(root / "feed-progress.sqlite3", False)) as mirror:
+                    checkpoint = mirror.execute("SELECT sequence,digest FROM progress").fetchone()
+                validate_checkpoint(market, checkpoint, floor)
+                with closing(connect(root / filename, False)) as account:
+                    if account.execute(
+                        "SELECT 1 FROM sqlite_schema WHERE name='observation_progress'"
+                    ).fetchone() and account.execute(
+                        "SELECT sequence,digest FROM observation_progress"
+                    ).fetchone() != checkpoint:
+                        raise RuntimeError(f"Restored checkpoint differs for {profile}")
 
 
 def run(root, destination):

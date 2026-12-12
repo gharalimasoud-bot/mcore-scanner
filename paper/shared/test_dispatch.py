@@ -75,8 +75,10 @@ def test_paper_engines_receive_same_order_and_resume_with_independent_databases(
         assert actual == digest and acknowledged == 1
 
 
-def test_checkpoint_mismatch_refuses_new_observations(tmp_path, comparison):
+def test_legacy_checkpoint_mismatch_refuses_migration(tmp_path, comparison):
     deliver(tmp_path, comparison, [tick(101, NOW + 1)])
+    with sqlite3.connect(tmp_path / "market.sqlite3") as db:
+        db.execute("DELETE FROM independent_dispatch")
     with sqlite3.connect(comparison["lab-c"] / "data" / "feed-progress.sqlite3") as db:
         db.execute("DELETE FROM progress")
     result = deliver(tmp_path, comparison, [tick(103, NOW + 2)], check=False)
@@ -218,3 +220,99 @@ def test_online_archive_keeps_lagging_checkpoint_and_unacknowledged_tail(tmp_pat
     with sqlite3.connect(journal) as db:
         assert db.execute("SELECT MIN(sequence) FROM observations").fetchone() == (3,)
         assert list(journal_archive.replay_rows(db))[-1][3] == 0
+
+
+def test_stalled_lab_load_crash_restore_and_synchronized_rollback(tmp_path, comparison, monkeypatch):
+    import asyncio
+    import signal
+    import time
+
+    import backup
+    import journal_archive
+    from dispatch import Feed
+
+    journal = tmp_path / "market.sqlite3"
+    accounts = tmp_path / "accounts"
+    monkeypatch.setattr(journal_archive, "TICK_WARMUP", 2)
+    monkeypatch.setattr(backup, "check_space", lambda *_: None)
+
+    async def verify():
+        feed = Feed(journal, max_lag=4096)
+        try:
+            await feed.start(comparison)
+            await feed.publish(tick(100, NOW))
+            await asyncio.wait_for(feed.drain(), 10)
+            lab = feed.processes["lab-c"]
+            os.kill(lab.pid, signal.SIGSTOP)
+            deadline = time.monotonic() + 1
+            index = 0
+            while index < 4096 and (index < 3000 or time.monotonic() < deadline):
+                index += 1
+                await feed.publish({**tick(100, NOW + index), "observed": NOW + 5000})
+            await asyncio.wait_for(feed.wait_for(lambda: feed.checkpoints["main"] == index + 1), 20)
+            assert feed.checkpoints["lab-c"] == 1
+            assert journal_archive.compact(journal, accounts, 1, online=True) == 0
+            staging = tmp_path / "restore"
+            staging.mkdir()
+            tail, files = backup.copy_databases(tmp_path, staging)
+            backup.verify_restore(staging, files, tail)
+            lab.kill()
+            await asyncio.wait_for(feed.drain(), 30)
+            assert feed.sequence == index + 1
+            assert len(set(feed.checkpoints.values())) == 1
+        finally:
+            await feed.close()
+
+        rollback = Feed(journal, synchronized=True)
+        try:
+            await asyncio.wait_for(rollback.start(comparison), 10)
+            before = rollback.sequence
+            await asyncio.wait_for(rollback.publish({"kind": "clock", "timestamp": NOW + 6000}), 10)
+            assert rollback.acknowledged == before + 1
+        finally:
+            await rollback.close()
+
+    asyncio.run(verify())
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_atomic_checkpoint_and_execution_samples_survive_process_death(tmp_path, committed):
+    import signal
+    from execution_latency import summarize
+
+    db_path = tmp_path / "strategy.sqlite3"
+    with sqlite3.connect(db_path) as db:
+        db.executescript("""
+            CREATE TABLE v093_trades(trade_id TEXT,opened_at_ms INTEGER);
+            CREATE TABLE v093_trade_events(trade_id TEXT,event_type TEXT,timestamp_ms INTEGER,
+                                          price REAL,pnl REAL);
+        """)
+    script = """
+import os, signal, sys, time
+from types import SimpleNamespace
+from observation_transaction import ObservationTransaction
+tx = ObservationTransaction(SimpleNamespace(DB_PATH=sys.argv[1]))
+assert tx.initialize(None) == (0, None)
+now = time.time_ns()
+tx.begin({"sequence": 1, "observation": {
+    "kind": "tick", "timestamp": now//1_000_000 - 2,
+    "received_ns": now-1_000_000, "journal_admission_ns": now-1000}}, now, (0, None))
+with tx.connect() as db:
+    db.execute("INSERT INTO v093_trades VALUES('t',1)")
+    db.execute("INSERT INTO v093_trade_events VALUES('t','TP1',1,102,2)")
+    db.execute("INSERT INTO v093_trade_events VALUES('t','STOP_LOSS',1,99,-1)")
+if sys.argv[2] == "True":
+    tx.finish(1, "digest", {})
+os.kill(os.getpid(), signal.SIGKILL)
+"""
+    result = subprocess.run([sys.executable, "-c", script, str(db_path), str(committed)], cwd=HERE)
+    assert result.returncode == -signal.SIGKILL
+    with sqlite3.connect(db_path) as db:
+        assert db.execute("SELECT COUNT(*) FROM v093_trades").fetchone()[0] == int(committed)
+        assert db.execute("SELECT sequence,digest FROM observation_progress").fetchall() == (
+            [(1, "digest")] if committed else []
+        )
+        events = db.execute("SELECT execution FROM paper_execution_latency ORDER BY id").fetchall()
+        assert events == ([("Entry",), ("TP",), ("SL",)] if committed else [])
+        assert db.execute("SELECT COUNT(*) FROM paper_execution_commits").fetchone()[0] == int(committed)
+    assert summarize([None, 2, 5]) == {"samples": 2, "p95": 5, "max": 5}

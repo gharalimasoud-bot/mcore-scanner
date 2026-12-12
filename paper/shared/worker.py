@@ -1,11 +1,17 @@
 """Consume the comparison feed through each variant's native strategy functions."""
 import asyncio
+import hashlib
 import json
 import os
 import sqlite3
 import subprocess
+import time
+from contextlib import closing, contextmanager, nullcontext
 import sys
 from pathlib import Path
+
+from dispatch import canonical
+from observation_transaction import ObservationTransaction, read_legacy
 
 
 async def run(variant, root):
@@ -17,6 +23,17 @@ async def run(variant, root):
         os.environ["MCORE_PAPER_PROFILE"] = variant
     sys.path.insert(0, str(root))
     from app.core import database
+    # Install before strategy modules bind get_db. Initialization still uses
+    # their original connection and schema migration path.
+    original_connect = database.get_db
+    transaction = None
+
+    @contextmanager
+    def observation_db():
+        with (transaction.connect() if transaction else original_connect()) as db:
+            yield db
+
+    database.get_db = observation_db
     from app.market import candle_cache
     from app.market.candles import parse_candle
     from app.market.data_engine import DataEngine
@@ -37,92 +54,129 @@ async def run(variant, root):
     else:
         from app.watchlist.service import get_watchlist
     engine = DataEngine()
-    last_ticks = {}
-    deferred = {}
-    feed_db = sqlite3.connect(root / "data" / "feed-progress.sqlite3")
-    feed_db.execute("""CREATE TABLE IF NOT EXISTS progress
-                    (id INTEGER PRIMARY KEY CHECK(id=1), sequence INTEGER NOT NULL, digest TEXT NOT NULL)""")
-    feed_db.commit()
-    checkpoint = feed_db.execute("SELECT sequence,digest FROM progress").fetchone()
-    sequence = checkpoint[0] if checkpoint else 0
-    print(json.dumps({"variant": variant, "sequence": sequence, "digest": checkpoint[1] if checkpoint else None,
+    transaction = ObservationTransaction(database)
+    transaction.original_connect = original_connect
+    legacy = read_legacy(root)
+    sequence, digest = transaction.initialize(legacy)
+    state = transaction.state()
+    last_ticks = {key[5:]: value for key, value in state.items() if key.startswith("tick:")}
+    deferred = state.get("deferred", {})
+    engine.contracts = state.get("contracts", [])
+    engine.evaluation_attempted = state.get("evaluation_attempted", {})
+    venue_contracts = state.get("venue_contracts", [])
+    if variant == "lab-c" and engine.contracts:
+        update_price_ticks(engine.contracts)
+        remember_venue_stablecoins(venue_contracts)
+
+    writer = nullcontext
+    if hasattr(strategy, "_trade_writer"):
+        # Take the same lock as HTTP manual closes before the SQLite writer
+        # reservation. Internal strategy calls already hold it for this event.
+        writer = strategy._trade_writer
+        strategy._trade_writer = nullcontext
+
+    def mirror(sequence, digest):
+        if sequence:
+            with closing(sqlite3.connect(root / "data" / "feed-progress.sqlite3", timeout=30)) as db, db:
+                db.execute("INSERT OR REPLACE INTO progress VALUES(1,?,?)", (sequence, digest))
+
+    if legacy != (sequence, digest):
+        mirror(sequence, digest)
+    print(json.dumps({"variant": variant, "sequence": sequence, "digest": digest,
                       "database": str(database.DB_PATH.resolve())}), flush=True)
 
     try:
         for line in sys.stdin:
+            started_ns = time.time_ns()
             envelope = json.loads(line)
             if envelope["sequence"] != sequence + 1:
                 raise RuntimeError(f"{variant}: missing or duplicate shared sequence")
             event = envelope["observation"]
-            kind = event["kind"]
-            if kind == "contracts":
-                engine.contracts = event["contracts"]
-                if variant == "lab-c":
-                    update_price_ticks(engine.contracts)
-                    remember_venue_stablecoins(event.get("venue_contracts", []))
-            elif kind == "candles":
-                for symbol, interval, rows in event["series"]:
-                    candle_cache.save_candles(symbol, interval, [parse_candle(row) for row in rows])
-            elif kind == "clock":
-                now = event["timestamp"]
-                symbols = [item["symbol"] for item in engine.contracts]
-                if variant != "lab-c":
-                    await engine.evaluate_due_symbols(now)
-                    symbols = [row["symbol"] for row in get_watchlist()]
+            expected = hashlib.sha256(((digest or "") + canonical(event)).encode()).hexdigest()
+            if expected != envelope["digest"]:
+                raise RuntimeError(f"{variant}: invalid observation digest")
+            with writer():
+                transaction.begin(envelope, started_ns, (sequence, digest))
+                kind = event["kind"]
+                if kind == "contracts":
+                    engine.contracts = event["contracts"]
+                    venue_contracts = event.get("venue_contracts", [])
+                    if variant == "lab-c":
+                        update_price_ticks(engine.contracts)
+                        remember_venue_stablecoins(event.get("venue_contracts", []))
+                elif kind == "candles":
+                    for symbol, interval, rows in event["series"]:
+                        candle_cache.save_candles(symbol, interval, [parse_candle(row) for row in rows])
+                elif kind == "clock":
+                    now = event["timestamp"]
+                    symbols = [item["symbol"] for item in engine.contracts]
+                    if variant != "lab-c":
+                        await engine.evaluate_due_symbols(now)
+                        symbols = [row["symbol"] for row in get_watchlist()]
+                    else:
+                        await engine.evaluate_due_symbols(now, symbols=symbols)
+                        strategy.record_v0962_allocation_if_changed(now)
+                    strategy.initialize_live_cursors(symbols, now)
+                    strategy.expire_unactivated_setups(now)
+                    strategy.process_new_5m_bos(symbols, now)
+                    strategy.process_new_5m_candles(symbols, now)
+                    if variant == "lab-c":
+                        cutoffs = {symbol: pending[0][1] for symbol, pending in deferred.items()}
+                        strategy.process_new_1m_candles(symbols, now, tick_cutoffs=cutoffs)
+                        for symbol, pending in list(deferred.items()):
+                            waiting = []
+                            for price, timestamp in pending:
+                                if now - timestamp <= 10_000 and (waiting or
+                                        strategy.process_trade_price_tick(symbol, price, timestamp, defer_on_gap=True) is None):
+                                    waiting.append((price, timestamp))
+                            if waiting:
+                                deferred[symbol] = waiting
+                            else:
+                                del deferred[symbol]
+                        cutoffs = {symbol: pending[0][1] for symbol, pending in deferred.items()}
+                        strategy.process_new_1m_candles(symbols, now, tick_cutoffs=cutoffs)
+                    else:
+                        strategy.process_new_1m_candles(symbols, now)
+                    strategy.record_equity_snapshot(now)
+                elif kind == "tick":
+                    # B-derived engines use ticks for account marks and BTC allocation.
+                    # Their trade signals and exits still use closed candles.
+                    if variant != "lab-c":
+                        strategy.observe_market_tick(event["symbol"], event["price"], event["timestamp"])
+                    if variant == "lab-c":
+                        symbol, price, timestamp = event["symbol"], event["price"], event["timestamp"]
+                        previous = last_ticks.get(symbol)
+                        last_ticks[symbol] = (price, timestamp)
+                        update_ticker(symbol, last_price=price, event_time_ms=timestamp,
+                                      updated_at_ms=event["observed"])
+                        if strategy.execution_symbol_is_relevant(symbol):
+                            if previous is not None and timestamp - previous[1] <= 10_000:
+                                strategy.process_retest_entry_tick(symbol, previous[0], price, timestamp)
+                            else:
+                                strategy.observe_live_retest_touch(symbol, price, timestamp)
+                            if symbol in deferred:
+                                strategy.process_deferred_trade_emergency(symbol, price, timestamp)
+                                deferred[symbol].append((price, timestamp))
+                            elif strategy.process_trade_price_tick(symbol, price, timestamp, defer_on_gap=True) is None:
+                                deferred[symbol] = [(price, timestamp)]
                 else:
-                    await engine.evaluate_due_symbols(now, symbols=symbols)
-                    strategy.record_v0962_allocation_if_changed(now)
-                strategy.initialize_live_cursors(symbols, now)
-                strategy.expire_unactivated_setups(now)
-                strategy.process_new_5m_bos(symbols, now)
-                strategy.process_new_5m_candles(symbols, now)
-                if variant == "lab-c":
-                    cutoffs = {symbol: pending[0][1] for symbol, pending in deferred.items()}
-                    strategy.process_new_1m_candles(symbols, now, tick_cutoffs=cutoffs)
-                    for symbol, pending in list(deferred.items()):
-                        waiting = []
-                        for price, timestamp in pending:
-                            if now - timestamp <= 10_000 and (waiting or
-                                    strategy.process_trade_price_tick(symbol, price, timestamp, defer_on_gap=True) is None):
-                                waiting.append((price, timestamp))
-                        if waiting:
-                            deferred[symbol] = waiting
-                        else:
-                            del deferred[symbol]
-                    cutoffs = {symbol: pending[0][1] for symbol, pending in deferred.items()}
-                    strategy.process_new_1m_candles(symbols, now, tick_cutoffs=cutoffs)
-                else:
-                    strategy.process_new_1m_candles(symbols, now)
-                strategy.record_equity_snapshot(now)
-            elif kind == "tick":
-                # B-derived engines use ticks for account marks and BTC allocation.
-                # Their trade signals and exits still use closed candles.
-                if variant != "lab-c":
-                    strategy.observe_market_tick(event["symbol"], event["price"], event["timestamp"])
-                if variant == "lab-c":
-                    symbol, price, timestamp = event["symbol"], event["price"], event["timestamp"]
-                    previous = last_ticks.get(symbol)
-                    last_ticks[symbol] = (price, timestamp)
-                    update_ticker(symbol, last_price=price, event_time_ms=timestamp,
-                                  updated_at_ms=event["observed"])
-                    if strategy.execution_symbol_is_relevant(symbol):
-                        if previous is not None and timestamp - previous[1] <= 10_000:
-                            strategy.process_retest_entry_tick(symbol, previous[0], price, timestamp)
-                        else:
-                            strategy.observe_live_retest_touch(symbol, price, timestamp)
-                        if symbol in deferred:
-                            strategy.process_deferred_trade_emergency(symbol, price, timestamp)
-                            deferred[symbol].append((price, timestamp))
-                        elif strategy.process_trade_price_tick(symbol, price, timestamp, defer_on_gap=True) is None:
-                            deferred[symbol] = [(price, timestamp)]
-            else:
-                raise ValueError(f"Unknown market observation {kind}")
-            sequence = envelope["sequence"]
-            feed_db.execute("INSERT OR REPLACE INTO progress VALUES(1,?,?)", (sequence, envelope["digest"]))
-            feed_db.commit()
-            print(json.dumps({"sequence": sequence, "digest": envelope["digest"]}), flush=True)
+                    raise ValueError(f"Unknown market observation {kind}")
+                sequence, digest = envelope["sequence"], envelope["digest"]
+                updates = {}
+                if kind == "contracts":
+                    updates = {"contracts": engine.contracts, "venue_contracts": venue_contracts}
+                elif kind == "clock":
+                    updates["evaluation_attempted"] = engine.evaluation_attempted
+                    if variant == "lab-c":
+                        updates["deferred"] = deferred
+                elif variant == "lab-c" and kind == "tick":
+                    updates["tick:" + symbol] = last_ticks[symbol]
+                    updates["deferred"] = deferred
+                transaction.finish(sequence, digest, updates)
+            mirror(sequence, digest)
+            print(json.dumps({"sequence": sequence, "digest": digest}), flush=True)
     finally:
-        feed_db.close()
+        transaction.db.close()
         await engine.close()
 
 

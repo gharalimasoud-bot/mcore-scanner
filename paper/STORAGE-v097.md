@@ -69,3 +69,44 @@ If candles need restoring, merge missing rows from the matching snapshots
 into the corresponding account candle tables during a maintenance window.
 Keep each current database and its receipts in place so post-backup trading
 history survives.
+
+## Independent dispatch and recovery
+
+Main, Lab A, Lab B and Lab C consume the same journal in order, at their own pace.
+The account's `observation_progress` row commits with the observation's strategy
+writes. The separate `feed-progress.sqlite3` receipt is a compatibility mirror
+and is repaired after a restart. The journal's `acknowledged` flag still means
+all four have completed the observation, so lossless archiving retains every
+observation a slow worker may need. Backups pin the journal and the four account
+databases and verify each recovered receipt against that journal.
+
+A stalled Lab does not block Main while the pending journal has capacity. At
+100,000 pending observations or 512 MiB of pending payload, ingestion applies
+backpressure. `--max-lag` sets the observation limit. Observations already
+journaled remain available after restart. A public ticker can age out before
+admission under the existing freshness gate.
+
+For an in-place cutover, stop the legacy feed gracefully and verify every
+legacy receipt matches the journal tail. Keep the existing account and journal
+paths. Start the new dispatcher and backup implementation. To revert the
+dispatch scheduling, restart the new dispatcher with `--synchronized`. It
+waits for all four durable receipts after each append and uses the same account
+state. Restart without the flag to re-enable independent dispatch.
+
+## Paper execution latency
+
+Run `python paper/shared/execution_latency.py --accounts ACCOUNT_ROOT --since-ns UNIX_NS`
+to report event counts, sample counts, p95 and max by engine, Entry/TP/SL and
+trigger type. Entry marks come from paper trade inserts. TP and SL marks come
+from priced, realized strategy execution events. Historical trades and manual
+closes outside the feed worker do not generate samples.
+
+The measured phases are venue timestamp to local receipt, receipt to journal
+admission, journal admission to worker start, worker start to the execution
+write, and execution write to return from the durable SQLite commit. The queue
+phase includes journal persistence. The venue timestamp for a clock-triggered
+decision is the venue clock response that triggered the work. The separate
+strategy timestamp records the simulated fill time, which can refer to an
+earlier candle or tick. These are paper execution measurements. A missing
+commit timing after a process crash is left unmeasured even when the execution
+itself committed.
