@@ -7,6 +7,7 @@ import hashlib
 import json
 from pathlib import Path
 import sqlite3
+import shutil
 
 from storage import ACCOUNTS, connect
 
@@ -88,6 +89,8 @@ def compact(journal, accounts, maximum_batches):
             """)
             total = 0
             for _ in range(maximum_batches):
+                if shutil.disk_usage(journal.parent).free < 5 * 1024**3:
+                    raise RuntimeError("Compaction would breach the disk reserve")
                 with db:
                     db.execute("BEGIN IMMEDIATE")
                     count = write_batch(db, min(warmup[0], tail[0]) - 1)
@@ -110,7 +113,7 @@ def replay_rows(db):
             sequence, digest = validate(rows, sequence, digest)
             if (sequence, digest) != (last, expected):
                 raise RuntimeError(f"Archive anchor differs at sequence {last}")
-            yield from rows
+            yield from map(tuple, rows)
     for row in db.execute(f"SELECT {COLUMNS} FROM observations ORDER BY sequence"):
         sequence, digest = validate((row,), sequence, digest)
         yield row
