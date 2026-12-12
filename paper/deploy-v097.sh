@@ -86,7 +86,10 @@ gitm clone --branch paper/v097 --single-branch "$scanner_url" "$root/src"
 [[ $(gitm -C "$root/src" rev-parse HEAD) == "$release" ]] || die 'GitHub branch moved during staging.'
 gitm -C "$root/src" checkout --detach "$release"
 paper="$root/src/paper"
-run_as_mcore bash "$paper/verify-v097.sh" "$legacy_app" "$root/verify" "$python"
+(
+    cd -- "$root/verify"
+    run_as_mcore bash "$paper/verify-v097.sh" "$legacy_app" "$root/verify" "$python"
+)
 run_as_mcore rm -rf -- "$root/verify"
 run_as_mcore bash "$paper/stage-v097.sh" "$legacy_app" "$account_root"
 (
