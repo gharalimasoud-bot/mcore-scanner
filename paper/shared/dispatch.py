@@ -75,8 +75,9 @@ class Feed:
         digest = hashlib.sha256(((self.digest or "") + payload).encode()).hexdigest()
         self.db.execute("INSERT INTO observations VALUES(?,?,?,0)", (sequence, digest, payload))
         self.db.commit()
-        envelope = {"sequence": sequence, "digest": digest, "observation": event}
-        line = (canonical(envelope) + "\n").encode()
+        # The journal payload is already canonical. Reuse its exact bytes for
+        # worker delivery and preserve the original sorted envelope key order.
+        line = f'{{"digest":"{digest}","observation":{payload},"sequence":{sequence}}}\n'.encode()
         for process in self.processes:
             process.stdin.write(line)
         await asyncio.gather(*(process.stdin.drain() for process in self.processes))
