@@ -3,11 +3,16 @@ import asyncio
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 from pathlib import Path
 
 
 async def run(variant, root):
+    if variant != "main" and os.environ.get("MCORE_PRIORITIZE_MAIN") == "1":
+        os.nice(5)
+        subprocess.run(["/usr/bin/ionice", "-c", "2", "-n", "5", "-p", str(os.getpid())],
+                       check=True)
     if variant != "lab-c":
         os.environ["MCORE_PAPER_PROFILE"] = variant
     sys.path.insert(0, str(root))
