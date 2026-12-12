@@ -37,7 +37,7 @@ EOF
 systemctl daemon-reload
 [[ "$parent" == "$(systemctl show "$service" -p MainPID --value)" ]]
 renice -n -5 -p "$parent" "${live[main]}"
-ionice -c 2 -n 2 -p "$parent" -p "${live[main]}"
+ionice -c 2 -n 2 -p "$parent" "${live[main]}"
 for profile in lab-a lab-b lab-c; do
     renice -n 0 -p "${live[$profile]}"
     ionice -c 2 -n 5 -p "${live[$profile]}"
