@@ -130,6 +130,10 @@ def run(root, destination):
     destination.mkdir(parents=True, exist_ok=True)
     with (destination / ".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # A terminated prior run can leave an unpublished temporary generation.
+        for path in destination.iterdir():
+            if re.fullmatch(r"\.pending-[a-z0-9_]{8}", path.name) and not path.is_symlink() and path.is_dir():
+                shutil.rmtree(path)
         generation = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         with tempfile.TemporaryDirectory(prefix=".pending-", dir=destination) as pending:
             staging = Path(pending) / generation
