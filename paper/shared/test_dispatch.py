@@ -316,3 +316,96 @@ os.kill(os.getpid(), signal.SIGKILL)
         assert events == ([("Entry",), ("TP",), ("SL",)] if committed else [])
         assert db.execute("SELECT COUNT(*) FROM paper_execution_commits").fetchone()[0] == int(committed)
     assert summarize([None, 2, 5]) == {"samples": 2, "p95": 5, "max": 5}
+
+
+@pytest.mark.parametrize("direction", ["LONG", "SHORT"])
+@pytest.mark.parametrize("direct", [True, False])
+def test_archived_v0965_entry_sequence_in_every_profile(tmp_path, comparison, direction, direct):
+    # Lab C runs the pinned v0.965 entry implementation. Feed identical OHLC
+    # and ticks to it and to the B-derived engines, crossing worker restarts.
+    symbol = "PARITY-SWAP-USDT"
+
+    start = 90_000_000
+    confirmation = start + 600_000
+    sign = 1 if direction == "LONG" else -1
+    edge = 100
+    touch = edge - sign
+
+    def price(value, at):
+        return {**tick(value, at), "symbol": symbol, "observed": at + 1}
+
+    def candle(at, opening, close):
+        return [at, opening, max(opening, close) + .1, min(opening, close) - .1, close, 2, 0, 200, 3]
+
+    def market(interval, *rows):
+        return {"kind": "candles", "series": [[symbol, interval, rows]]}
+
+    def clock(at):
+        return {"kind": "clock", "timestamp": at}
+
+    contracts = {"kind": "contracts", "contracts": [{"symbol": symbol, "price_tick": "0.1"}]}
+    deliver(tmp_path, comparison, [contracts])
+    db_paths = {
+        variant: root / "data" / ("mcore-v0962.db" if variant == "lab-c" else "paper-b.sqlite3")
+        for variant, root in comparison.items()
+    }
+    for variant, path in db_paths.items():
+        with sqlite3.connect(path) as db:
+            db.execute("""INSERT INTO ob_setups(
+                ob_id,symbol,direction,ob_high,ob_low,entry,score,score_json,
+                created_at_ms,bos_swing_price,status,direction_score,expires_at_ms
+            ) VALUES('parity',?,?,?,?,?,90,'{}',?,100,'WAITING_5M_CONFIRMATION',90,?)""",
+                       (symbol, direction, max(edge, edge - 5 * sign),
+                        min(edge, edge - 5 * sign), edge, start, start + 3_600_000))
+            if variant == "lab-c":
+                momentum = {f"{direction.lower()}_strength": 1.0}
+                evidence = {"v0963_filter_evidence": {
+                    "rsi_divergence": {"interval_breakdown": {"5m": {"components": {"momentum": momentum}}}},
+                }}
+                db.execute("""UPDATE ob_setups SET strategy_revision='v0965', direction_score_json=?
+                              WHERE ob_id='parity'""", (json.dumps(evidence),))
+
+    def verify(expected_state, fill=None):
+        for variant, path in db_paths.items():
+            with sqlite3.connect(path) as db:
+                state = db.execute("""SELECT status,five_min_confirmed_at_ms,breakout_close_ms,touch_count
+                                      FROM ob_setups WHERE ob_id='parity'""").fetchone()
+                assert state == expected_state, variant
+                trades = db.execute("SELECT entry_price,opened_at_ms FROM v093_trades").fetchall()
+                assert trades == ([] if fill is None else [fill]), variant
+
+    histories = []
+    for interval, duration, count in (("5m", 300_000, 50), ("15m", 900_000, 50), ("1m", 60_000, 15)):
+        end = confirmation // duration * duration
+        rows = [candle(at, touch, touch) for at in range(end - count * duration, end, duration)]
+        if interval == "5m":
+            rows[-2] = candle(start, edge + sign, edge + 2 * sign)
+        if interval == "1m":
+            rows[-1] = candle(confirmation - duration, edge, edge + sign)
+        histories.append(market(interval, *rows))
+    deliver(tmp_path, comparison, [*histories, clock(confirmation - 1)])
+    verify(("WAITING_5M_CONFIRMATION", None, None, 0))
+
+    # An intrabar touch and an outside 1m candle ending at the 5m close
+    # cannot qualify. Also withhold the first post-confirmation minute.
+    breakout = candle(confirmation + 60_000, edge - sign,
+                      edge + sign * (1.1 if direct else 1))
+    deliver(tmp_path, comparison, [clock(confirmation), price(touch, confirmation + 1),
+                                  market("1m", breakout), price(touch, confirmation + 120_001)])
+    verify(("WAITING_1M_RETEST", confirmation, None, 0))
+
+    # Repair the hole, then process a fresh tick. The first touch only fills
+    # when strictly more than half of the breakout body is outside.
+    at = confirmation + 120_002
+    flat = candle(confirmation, touch, touch)
+    deliver(tmp_path, comparison, [market("1m", flat, breakout), price(touch, at)])
+    if direct:
+        verify(("ACTIVE", confirmation, confirmation + 120_000, 1), (touch, at))
+    else:
+        verify(("WAITING_1M_RETEST", confirmation, confirmation + 120_000, 1))
+        deliver(tmp_path, comparison, [price(touch + sign * .1, at), price(touch + sign * .1, at - 1),
+                                      price(touch - sign * .1, at + 1), price(touch + sign * .09, at + 2)])
+        verify(("WAITING_1M_RETEST", confirmation, confirmation + 120_000, 1))
+        fill = touch + sign * .1
+        deliver(tmp_path, comparison, [price(fill, at + 3), price(fill, at + 4)])
+        verify(("ACTIVE", confirmation, confirmation + 120_000, 1), (fill, at + 3))

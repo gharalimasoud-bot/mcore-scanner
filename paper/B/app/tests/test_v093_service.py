@@ -8,7 +8,7 @@ from app.trading.v093_service import (
     init_v093_schema, initialize_live_cursors, list_v093_setups,
     list_v093_trades, list_v093_setups, list_v093_setup_history,
     process_new_5m_candles, process_new_1m_candles,
-    process_new_5m_bos, expire_unactivated_setups,
+    process_new_5m_bos, expire_unactivated_setups, process_entry_tick,
     _load_trade, _save_trade, close_v093_trade,
 )
 
@@ -46,7 +46,8 @@ class V093FreshDatabaseTests(unittest.TestCase):
         self._insert_setup("WAITING_5M_CONFIRMATION")
         with database.get_db() as db:
             db.execute("""INSERT INTO candles(symbol,interval,timestamp,open,high,low,close,volume,quote_volume,trades)
-                VALUES('TEST-SWAP-USDT','5m',300000,99,103,98,102,1,1,1)""")
+                VALUES('TEST-SWAP-USDT','5m',300000,99,103,98,100,1,1,1)""")
+        self.assertEqual(process_new_5m_candles(["TEST-SWAP-USDT"], 599999), 0)
         confirmed=process_new_5m_candles(["TEST-SWAP-USDT"],600000)
         self.assertEqual(confirmed,1)
         with database.get_db() as db:
@@ -54,20 +55,35 @@ class V093FreshDatabaseTests(unittest.TestCase):
         self.assertEqual(row["status"],"WAITING_1M_RETEST")
         self.assertEqual(row["five_min_confirmed_at_ms"],600000)
 
-    def test_trade_activates_on_first_1m_candle_after_5m_close_and_stop_can_be_pending(self):
+    def test_entry_fills_at_tick_after_closed_1m_breakout_and_stop_can_be_pending(self):
         self._insert_setup("WAITING_1M_RETEST",600000)
         with database.get_db() as db:
             db.execute("INSERT INTO v093_runtime_cursor(symbol,interval,last_timestamp) VALUES('TEST-SWAP-USDT','1m',480000)")
             for ts in (540000,600000):
                 db.execute("""INSERT INTO candles(symbol,interval,timestamp,open,high,low,close,volume,quote_volume,trades)
-                    VALUES('TEST-SWAP-USDT','1m',?,99,101,99,100.5,1,1,1)""",(ts,))
-        processed=process_new_1m_candles(["TEST-SWAP-USDT"],660000)
-        self.assertGreaterEqual(processed,0)
+                    VALUES('TEST-SWAP-USDT','1m',?,99.75,101,99,100.5,1,1,1)""",(ts,))
+        process_new_1m_candles(["TEST-SWAP-USDT"], 660000)
+        self.assertEqual(list_v093_trades("ACTIVE"), [])
+        self.assertEqual(process_entry_tick("TEST-SWAP-USDT", 99.5, 659999), 0)
+        self.assertEqual(process_entry_tick("TEST-SWAP-USDT", 99.5, 660001), 1)
         trades=list_v093_trades("ACTIVE")
         self.assertEqual(len(trades),1)
-        self.assertEqual(trades[0]["opened_at_ms"],660000)
+        self.assertEqual(trades[0]["opened_at_ms"], 660001)
+        self.assertEqual(trades[0]["entry_price"], 99.5)
         self.assertIsNone(trades[0]["stop_loss"])
         self.assertEqual(trades[0]["status"],"ACTIVE")
+
+    def test_archived_preentry_tp2_wins_on_a_tick_before_breakout(self):
+        from unittest.mock import patch
+        from app.trading import v093_service
+
+        self._insert_setup("WAITING_1M_RETEST", 600000)
+        with patch.object(v093_service, "_v0965_hypothetical_tp2", return_value=105):
+            self.assertEqual(process_entry_tick("TEST-SWAP-USDT", 105, 600001), 0)
+        with database.get_db() as db:
+            status = db.execute("SELECT status FROM ob_setups WHERE ob_id='ob-test'").fetchone()[0]
+            self.assertEqual(status, "CANCELLED_PREENTRY_TP2")
+        self.assertEqual(list_v093_trades("ACTIVE"), [])
 
     def test_trade_cycle_state_survives_database_reload(self):
         with database.get_db() as db:
@@ -403,18 +419,24 @@ class V093FreshDatabaseTests(unittest.TestCase):
         self.assertEqual(list_v093_setups()[0]["status"],"ACTIVE")
 
     def test_strategy_upgrade_archives_old_pending_setups_but_preserves_active(self):
-        self._insert_setup("WAITING_5M_CONFIRMATION")
+        self._insert_setup("WAITING_1M_RETEST", 600000)
         with database.get_db() as db:
             db.execute("""INSERT INTO ob_setups(
                 ob_id,symbol,direction,ob_high,ob_low,entry,score,score_json,
                 created_at_ms,bos_swing_price,status)
                 VALUES('active-old','ACTIVE-SWAP-USDT','LONG',100,95,100,80,'{}',300000,105,'ACTIVE')""")
-            db.execute("DELETE FROM trading_meta WHERE key='strategy_revision'")
+            db.execute("UPDATE trading_meta SET value='v093-5m-primary-1' WHERE key='strategy_revision'")
         init_v093_schema()
         with database.get_db() as db:
             statuses = dict(db.execute("SELECT ob_id,status FROM ob_setups").fetchall())
         self.assertEqual(statuses["ob-test"],"STRATEGY_REPLACED")
         self.assertEqual(statuses["active-old"],"ACTIVE")
+        init_v093_schema()
+        with database.get_db() as db:
+            self.assertEqual(tuple(db.execute("""SELECT five_min_confirmed_at_ms,breakout_close_ms
+                                                 FROM ob_setups WHERE ob_id='ob-test'""").fetchone()), (600000, None))
+            self.assertEqual(db.execute("""SELECT count(*) FROM v093_setup_events
+                                           WHERE ob_id='ob-test' AND event_type='STRATEGY_REPLACED'""").fetchone()[0], 1)
         history = list_v093_setup_history()
         self.assertTrue(any(x["ob_id"]=="ob-test" and x["status"]=="STRATEGY_REPLACED"
                             for x in history))

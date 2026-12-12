@@ -53,6 +53,7 @@ async def run(variant, root):
         strategy.initialize_execution_symbols()
     else:
         from app.watchlist.service import get_watchlist
+        update_price_ticks = strategy.update_price_ticks
     engine = DataEngine()
     transaction = ObservationTransaction(database)
     transaction.original_connect = original_connect
@@ -64,8 +65,8 @@ async def run(variant, root):
     engine.contracts = state.get("contracts", [])
     engine.evaluation_attempted = state.get("evaluation_attempted", {})
     venue_contracts = state.get("venue_contracts", [])
+    update_price_ticks(engine.contracts)
     if variant == "lab-c" and engine.contracts:
-        update_price_ticks(engine.contracts)
         remember_venue_stablecoins(venue_contracts)
 
     writer = nullcontext
@@ -101,8 +102,8 @@ async def run(variant, root):
                 if kind == "contracts":
                     engine.contracts = event["contracts"]
                     venue_contracts = event.get("venue_contracts", [])
+                    update_price_ticks(engine.contracts)
                     if variant == "lab-c":
-                        update_price_ticks(engine.contracts)
                         remember_venue_stablecoins(event.get("venue_contracts", []))
                 elif kind == "candles":
                     for symbol, interval, rows in event["series"]:
@@ -139,11 +140,11 @@ async def run(variant, root):
                         strategy.process_new_1m_candles(symbols, now)
                     strategy.record_equity_snapshot(now)
                 elif kind == "tick":
-                    # B-derived engines use ticks for account marks and BTC allocation.
-                    # Their trade signals and exits still use closed candles.
+                    # Entry uses ordered trades. B-derived exits remain close-driven.
                     if variant != "lab-c":
                         strategy.observe_market_tick(event["symbol"], event["price"], event["timestamp"])
-                    if variant == "lab-c":
+                        strategy.process_entry_tick(event["symbol"], event["price"], event["timestamp"])
+                    else:
                         symbol, price, timestamp = event["symbol"], event["price"], event["timestamp"]
                         previous = last_ticks.get(symbol)
                         last_ticks[symbol] = (price, timestamp)
