@@ -19,6 +19,12 @@ def canonical(value):
     return json.dumps(value, separators=(",", ":"), sort_keys=True, allow_nan=False)
 
 
+def is_tick_payload(payload):
+    # A tick has only scalar fields. For other observation kinds the root
+    # discriminator still controls whether the event can join a transaction.
+    return '"kind":"tick"' in payload and json.loads(payload)["kind"] == "tick"
+
+
 class Feed:
     def __init__(self, path, *, max_lag=100_000, synchronized=False):
         self.db = sqlite3.connect(path)
@@ -145,16 +151,25 @@ class Feed:
                     ready.set_result(None)
                 while True:
                     await self.wait_for(lambda: self.sequence > sequence)
-                    row = self.db.execute("SELECT digest,payload FROM observations WHERE sequence=?",
-                                          (sequence + 1,)).fetchone()
-                    if not row:
+                    window = 1 if self.synchronized else 64
+                    rows = self.db.execute(
+                        "SELECT sequence,digest,payload FROM observations WHERE sequence>? ORDER BY sequence LIMIT ?",
+                        (sequence, window),
+                    ).fetchall()
+                    if not rows or rows[0][0] != sequence + 1:
                         raise RuntimeError(f"Missing observation {sequence + 1}")
-                    sequence += 1
-                    digest, payload = row
-                    committed = self.journal_commits.get(sequence)
-                    journal_stamp = f',"journal_committed_ns":{committed}' if committed is not None else ""
-                    line = f'{{"digest":"{digest}","observation":{payload},"sequence":{sequence}{journal_stamp}}}\n'
-                    process.stdin.write(line.encode())
+                    batch = rows[:1]
+                    if is_tick_payload(rows[0][2]):
+                        for row in rows[1:]:
+                            if not is_tick_payload(row[2]):
+                                break
+                            batch.append(row)
+                    for index, (sequence, digest, payload) in enumerate(batch):
+                        committed = self.journal_commits.get(sequence)
+                        journal_stamp = f',"journal_committed_ns":{committed}' if committed is not None else ""
+                        more = ',"batch_more":true' if index + 1 < len(batch) else ""
+                        line = f'{{"digest":"{digest}","observation":{payload},"sequence":{sequence}{journal_stamp}{more}}}\n'
+                        process.stdin.write(line.encode())
                     await asyncio.wait_for(process.stdin.drain(), 180)
                     if await self.receive(process) != {"sequence": sequence, "digest": digest}:
                         raise RuntimeError(f"Receipt mismatch at sequence {sequence}")

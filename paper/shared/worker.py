@@ -6,7 +6,7 @@ import os
 import sqlite3
 import subprocess
 import time
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 import sys
 from pathlib import Path
 
@@ -90,6 +90,7 @@ async def run(variant, root):
     print(json.dumps({"variant": variant, "sequence": sequence, "digest": digest,
                       "database": str(database.DB_PATH.resolve())}), flush=True)
 
+    batch_lock = ExitStack()
     try:
         for line in sys.stdin:
             started_ns = time.time_ns()
@@ -100,100 +101,106 @@ async def run(variant, root):
             expected = hashlib.sha256(((digest or "") + canonical(event)).encode()).hexdigest()
             if expected != envelope["digest"]:
                 raise RuntimeError(f"{variant}: invalid observation digest")
-            with writer():
-                transaction.begin(envelope, started_ns, (sequence, digest))
-                kind = event["kind"]
-                if kind == "contracts":
-                    engine.contracts = event["contracts"]
-                    venue_contracts = event.get("venue_contracts", [])
-                    update_price_ticks(engine.contracts)
-                    if variant == "lab-c":
-                        remember_venue_stablecoins(event.get("venue_contracts", []))
-                elif kind == "candles":
-                    for symbol, interval, rows in event["series"]:
-                        candle_cache.save_candles(symbol, interval, [parse_candle(row) for row in rows])
-                elif kind == "clock":
-                    clock_start = time.monotonic_ns()
-                    now = event["timestamp"]
-                    symbols = [item["symbol"] for item in engine.contracts]
-                    if variant != "lab-c":
-                        await engine.evaluate_due_symbols(now)
-                        symbols = get_watchlist(symbols_only=True)
-                    else:
-                        await engine.evaluate_due_symbols(now, symbols=symbols)
-                        strategy.record_v0962_allocation_if_changed(now)
-                    evaluation_done = time.monotonic_ns()
-                    strategy.initialize_live_cursors(symbols, now)
-                    strategy.expire_unactivated_setups(now)
-                    strategy.process_new_5m_bos(symbols, now)
-                    strategy.process_new_5m_candles(symbols, now)
-                    five_minute_done = time.monotonic_ns()
-                    if variant == "lab-c":
-                        cutoffs = {symbol: pending[0][1] for symbol, pending in deferred.items()}
-                        strategy.process_new_1m_candles(symbols, now, tick_cutoffs=cutoffs)
-                        for symbol, pending in list(deferred.items()):
-                            waiting = []
-                            for price, timestamp in pending:
-                                if now - timestamp <= 10_000 and (waiting or
-                                        strategy.process_trade_price_tick(symbol, price, timestamp, defer_on_gap=True) is None):
-                                    waiting.append((price, timestamp))
-                            if waiting:
-                                deferred[symbol] = waiting
-                            else:
-                                del deferred[symbol]
-                        cutoffs = {symbol: pending[0][1] for symbol, pending in deferred.items()}
-                        strategy.process_new_1m_candles(symbols, now, tick_cutoffs=cutoffs)
-                    else:
-                        strategy.process_new_1m_candles(symbols, now)
-                    strategy.record_equity_snapshot(now)
-                    clock_done = time.monotonic_ns()
-                    if variant == "main" and clock_done - clock_start >= 50_000_000:
-                        print("Main slow clock", envelope["sequence"],
-                              "evaluation/watchlist,5m,1m/equity_ms",
-                              *(round((end - start) / 1e6, 2) for start, end in zip(
-                                  (clock_start, evaluation_done, five_minute_done),
-                                  (evaluation_done, five_minute_done, clock_done))),
-                              file=sys.stderr, flush=True)
-                elif kind == "tick":
-                    # Entry uses ordered trades. B-derived exits remain close-driven.
-                    if variant != "lab-c":
-                        strategy.observe_market_tick(event["symbol"], event["price"], event["timestamp"])
-                        strategy.process_entry_tick(event["symbol"], event["price"], event["timestamp"])
-                    else:
-                        symbol, price, timestamp = event["symbol"], event["price"], event["timestamp"]
-                        previous = last_ticks.get(symbol)
-                        last_ticks[symbol] = (price, timestamp)
-                        update_ticker(symbol, last_price=price, event_time_ms=timestamp,
-                                      updated_at_ms=event["observed"])
-                        if strategy.execution_symbol_is_relevant(symbol):
-                            if previous is not None and timestamp - previous[1] <= 10_000:
-                                strategy.process_retest_entry_tick(symbol, previous[0], price, timestamp)
-                            else:
-                                strategy.observe_live_retest_touch(symbol, price, timestamp)
-                            if symbol in deferred:
-                                strategy.process_deferred_trade_emergency(symbol, price, timestamp)
-                                deferred[symbol].append((price, timestamp))
-                            elif strategy.process_trade_price_tick(symbol, price, timestamp, defer_on_gap=True) is None:
-                                deferred[symbol] = [(price, timestamp)]
+            if not transaction.db.in_transaction:
+                batch_lock.enter_context(writer())
+            transaction.begin(envelope, started_ns, (sequence, digest))
+            kind = event["kind"]
+            if kind == "contracts":
+                engine.contracts = event["contracts"]
+                venue_contracts = event.get("venue_contracts", [])
+                update_price_ticks(engine.contracts)
+                if variant == "lab-c":
+                    remember_venue_stablecoins(event.get("venue_contracts", []))
+            elif kind == "candles":
+                for symbol, interval, rows in event["series"]:
+                    candle_cache.save_candles(symbol, interval, [parse_candle(row) for row in rows])
+            elif kind == "clock":
+                clock_start = time.monotonic_ns()
+                now = event["timestamp"]
+                symbols = [item["symbol"] for item in engine.contracts]
+                if variant != "lab-c":
+                    await engine.evaluate_due_symbols(now)
+                    symbols = get_watchlist(symbols_only=True)
                 else:
-                    raise ValueError(f"Unknown market observation {kind}")
-                sequence, digest = envelope["sequence"], envelope["digest"]
-                updates = {}
-                if kind == "contracts":
-                    updates = {"contracts": engine.contracts, "venue_contracts": venue_contracts}
-                elif kind == "clock":
-                    updates["evaluation_attempted"] = engine.evaluation_attempted
-                    if variant == "lab-c":
-                        updates["deferred"] = deferred
-                elif variant == "lab-c" and kind == "tick":
-                    updates["tick:" + symbol] = last_ticks[symbol]
+                    await engine.evaluate_due_symbols(now, symbols=symbols)
+                    strategy.record_v0962_allocation_if_changed(now)
+                evaluation_done = time.monotonic_ns()
+                strategy.initialize_live_cursors(symbols, now)
+                strategy.expire_unactivated_setups(now)
+                strategy.process_new_5m_bos(symbols, now)
+                strategy.process_new_5m_candles(symbols, now)
+                five_minute_done = time.monotonic_ns()
+                if variant == "lab-c":
+                    cutoffs = {symbol: pending[0][1] for symbol, pending in deferred.items()}
+                    strategy.process_new_1m_candles(symbols, now, tick_cutoffs=cutoffs)
+                    for symbol, pending in list(deferred.items()):
+                        waiting = []
+                        for price, timestamp in pending:
+                            if now - timestamp <= 10_000 and (waiting or
+                                    strategy.process_trade_price_tick(symbol, price, timestamp, defer_on_gap=True) is None):
+                                waiting.append((price, timestamp))
+                        if waiting:
+                            deferred[symbol] = waiting
+                        else:
+                            del deferred[symbol]
+                    cutoffs = {symbol: pending[0][1] for symbol, pending in deferred.items()}
+                    strategy.process_new_1m_candles(symbols, now, tick_cutoffs=cutoffs)
+                else:
+                    strategy.process_new_1m_candles(symbols, now)
+                strategy.record_equity_snapshot(now)
+                clock_done = time.monotonic_ns()
+                if variant == "main" and clock_done - clock_start >= 50_000_000:
+                    print("Main slow clock", envelope["sequence"],
+                          "evaluation/watchlist,5m,1m/equity_ms",
+                          *(round((end - start) / 1e6, 2) for start, end in zip(
+                              (clock_start, evaluation_done, five_minute_done),
+                              (evaluation_done, five_minute_done, clock_done))),
+                          file=sys.stderr, flush=True)
+            elif kind == "tick":
+                # Entry uses ordered trades. B-derived exits remain close-driven.
+                if variant != "lab-c":
+                    strategy.observe_market_tick(event["symbol"], event["price"], event["timestamp"])
+                    strategy.process_entry_tick(event["symbol"], event["price"], event["timestamp"])
+                else:
+                    symbol, price, timestamp = event["symbol"], event["price"], event["timestamp"]
+                    previous = last_ticks.get(symbol)
+                    last_ticks[symbol] = (price, timestamp)
+                    update_ticker(symbol, last_price=price, event_time_ms=timestamp,
+                                  updated_at_ms=event["observed"])
+                    if strategy.execution_symbol_is_relevant(symbol):
+                        if previous is not None and timestamp - previous[1] <= 10_000:
+                            strategy.process_retest_entry_tick(symbol, previous[0], price, timestamp)
+                        else:
+                            strategy.observe_live_retest_touch(symbol, price, timestamp)
+                        if symbol in deferred:
+                            strategy.process_deferred_trade_emergency(symbol, price, timestamp)
+                            deferred[symbol].append((price, timestamp))
+                        elif strategy.process_trade_price_tick(symbol, price, timestamp, defer_on_gap=True) is None:
+                            deferred[symbol] = [(price, timestamp)]
+            else:
+                raise ValueError(f"Unknown market observation {kind}")
+            sequence, digest = envelope["sequence"], envelope["digest"]
+            updates = {}
+            if kind == "contracts":
+                updates = {"contracts": engine.contracts, "venue_contracts": venue_contracts}
+            elif kind == "clock":
+                updates["evaluation_attempted"] = engine.evaluation_attempted
+                if variant == "lab-c":
                     updates["deferred"] = deferred
-                transaction.finish(sequence, digest, updates)
+            elif variant == "lab-c" and kind == "tick":
+                updates["tick:" + symbol] = last_ticks[symbol]
+                updates["deferred"] = deferred
+            more = envelope.get("batch_more", False)
+            transaction.finish(sequence, digest, updates, commit=not more)
+            if more:
+                continue
+            batch_lock.close()
             mirror(sequence, digest)
             print(json.dumps({"sequence": sequence, "digest": digest}), flush=True)
     finally:
-        mirror_db.close()
         transaction.db.close()
+        batch_lock.close()
+        mirror_db.close()
         await engine.close()
 
 

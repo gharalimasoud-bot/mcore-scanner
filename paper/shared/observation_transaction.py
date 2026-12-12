@@ -79,11 +79,11 @@ class ObservationTransaction:
             CREATE TEMP TRIGGER measure_exit AFTER INSERT ON main.v093_trade_events
             WHEN NEW.pnl IS NOT NULL AND NEW.price IS NOT NULL AND
                 (NEW.event_type IN ('STOP_LOSS','EMERGENCY_STOP') OR
-                 NEW.event_type GLOB 'TP[1-8]')
+                 (NEW.event_type GLOB 'TP[1-9]*' AND substr(NEW.event_type,3) NOT GLOB '*[^0-9]*'))
             BEGIN
                 INSERT INTO paper_execution_latency
                     SELECT NULL, sequence, NEW.trade_id,
-                        CASE WHEN NEW.event_type GLOB 'TP[1-8]' THEN 'TP' ELSE 'SL' END,
+                        CASE WHEN (NEW.event_type GLOB 'TP[1-9]*' AND substr(NEW.event_type,3) NOT GLOB '*[^0-9]*') THEN 'TP' ELSE 'SL' END,
                         NEW.timestamp_ms, kind, execution_mark_ns(), venue_ms,
                         received_ns, journal_ns, started_ns
                     FROM execution_context;
@@ -98,6 +98,7 @@ class ObservationTransaction:
                 updated_ns INTEGER NOT NULL
             )""")
         self.market_price = None
+        self.execution_sequences = []
 
     @contextmanager
     def connect(self):
@@ -133,7 +134,8 @@ class ObservationTransaction:
     def begin(self, envelope, started_ns, previous):
         observation = envelope["observation"]
         venue = observation.get("timestamp") if observation["kind"] in ("clock", "tick") else None
-        self.db.execute("BEGIN IMMEDIATE")
+        if not self.db.in_transaction:
+            self.db.execute("BEGIN IMMEDIATE")
         row = self.db.execute("SELECT sequence,digest FROM observation_progress").fetchone()
         if (tuple(row) if row else (0, None)) != previous:
             raise RuntimeError("Account checkpoint advanced during worker startup")
@@ -150,7 +152,7 @@ class ObservationTransaction:
                 observation.get("journal_admission_ns"), envelope.get("journal_committed_ns"), started_ns,
             )
 
-    def finish(self, sequence, digest, state):
+    def finish(self, sequence, digest, state, *, commit=True):
         self.active = False
         self.db.executemany("INSERT OR REPLACE INTO observation_state VALUES(?,?)", (
             (key, json.dumps(value, separators=(",", ":"))) for key, value in state.items()
@@ -161,15 +163,19 @@ class ObservationTransaction:
             self.db.execute("""INSERT OR REPLACE INTO main_market_prices
                 VALUES(?,?,?,?,?,?,?,?,?)""", (*self.market_price, time.time_ns()))
             self.market_price = None
-        self.db.commit()
-        committed_ns = time.time_ns()
-        # A kill here leaves the actual trade and its timing marks intact.
-        # Commit completion is NULL in the report when it wasn't observed.
         if self.db.execute("SELECT 1 FROM paper_execution_latency WHERE sequence=? LIMIT 1",
                            (sequence,)).fetchone():
+            self.execution_sequences.append(sequence)
+        if not commit:
+            return
+        self.db.commit()
+        committed_ns = time.time_ns()
+        # If interrupted here, durable executions retain their write stamps.
+        if self.execution_sequences:
             with self.db:
-                self.db.execute("INSERT INTO paper_execution_commits VALUES(?,?)",
-                                (sequence, committed_ns))
+                self.db.executemany("INSERT INTO paper_execution_commits VALUES(?,?)",
+                                    ((item, committed_ns) for item in self.execution_sequences))
+            self.execution_sequences.clear()
 
 
 def read_legacy(root):
