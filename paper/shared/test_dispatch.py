@@ -134,3 +134,32 @@ def test_deployed_profiles_select_correct_thresholds(comparison, variant, thresh
     result = subprocess.run([sys.executable, "-c", code], cwd=comparison[variant], text=True, check=True,
                             env={**os.environ, "MCORE_PAPER_PROFILE": variant}, capture_output=True, timeout=30)
     assert tuple(json.loads(result.stdout)) == thresholds
+
+
+def test_feed_resumes_after_all_four_account_caches_are_pruned(tmp_path, comparison):
+    from storage import ACCOUNTS, KEEP, prune_step
+
+    symbol = "BTC-SWAP-USDT"
+    duration = 60_000
+    candle = lambda stamp: [stamp, 99, 102, 98, 101, 2, 0, 200, 3]
+    rows = [candle(i * duration) for i in range(KEEP["1m"] + 3)]
+    before = json.loads(deliver(tmp_path, comparison, [
+        {"kind": "candles", "series": [[symbol, "1m", rows]]},
+    ]).stdout)
+    for variant, root in comparison.items():
+        with sqlite3.connect(root / "data" / ACCOUNTS[variant]) as db:
+            assert prune_step(db, ("", ""), True) == ((symbol, "1m"), 3)
+            assert db.execute("SELECT MIN(timestamp) FROM candles").fetchone() == (3 * duration,)
+    stamp = rows[-1][0] + duration
+    after = json.loads(deliver(tmp_path, comparison, [
+        {"kind": "candles", "series": [[symbol, "1m", [candle(stamp)]]]},
+    ]).stdout)
+    assert after["sequence"] == before["sequence"] + 1
+    for variant, root in comparison.items():
+        with sqlite3.connect(root / "data" / ACCOUNTS[variant]) as db:
+            assert db.execute("SELECT COUNT(*),MAX(timestamp) FROM candles").fetchone() == (KEEP["1m"] + 1, stamp)
+        with sqlite3.connect(root / "data" / "feed-progress.sqlite3") as db:
+            assert db.execute("SELECT sequence,digest FROM progress").fetchone() == (after["sequence"], after["digest"])
+    with sqlite3.connect(tmp_path / "market.sqlite3") as db:
+        payload = db.execute("SELECT payload FROM observations WHERE sequence=?", (before["sequence"],)).fetchone()[0]
+        assert json.loads(payload)["series"][0][2] == rows
