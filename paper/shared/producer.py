@@ -119,15 +119,14 @@ async def stream(feed, source, duration=None):
 
     async def dispatch():
         while True:
-            event = await queue.get()
+            batch = [await queue.get()]
+            while len(batch) < 32 and not queue.empty():
+                batch.append(queue.get_nowait())
             try:
-                # The stamps were validated against a common observer clock.
-                # If delivery itself is delayed, all engines discard the tick.
-                if event["kind"] == "tick" and time.time_ns() // 1_000_000 - event["timestamp"] > 10_000:
-                    continue
-                await feed.publish(event)
+                await feed.publish_many(batch)
             finally:
-                queue.task_done()
+                for _ in batch:
+                    queue.task_done()
 
     async def stop_after_drain():
         await stopping.wait()

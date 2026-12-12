@@ -4,16 +4,17 @@ from app.core.database import get_db
 from app.trading.paper_profile import DIRECTION_MINIMUM as THRESHOLD
 
 
-def get_watchlist(limit=600):
+def get_watchlist(limit=600, *, symbols_only=False):
+    fields = "e.symbol" if symbols_only else """
+            e.*,
+            (SELECT c.close FROM candles c WHERE c.symbol=e.symbol AND c.interval='1m'
+             ORDER BY c.timestamp DESC LIMIT 1) AS current_price,
+            (SELECT c.timestamp FROM candles c WHERE c.symbol=e.symbol AND c.interval='1m'
+             ORDER BY c.timestamp DESC LIMIT 1) AS current_price_timestamp
+    """
     with get_db() as db:
-        rows = db.execute("""
-            SELECT e.*,
-                   (SELECT c.close FROM candles c
-                    WHERE c.symbol=e.symbol AND c.interval='1m'
-                    ORDER BY c.timestamp DESC LIMIT 1) AS current_price,
-                   (SELECT c.timestamp FROM candles c
-                    WHERE c.symbol=e.symbol AND c.interval='1m'
-                    ORDER BY c.timestamp DESC LIMIT 1) AS current_price_timestamp
+        rows = db.execute(f"""
+            SELECT {fields}
             FROM signal_evaluations e
             JOIN (
                 SELECT symbol, MAX(analyzed_at) AS latest
@@ -24,6 +25,8 @@ def get_watchlist(limit=600):
             ORDER BY MAX(COALESCE(e.long_score,0),COALESCE(e.short_score,0)) DESC
             LIMIT ?
         """, (THRESHOLD, THRESHOLD, limit)).fetchall()
+    if symbols_only:
+        return [row["symbol"] for row in rows]
     result = []
     for r in rows:
         d = dict(r)

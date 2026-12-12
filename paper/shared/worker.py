@@ -113,18 +113,21 @@ async def run(variant, root):
                     for symbol, interval, rows in event["series"]:
                         candle_cache.save_candles(symbol, interval, [parse_candle(row) for row in rows])
                 elif kind == "clock":
+                    clock_start = time.monotonic_ns()
                     now = event["timestamp"]
                     symbols = [item["symbol"] for item in engine.contracts]
                     if variant != "lab-c":
                         await engine.evaluate_due_symbols(now)
-                        symbols = [row["symbol"] for row in get_watchlist()]
+                        symbols = get_watchlist(symbols_only=True)
                     else:
                         await engine.evaluate_due_symbols(now, symbols=symbols)
                         strategy.record_v0962_allocation_if_changed(now)
+                    evaluation_done = time.monotonic_ns()
                     strategy.initialize_live_cursors(symbols, now)
                     strategy.expire_unactivated_setups(now)
                     strategy.process_new_5m_bos(symbols, now)
                     strategy.process_new_5m_candles(symbols, now)
+                    five_minute_done = time.monotonic_ns()
                     if variant == "lab-c":
                         cutoffs = {symbol: pending[0][1] for symbol, pending in deferred.items()}
                         strategy.process_new_1m_candles(symbols, now, tick_cutoffs=cutoffs)
@@ -143,6 +146,14 @@ async def run(variant, root):
                     else:
                         strategy.process_new_1m_candles(symbols, now)
                     strategy.record_equity_snapshot(now)
+                    clock_done = time.monotonic_ns()
+                    if variant == "main" and clock_done - clock_start >= 50_000_000:
+                        print("Main slow clock", envelope["sequence"],
+                              "evaluation/watchlist,5m,1m/equity_ms",
+                              *(round((end - start) / 1e6, 2) for start, end in zip(
+                                  (clock_start, evaluation_done, five_minute_done),
+                                  (evaluation_done, five_minute_done, clock_done))),
+                              file=sys.stderr, flush=True)
                 elif kind == "tick":
                     # Entry uses ordered trades. B-derived exits remain close-driven.
                     if variant != "lab-c":

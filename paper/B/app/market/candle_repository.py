@@ -100,3 +100,16 @@ def load_closed_candles_after(
         )
         for row in rows
     ]
+
+
+def latest_closed_timestamps(db, symbols, interval, latest_closed):
+    requested = ",".join("(?)" for _ in symbols)
+    return db.execute(f"""
+        WITH requested(symbol) AS (VALUES {requested})
+        SELECT r.symbol, (
+            SELECT c.timestamp FROM candles c
+            WHERE c.symbol=r.symbol AND c.interval=? AND c.timestamp<=?
+            ORDER BY c.timestamp DESC LIMIT 1
+        ) AS ts FROM requested r
+        ORDER BY r.symbol
+    """, [*symbols, interval, latest_closed]).fetchall()

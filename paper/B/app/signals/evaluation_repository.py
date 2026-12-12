@@ -56,30 +56,29 @@ def get_due_evaluation_symbols(symbols, attempted=None, server_time=None):
 
     attempted = attempted or {}
     init_evaluation_table()
-    placeholders = ",".join("?" for _ in symbols)
-
+    symbols = list(dict.fromkeys(symbols))
+    requested = ",".join("(?)" for _ in symbols)
     duration_15m = 900_000
-    latest_closed = (
-        (server_time // duration_15m) * duration_15m
-    ) - duration_15m
+    latest_closed = (server_time // duration_15m - 1) * duration_15m
 
     with get_db() as db:
         rows = db.execute(f"""
-            SELECT c.symbol, MAX(c.timestamp) AS source_timestamp
-            FROM candles c
-            WHERE c.interval = '15m'
-              AND c.timestamp <= ?
-              AND c.symbol IN ({placeholders})
-            GROUP BY c.symbol
-            HAVING MAX(c.timestamp) > COALESCE(
-                (
-                    SELECT MAX(e.source_timestamp)
-                    FROM signal_evaluations e
-                    WHERE e.symbol = c.symbol
-                ), 0
+            WITH requested(symbol) AS (VALUES {requested}),
+            latest AS MATERIALIZED (
+                SELECT r.symbol, (
+                    SELECT c.timestamp FROM candles c
+                    WHERE c.symbol = r.symbol AND c.interval = '15m' AND c.timestamp <= ?
+                    ORDER BY c.timestamp DESC LIMIT 1
+                ) AS source_timestamp
+                FROM requested r
             )
-            ORDER BY source_timestamp ASC, c.symbol ASC
-        """, [latest_closed, *symbols]).fetchall()
+            SELECT symbol, source_timestamp FROM latest
+            WHERE source_timestamp > COALESCE((
+                SELECT MAX(e.source_timestamp) FROM signal_evaluations e
+                WHERE e.symbol = latest.symbol
+            ), 0)
+            ORDER BY source_timestamp ASC, symbol ASC
+        """, [*symbols, latest_closed]).fetchall()
 
     return [
         (row["symbol"], row["source_timestamp"])

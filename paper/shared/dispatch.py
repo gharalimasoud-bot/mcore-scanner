@@ -46,6 +46,9 @@ class Feed:
         ))
         self.pending_bytes = sum(size for _, size in self.pending)
         self.journal_commits = {}
+        self.ack_timer = None
+        self.ack_due = asyncio.Event()
+        self.ack_task = None
         self.max_lag = max_lag
         self.synchronized = synchronized
         self.processes = {}
@@ -90,6 +93,7 @@ class Feed:
             self.prices.setdefault(tick["symbol"], tick["timestamp"])
 
         loop = asyncio.get_running_loop()
+        self.ack_task = loop.create_task(self.persist_acknowledgements())
         ready = {profile: loop.create_future() for profile in roots}
         for profile, root in roots.items():
             self.tasks[profile] = asyncio.create_task(self.deliver(profile, root, paths[profile], ready[profile]))
@@ -99,6 +103,8 @@ class Feed:
 
     async def wait_for(self, predicate):
         while not predicate():
+            if self.ack_task is not None and self.ack_task.done():
+                self.ack_task.result()
             self.changed.clear()
             await self.changed.wait()
 
@@ -162,6 +168,30 @@ class Feed:
 
     def advance(self, profile, sequence):
         self.checkpoints[profile] = sequence
+        if min(self.checkpoints.values()) > self.acknowledged and self.ack_timer is None:
+            if self.synchronized:
+                self.flush_acknowledgements()
+            else:
+                self.ack_timer = asyncio.get_running_loop().call_later(0.005, self.ack_due.set)
+        self.changed.set()
+
+    async def persist_acknowledgements(self):
+        while True:
+            await self.ack_due.wait()
+            self.ack_due.clear()
+            try:
+                self.flush_acknowledgements()
+            except sqlite3.OperationalError as error:
+                if error.sqlite_errorcode not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                    self.changed.set()
+                    raise
+                await asyncio.sleep(0.005)
+                self.ack_due.set()
+
+    def flush_acknowledgements(self):
+        if self.ack_timer is not None:
+            self.ack_timer.cancel()
+            self.ack_timer = None
         through = min(self.checkpoints.values())
         if through > self.acknowledged:
             with self.db:
@@ -175,37 +205,62 @@ class Feed:
         self.changed.set()
 
     async def publish(self, event):
-        estimated_size = len(canonical(event).encode()) + 64
-        if estimated_size > MAX_PENDING_BYTES:
-            raise ValueError("Observation exceeds the pending journal limit")
-        await self.wait_for(lambda: self.sequence - self.acknowledged < self.max_lag
-                            and self.pending_bytes + estimated_size <= MAX_PENDING_BYTES)
-        if event["kind"] == "tick":
-            stamp = event["timestamp"]
-            if (not math.isfinite(event["price"]) or event["price"] <= 0
-                or not 0 <= event["observed"] - stamp <= 10_000
-                or ("received_ns" in event and time.time_ns() // 1_000_000 - stamp > 10_000)
-                or stamp <= self.prices.get(event["symbol"], -1)):
-                return False
-            self.prices[event["symbol"]] = stamp
-        if "received_ns" in event:
-            event = {**event, "journal_admission_ns": time.time_ns()}
-        payload = canonical(event)
-        sequence = self.sequence + 1
-        digest = hashlib.sha256(((self.digest or "") + payload).encode()).hexdigest()
-        with self.db:
-            self.db.execute("INSERT INTO observations VALUES(?,?,?,0)", (sequence, digest, payload))
-        if "received_ns" in event:
-            self.journal_commits[sequence] = time.time_ns()
-        self.sequence, self.digest = sequence, digest
-        size = len(payload.encode())
-        self.pending.append((sequence, size))
-        self.pending_bytes += size
-        self.changed.set()
-        await asyncio.sleep(0)
-        if self.synchronized:
-            await self.drain()
-        return True
+        return bool(await self.publish_many([event]))
+
+    async def publish_many(self, events):
+        accepted = 0
+        offset = 0
+        while offset < len(events):
+            estimated_size = len(canonical(events[offset]).encode()) + 64
+            if estimated_size > MAX_PENDING_BYTES:
+                raise ValueError("Observation exceeds the pending journal limit")
+            await self.wait_for(lambda: self.sequence - self.acknowledged < self.max_lag
+                                and self.pending_bytes + estimated_size <= MAX_PENDING_BYTES)
+            rows = []
+            recent = {}
+            reserved = self.pending_bytes
+            sequence, digest = self.sequence, self.digest
+            with self.db:
+                while offset < len(events):
+                    event = events[offset]
+                    if (sequence - self.acknowledged >= self.max_lag
+                            or reserved + len(canonical(event).encode()) + 64 > MAX_PENDING_BYTES):
+                        break
+                    offset += 1
+                    if event["kind"] == "tick":
+                        symbol, stamp = event["symbol"], event["timestamp"]
+                        if (not math.isfinite(event["price"]) or event["price"] <= 0
+                            or not 0 <= event["observed"] - stamp <= 10_000
+                            or ("received_ns" in event and time.time_ns() // 1_000_000 - stamp > 10_000)
+                            or stamp <= recent.get(symbol, self.prices.get(symbol, -1))):
+                            continue
+                        recent[symbol] = stamp
+                    timed = "received_ns" in event
+                    if timed:
+                        event = {**event, "journal_admission_ns": time.time_ns()}
+                    payload = canonical(event)
+                    sequence += 1
+                    digest = hashlib.sha256(((digest or "") + payload).encode()).hexdigest()
+                    size = len(payload.encode())
+                    self.db.execute("INSERT INTO observations VALUES(?,?,?,0)", (sequence, digest, payload))
+                    rows.append((sequence, size, timed))
+                    reserved += size
+                    if self.synchronized:
+                        break
+            committed = time.time_ns()
+            self.prices.update(recent)
+            self.sequence, self.digest = sequence, digest
+            self.pending_bytes = reserved
+            for number, size, timed in rows:
+                self.pending.append((number, size))
+                if timed:
+                    self.journal_commits[number] = committed
+            accepted += len(rows)
+            self.changed.set()
+            await asyncio.sleep(0)
+            if self.synchronized:
+                await self.drain()
+        return accepted
 
     async def drain(self):
         await self.wait_for(lambda: self.acknowledged == self.sequence)
@@ -214,7 +269,13 @@ class Feed:
         for task in self.tasks.values():
             task.cancel()
         await asyncio.gather(*self.tasks.values(), return_exceptions=True)
-        self.db.close()
+        if self.ack_task is not None:
+            self.ack_task.cancel()
+            await asyncio.gather(self.ack_task, return_exceptions=True)
+        try:
+            self.flush_acknowledgements()
+        finally:
+            self.db.close()
 
 
 async def run(args):

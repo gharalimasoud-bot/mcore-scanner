@@ -13,7 +13,7 @@ from typing import Iterable
 from app.core import database
 from app.core.database import get_db
 from app.signals.evaluation_repository import get_evaluation_for_source
-from app.market.candle_repository import load_closed_candles, load_closed_candles_after
+from app.market.candle_repository import latest_closed_timestamps, load_closed_candles, load_closed_candles_after
 from app.strategy.ob_hybrid import (
     PAPER_FEE_RATE, TARGET_RR, net_pnl, net_target_prices,
     Candle, OrderBlock, Trade, Swing, build_hybrid_ob, atr, confirmed_pivots,
@@ -299,19 +299,16 @@ def initialize_live_cursors(symbols: Iterable[str], server_time: int) -> None:
         return
     marks = ",".join("?" for _ in symbols)
     with get_db() as db:
-        rows = db.execute(
-            f"SELECT symbol,MAX(timestamp) AS ts FROM candles "
-            f"WHERE interval='5m' AND timestamp<=? AND symbol IN ({marks}) GROUP BY symbol",
-            [latest_closed, *symbols],
-        ).fetchall()
         existing = {r[0] for r in db.execute(
             "SELECT symbol FROM v093_runtime_cursor WHERE interval='5m'"
         ).fetchall()}
-        db.executemany(
-            "INSERT OR IGNORE INTO v093_runtime_cursor(symbol,interval,last_timestamp) VALUES(?,'5m',?)",
-            [(r["symbol"], int(r["ts"])) for r in rows
-             if r["symbol"] not in existing and r["ts"] is not None],
-        )
+        missing = [symbol for symbol in symbols if symbol not in existing]
+        if missing:
+            rows = latest_closed_timestamps(db, missing, "5m", latest_closed)
+            db.executemany(
+                "INSERT OR IGNORE INTO v093_runtime_cursor(symbol,interval,last_timestamp) VALUES(?,'5m',?)",
+                [(r["symbol"], int(r["ts"])) for r in rows if r["ts"] is not None],
+            )
         # Advance scanner cursors for symbols no longer in Watchlist so a later
         # re-entry cannot replay candles from the period they were excluded.
         if symbols:
@@ -350,11 +347,7 @@ def process_new_5m_bos(symbols: Iterable[str], server_time: int) -> int:
     latest_closed = ((server_time // duration_5m) * duration_5m) - duration_5m
     marks = ",".join("?" for _ in symbols)
     with get_db() as db:
-        latest_rows = db.execute(
-            f"SELECT symbol,MAX(timestamp) AS ts FROM candles WHERE interval='5m' "
-            f"AND timestamp<=? AND symbol IN ({marks}) GROUP BY symbol",
-            [latest_closed, *symbols],
-        ).fetchall()
+        latest_rows = latest_closed_timestamps(db, symbols, "5m", latest_closed)
         cursor_rows = db.execute(
             f"SELECT symbol,last_timestamp FROM v093_runtime_cursor "
             f"WHERE interval='5m' AND symbol IN ({marks})", symbols
