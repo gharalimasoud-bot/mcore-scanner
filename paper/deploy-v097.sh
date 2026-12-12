@@ -58,7 +58,10 @@ for unit in "${new_units[@]}"; do
     [[ ! -e "/etc/systemd/system/$unit" && ! -L "/etc/systemd/system/$unit" ]]
 done
 [[ $(gitm -C "$legacy/src" remote get-url origin) == "$scanner_url" ]]
-[[ $(gitm -C "$legacy_app" remote get-url origin) == "$core_url" ]]
+case "$(gitm -C "$legacy_app" remote get-url origin)" in
+    "$core_url"|git@github.com:gharalimasoud-bot/mcore.git) ;;
+    *) die 'Unexpected M-CORE source remote.' ;;
+esac
 [[ $(gitm -C "$legacy_app" rev-parse HEAD) == "$base" ]]
 [[ -x "$python" ]]
 curl -fsS --max-time 5 http://127.0.0.1:8000/api/health |
