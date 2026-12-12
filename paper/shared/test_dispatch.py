@@ -323,6 +323,37 @@ os.kill(os.getpid(), signal.SIGKILL)
     assert summarize([None, 2, 5]) == {"samples": 2, "p95": 5, "max": 5}
 
 
+def test_entry_revision_archives_pending_once_without_deleting_history(tmp_path):
+    from entry_v097 import prepare
+
+    with sqlite3.connect(tmp_path / "entry.sqlite") as db:
+        db.executescript("""
+            CREATE TABLE ob_setups(ob_id TEXT PRIMARY KEY,status TEXT,score REAL);
+            CREATE TABLE v093_setup_events(ob_id TEXT,event_type TEXT,timestamp_ms INTEGER,details_json TEXT);
+            INSERT INTO ob_setups VALUES('pending','WAITING_1M_RETEST',81),('active','ACTIVE',92),
+                                       ('closed','CLOSED',74);
+            INSERT INTO v093_setup_events VALUES('pending','OB_CREATED',1000,'{}');
+        """)
+        db.execute("BEGIN")
+        prepare(db, 2000)
+        prepare(db, 3000)
+        assert db.execute("SELECT ob_id,status,score FROM ob_setups ORDER BY ob_id").fetchall() == [
+            ("active", "ACTIVE", 92), ("closed", "CLOSED", 74), ("pending", "STRATEGY_REPLACED", 81)]
+        assert db.execute("SELECT event_type,timestamp_ms FROM v093_setup_events ORDER BY rowid").fetchall() == [
+            ("OB_CREATED", 1000), ("STRATEGY_REPLACED", 2000)]
+
+
+def test_entry_body_math_and_structural_stop_do_not_use_the_ob_edge():
+    from decimal import Decimal
+    from entry_v097 import body_lengths, swing_stop
+
+    assert body_lengths("LONG", 99.7, 100.3, 100) == (Decimal("0.3"), Decimal("0.6"))
+    assert body_lengths("SHORT", 100.3, 99.7, 100) == (Decimal("0.3"), Decimal("0.6"))
+    assert body_lengths("LONG", 101, 101, 100) == (0, 0)
+    assert swing_stop("LONG", 98, "0.1") == 97.9
+    assert swing_stop("SHORT", 102, "0.1") == 102.1
+
+
 @pytest.mark.parametrize("direction", ["LONG", "SHORT"])
 @pytest.mark.parametrize("outcome", ["entry", "stop", "expiry"])
 def test_v097_entry_sequence_in_every_profile(tmp_path, comparison, direction, outcome):

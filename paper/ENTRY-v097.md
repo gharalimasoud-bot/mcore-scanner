@@ -1,0 +1,13 @@
+# v0.97 paper entry rules, revision 2
+
+Main and all three Labs use the same ordered entry state machine. Each engine keeps its existing scoring, admission, sizing, fees, targets, exits and risk controls.
+
+- A closed 5m bar qualifies when its inclusive high–low range intersects the OB. The existing per-setup 5m cursor still requires contiguous closed bars.
+- Eligible closed 1m bars open at or after the 5m close and close strictly beyond the directional edge. The denominator is the sum of their full bodies. The numerator is the sum of the portions outside the edge. Wicks and doji bodies add nothing. Exact decimal arithmetic applies an inclusive 50% threshold. The saved 1m cursor prevents duplicates and waits for missing preceding bars.
+- A retest requires an observed tick in the OB, including its boundaries. A gap across the entire OB without an in-OB tick does not establish a retest. After retest, travel through the opposite OB edge is allowed. A tick at or beyond an already-known stop invalidates the setup. A closed minute entirely after the stop became known can also establish a breach.
+- A later tick must move in the intended direction and reach or cross the entry edge. A tick at the boundary can be the endpoint of a directional crossing. A subsequent move out of the OB from its boundary also qualifies. Equal prices, adverse moves and bounces within the OB cannot trigger entry. If an admission gate blocks entry, another directional crossing is needed.
+- The paper entry is recorded at OB_HIGH for LONG or OB_LOW for SHORT. The activation event separately records the tick price and timestamp. A confirmed structural swing on the protective side of entry is required. The initial structural stop uses a 0.05% buffer past the swing, rounded away from it with the venue tick size, with no OB-edge clamp. The first valid stop known during the confirmed phase stays fixed through the retest. The existing maximum stop distance also applies to the revised entry. Lab C keeps its readiness and accounting controls, and previously opened trades retain their revision-specific exit behavior.
+- Each signal expires exactly four hours after its own stored creation time. A tick at expiry is ineligible. A clock observation records expiration if the signal is still pending.
+- The pre-entry TP2 safeguard still applies to eligible closed bars and observed ticks. Its hypothetical target uses the boundary entry and swing-only stop. The cutover records a STRATEGY_REPLACED history event for each older pending signal and preserves the existing setup and trade rows.
+
+Entry state and activation audit records share the worker's atomic checkpoint transaction. The ordered journal, batching, paper account paths and Main process priority are reused.
