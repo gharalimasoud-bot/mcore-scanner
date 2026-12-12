@@ -92,7 +92,7 @@ def make_trade(row, variant, executions, events, rate=FEE):
     quantity = row["initial_quantity"]
     if row["status"] == VOID:
         return Trade(row, sign, quantity, rate, 0.0, [], True)
-    if variant == "B":
+    if variant != "lab-c":
         entry_fee = quantity * row["entry_price"] * rate
         fills = b_fills(row, events, rate)
     else:
@@ -106,7 +106,7 @@ def make_trade(row, variant, executions, events, rate=FEE):
                                  abs_tol=1e-8, rel_tol=1e-8))
     # Independently validate B's inferred fill accounting against its stored net.
     trade = Trade(row, sign, quantity, rate, entry_fee, fills, complete)
-    if variant == "B" and complete:
+    if variant != "lab-c" and complete:
         _, net, _, _ = trade.values()
         trade.complete = math.isclose(net, row["realized_pnl"], abs_tol=1e-7, rel_tol=1e-8)
     return trade

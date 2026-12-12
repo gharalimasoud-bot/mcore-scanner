@@ -1,28 +1,29 @@
 """Persistence and live-candle orchestration for M-CORE v0.93 OB Hybrid."""
 from __future__ import annotations
 
+from contextlib import contextmanager
+import fcntl
 import json
 import uuid
 import time
+from math import isfinite
 from typing import Iterable
 
+from app.core import database
 from app.core.database import get_db
 from app.signals.evaluation_repository import get_evaluation_for_source
 from app.market.candle_repository import load_closed_candles, load_closed_candles_after
 from app.strategy.ob_hybrid import (
-    PAPER_FEE_RATE, net_pnl, net_target_prices,
+    PAPER_FEE_RATE, TARGET_RR, net_pnl, net_target_prices,
     Candle, OrderBlock, Trade, Swing, build_hybrid_ob, atr, confirmed_pivots,
     confirmation_body_percent, ob_invalidated,
     LEVERAGE, MAX_STOP_DISTANCE_ATR, calculate_initial_stop, calculate_cycle_stop,
 )
 
-INITIAL_EQUITY = 1000.0
-MARGIN_ALLOCATION = 0.01  # 1% of equity is margin, not notional.
-MAX_OPEN_TRADES = 10
-MAX_LONG_TRADES = 5
-MAX_SHORT_TRADES = 5
+from app.trading.paper_profile import DIRECTION_MINIMUM, OB_MINIMUM_EXCLUSIVE
+from app.trading.paper_risk import INITIAL_EQUITY, admission_margin, btc_intervals, slot_allocation
 SETUP_TTL_MS = 24 * 60 * 60 * 1000
-MIN_WAITING_OB_SCORE = 60.0
+MIN_WAITING_OB_SCORE = OB_MINIMUM_EXCLUSIVE
 STRATEGY_REVISION = "v093-5m-primary-1"
 
 
@@ -121,12 +122,14 @@ def init_v093_schema() -> None:
             ("cycle_pending_since_ms", "INTEGER"),
             ("capacity_released", "INTEGER NOT NULL DEFAULT 0"),
             ("entry_ob_score", "REAL NOT NULL DEFAULT 0"),
+            ("btc_sma_snapshot_json", "TEXT"),
         ):
             if name not in trade_columns:
                 db.execute(f"ALTER TABLE v093_trades ADD COLUMN {name} {declaration}")
         columns = {r["name"] for r in db.execute("PRAGMA table_info(ob_setups)").fetchall()}
-        if "expires_at_ms" not in columns:
-            db.execute("ALTER TABLE ob_setups ADD COLUMN expires_at_ms INTEGER")
+        for name, declaration in (("expires_at_ms", "INTEGER"), ("direction_score", "REAL")):
+            if name not in columns:
+                db.execute(f"ALTER TABLE ob_setups ADD COLUMN {name} {declaration}")
         db.execute("UPDATE ob_setups SET expires_at_ms=created_at_ms+? WHERE expires_at_ms IS NULL",
                    (SETUP_TTL_MS,))
 
@@ -187,7 +190,7 @@ def init_v093_schema() -> None:
         db.execute("INSERT OR REPLACE INTO system_state(key,value) VALUES('leverage','10')")
         db.execute("INSERT OR REPLACE INTO trading_meta(key,value) VALUES('leverage','10')")
         db.execute("INSERT OR IGNORE INTO trading_meta(key,value) VALUES('initial_equity','1000')")
-        db.execute("INSERT OR IGNORE INTO trading_meta(key,value) VALUES('allocation_percent','1')")
+        db.execute("INSERT OR IGNORE INTO trading_meta(key,value) VALUES('allocation_percent','5')")
         db.execute("""
             CREATE TABLE IF NOT EXISTS v093_equity_snapshots (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -393,7 +396,7 @@ def process_new_5m_bos(symbols: Iterable[str], server_time: int) -> int:
                 setup_status = "REJECTED_LOW_OB_SCORE"
             elif direction_evaluation is None:
                 setup_status = "REJECTED_NO_DIRECTION_EVALUATION"
-            elif direction_score is None or float(direction_score) < 70.0:
+            elif direction_score is None or float(direction_score) < DIRECTION_MINIMUM:
                 setup_status = "REJECTED_LOW_DIRECTION_SCORE"
             else:
                 setup_status = "WAITING_5M_CONFIRMATION"
@@ -406,12 +409,12 @@ def process_new_5m_bos(symbols: Iterable[str], server_time: int) -> int:
                 db.execute(
                     """INSERT INTO ob_setups(
                         ob_id,symbol,direction,ob_high,ob_low,entry,score,score_json,
-                        created_at_ms,expires_at_ms,bos_swing_price,status,leverage,last_5m_processed_ms)
-                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        created_at_ms,expires_at_ms,bos_swing_price,status,leverage,last_5m_processed_ms,direction_score)
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (ob.ob_id, ob.symbol, ob.direction, ob.high, ob.low, ob.entry,
                      ob.score, json.dumps(ob.score_parts), ob.created_at,
                      ob.created_at + SETUP_TTL_MS, ob.bos_swing_price,
-                     setup_status, LEVERAGE, candle.timestamp),
+                     setup_status, LEVERAGE, candle.timestamp, direction_score),
                 )
             lower_1m = _candles(symbol, "1m", server_time, 1)
             if lower_1m:
@@ -446,7 +449,7 @@ def process_new_5m_bos(symbols: Iterable[str], server_time: int) -> int:
                     ob.ob_id, "OB_DIRECTION_SCORE_REJECTED", ob.created_at,
                     {"direction": ob.direction,
                      "direction_score": direction_score,
-                     "minimum_inclusive": 70.0,
+                     "minimum_inclusive": DIRECTION_MINIMUM,
                      "source_timestamp": direction_source_timestamp,
                      "reason": "direction_score_below_threshold"},
                 )
@@ -553,28 +556,19 @@ def _set_setup_status(ob_id: str, status: str) -> None:
         db.execute("UPDATE ob_setups SET status=? WHERE ob_id=?", (status, ob_id))
 
 
-def _equity() -> float:
-    with get_db() as db:
-        row = db.execute("SELECT value FROM trading_meta WHERE key='initial_equity'").fetchone()
-        initial = float(row[0]) if row else INITIAL_EQUITY
-        pnl = db.execute("SELECT COALESCE(SUM(realized_pnl),0) FROM v093_trades").fetchone()[0]
-    return max(0.0, initial + float(pnl))
+# Workers update this from their identical, ordered market stream.
+_latest_ticks: dict[str, tuple[float, int]] = {}
 
 
-def _open_trade_count(direction: str | None = None) -> int:
-    with get_db() as db:
-        if direction:
-            return db.execute("""SELECT COUNT(*) FROM v093_trades
-                WHERE status='ACTIVE' AND COALESCE(capacity_released,0)=0 AND direction=?""",
-                              (direction,)).fetchone()[0]
-        return db.execute("""SELECT COUNT(*) FROM v093_trades
-            WHERE status='ACTIVE' AND COALESCE(capacity_released,0)=0""").fetchone()[0]
+def observe_market_tick(symbol: str, price: float, timestamp: int) -> None:
+    _latest_ticks[symbol] = (price, timestamp)
 
 
-def _symbol_has_active_trade(symbol: str) -> bool:
-    with get_db() as db:
-        return db.execute("SELECT 1 FROM v093_trades WHERE symbol=? AND status='ACTIVE'",
-                          (symbol,)).fetchone() is not None
+def _paper_mark(symbol: str, as_of_ms: int) -> float | None:
+    price, timestamp = _latest_ticks.get(symbol, (0.0, -1))
+    if 0 <= as_of_ms - timestamp <= 30_000 and isfinite(price) and price > 0:
+        return price
+    return None
 
 
 def _candles_since(symbol: str, start_timestamp: int, end_timestamp: int, limit: int = 10_000) -> list[Candle]:
@@ -604,17 +598,9 @@ def _activate_setup(setup: dict, candle: Candle) -> bool:
         setup["_rejected"] = True
         return False
 
-    if _open_trade_count() >= MAX_OPEN_TRADES or _open_trade_count(setup["direction"]) >= (MAX_LONG_TRADES if setup["direction"] == "LONG" else MAX_SHORT_TRADES):
-        return False
-    if _symbol_has_active_trade(setup["symbol"]):
-        return False
-    margin = _equity() * MARGIN_ALLOCATION
-    if margin <= 0:
-        return False
-    trade_id = uuid.uuid4().hex
-    trade = Trade(trade_id, setup["symbol"], setup["direction"], setup["entry"], margin, LEVERAGE,
-                  fee_rate=PAPER_FEE_RATE)
-    trade.stop_pending_since = activation_at_ms
+    with get_db() as db:
+        if admission_margin(db, setup["symbol"], setup["direction"], activation_at_ms, _paper_mark) is None:
+            return False
     candles_1m = _candles_since(setup["symbol"], setup["created_at_ms"], activation_at_ms)
     # Use a 1m swing confirmed at/before entry, formed after the OB break.
     pivots = [p for p in confirmed_pivots(candles_1m, "1m")
@@ -623,36 +609,49 @@ def _activate_setup(setup: dict, candle: Candle) -> bool:
     swing = next((p for p in reversed(pivots) if p.kind == wanted), None)
     if swing:
         average = atr(candles_1m, 14) or swing.atr_at_pivot
-        candidate = calculate_initial_stop(trade.direction, swing, _ob_from_row(setup), average)
-        if average > 0 and abs(trade.entry - candidate) > MAX_STOP_DISTANCE_ATR * average:
+        candidate = calculate_initial_stop(setup["direction"], swing, _ob_from_row(setup), average)
+        if average > 0 and abs(setup["entry"] - candidate) > MAX_STOP_DISTANCE_ATR * average:
             _set_setup_status(setup["ob_id"], "REJECTED_STOP_TOO_WIDE")
             _record_setup_event(setup["ob_id"], "STOP_DISTANCE_REJECTED", activation_at_ms,
-                                {"distance": abs(trade.entry-candidate), "max_atr": MAX_STOP_DISTANCE_ATR})
+                                {"distance": abs(setup["entry"]-candidate), "max_atr": MAX_STOP_DISTANCE_ATR})
             setup["_rejected"] = True
             return False
-        trade.update_stop_after_confirmed_swing(swing, _ob_from_row(setup), average,
-                                                recorded_at_ms=activation_at_ms)
-
     with get_db() as db:
+        db.execute("BEGIN IMMEDIATE")
+        current = db.execute("SELECT status FROM ob_setups WHERE ob_id=?", (setup["ob_id"],)).fetchone()
+        if current is None or current["status"] != "WAITING_1M_RETEST":
+            return False
+        intervals = btc_intervals(db, activation_at_ms, _paper_mark)
+        allocation = slot_allocation(intervals)
+        margin = admission_margin(db, setup["symbol"], setup["direction"], activation_at_ms,
+                                  _paper_mark, slots=allocation)
+        if margin is None:
+            return False
+        trade = Trade(uuid.uuid4().hex, setup["symbol"], setup["direction"], setup["entry"],
+                      margin, LEVERAGE, fee_rate=PAPER_FEE_RATE)
+        trade.stop_pending_since = activation_at_ms
+        if swing:
+            trade.update_stop_after_confirmed_swing(swing, _ob_from_row(setup), average,
+                                                    recorded_at_ms=activation_at_ms)
         db.execute("""INSERT INTO v093_trades(
             trade_id,ob_id,symbol,direction,entry_price,margin_usd,leverage,
             initial_quantity,remaining_quantity,initial_stop,stop_loss,targets_json,
             target_index,realized_pnl,status,opened_at_ms,stop_pending_since_ms,stop_updates_json,
-            cycle_number,cycle_entry_price,cycle_pending_since_ms,entry_ob_score)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            cycle_number,cycle_entry_price,cycle_pending_since_ms,entry_ob_score,btc_sma_snapshot_json)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (trade.trade_id, setup["ob_id"], setup["symbol"], setup["direction"],
              trade.entry, margin, LEVERAGE, trade.initial_quantity, trade.remaining_quantity,
              trade.initial_stop, trade.stop, json.dumps(trade.targets), trade.target_index,
              0.0, "ACTIVE", activation_at_ms, trade.stop_pending_since,
              json.dumps(trade.stop_updates), trade.cycle_number, trade.cycle_entry_price,
-             trade.cycle_pending_since_ms, entry_ob_score))
+             trade.cycle_pending_since_ms, entry_ob_score, json.dumps({"intervals": intervals, **allocation})))
         db.execute("""UPDATE ob_setups SET status='ACTIVE',entry_activated_at_ms=?,margin_usd=?,trade_id=?,
                     initial_stop=?,stop_set_at_ms=?,stop_pending_since_ms=?,targets_json=? WHERE ob_id=?""",
-                   (activation_at_ms, margin, trade_id, trade.stop,
+                   (activation_at_ms, margin, trade.trade_id, trade.stop,
                     trade.stop_updates[-1]["timestamp"] if trade.stop_updates else None,
                     trade.stop_pending_since, json.dumps(trade.targets), setup["ob_id"]))
     _record_setup_event(setup["ob_id"], "TRADE_ACTIVATED", activation_at_ms,
-                        {"trade_id": trade_id, "margin_usd": margin,
+                        {"trade_id": trade.trade_id, "margin_usd": margin,
                          "entry_ob_score": entry_ob_score,
                          "stop_pending": trade.stop is None})
     return True
@@ -720,7 +719,20 @@ def _save_trade(trade: Trade, timestamp: int, events: list[dict]) -> None:
                        (trade.status, trade.trade_id))
 
 
+@contextmanager
+def _trade_writer():
+    # The Main HTTP process can manually close positions while the feed runs.
+    with open(str(database.DB_PATH) + ".trade-lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
 def process_new_1m_candles(symbols: Iterable[str], server_time: int) -> int:
+    with _trade_writer():
+        return _process_new_1m_candles(symbols, server_time)
+
+
+def _process_new_1m_candles(symbols: Iterable[str], server_time: int) -> int:
     expire_unactivated_setups(server_time)
     processed = 0
     with get_db() as db:
@@ -818,7 +830,7 @@ def process_new_1m_candles(symbols: Iterable[str], server_time: int) -> int:
                         if setup_row:
                             setup = dict(setup_row)
                             cycle_context = _candles_since(symbol, setup["created_at_ms"], candle.timestamp)
-                            wanted = "LOW" if trade.direction == "LONG" else "HIGH"
+                            wanted = "LOW" if setup["direction"] == "LONG" else "HIGH"
                             cycle_start = (trade.cycle_number - 1) * 4
                             tp3_price = trade.targets[cycle_start + 2] if len(trade.targets) >= cycle_start + 3 else None
                             pivots = [p for p in confirmed_pivots(cycle_context, "1m")
@@ -843,7 +855,7 @@ def process_new_1m_candles(symbols: Iterable[str], server_time: int) -> int:
                                         {"type": "CYCLE_TARGETS_CREATED", "timestamp": candle_close_ms,
                                          "price": candle.close, "cycle": trade.cycle_number,
                                          "reference_price": candle.close, "risk": abs(candle.close-candidate),
-                                         "targets": new_targets, "rr": [1.2, 1.4, 1.6, 1.8]},
+                                         "targets": new_targets, "rr": list(TARGET_RR)},
                                     ])
                                     stop_set_on_this_candle = True
                                     break
@@ -896,6 +908,11 @@ def _serialize_setup_rows(rows) -> list[dict]:
             0.0, float(d["score"]) - max(0, int(d["touch_count"] or 0) - 1) * 20.0
         )
         d["targets"] = json.loads(d.pop("targets_json") or "[]")
+        d["total_score"] = d["score"] + d["direction_score"] if d.get("direction_score") is not None else None
+        with get_db() as db:
+            current_price = db.execute("SELECT close FROM candles WHERE symbol=? AND interval='1m' "
+                                       "ORDER BY timestamp DESC LIMIT 1", (d["symbol"],)).fetchone()
+        d["current_price"] = current_price[0] if current_price else None
         result.append(d)
     return result
 
@@ -946,11 +963,18 @@ def list_v093_trades(status: str | None = None) -> list[dict]:
         d.pop("leverage", None)  # fixed internally; not exposed in the trade UI/API
         d["targets"] = json.loads(d.pop("targets_json") or "[]")
         d["stop_updates"] = json.loads(d.pop("stop_updates_json") or "[]")
+        d["btc_sma_snapshot"] = json.loads(d.pop("btc_sma_snapshot_json") or "{}")
         with get_db() as db:
             ev = db.execute("SELECT event_type,timestamp_ms,price,pnl,details_json FROM v093_trade_events WHERE trade_id=? ORDER BY id",
                             (d["trade_id"],)).fetchall()
             latest = db.execute("SELECT close,timestamp FROM candles WHERE symbol=? AND interval='1m' ORDER BY timestamp DESC LIMIT 1",
                                 (d["symbol"],)).fetchone()
+            setup = db.execute("SELECT score,score_json,direction_score FROM ob_setups WHERE ob_id=?", (d["ob_id"],)).fetchone()
+        if setup:
+            d["ob_score"] = setup["score"]
+            d["ob_score_breakdown"] = json.loads(setup["score_json"] or "{}")
+            d["direction_score"] = setup["direction_score"]
+            d["total_score"] = setup["score"] + setup["direction_score"] if setup["direction_score"] is not None else None
         d["events"] = [dict(e, details={k:v for k,v in json.loads(e["details_json"] or "{}").items() if k != "leverage"}) for e in ev]
         d["current_price"] = float(latest["close"]) if latest else None
         d["current_price_timestamp"] = int(latest["timestamp"]) if latest else None
@@ -966,8 +990,13 @@ def list_v093_trades(status: str | None = None) -> list[dict]:
 
 
 def close_v093_trade(trade_id: str, exit_price: float, timestamp_ms: int) -> dict:
+    with _trade_writer():
+        return _close_v093_trade(trade_id, exit_price, timestamp_ms)
+
+
+def _close_v093_trade(trade_id: str, exit_price: float, timestamp_ms: int) -> dict:
     trade = _load_trade(trade_id)
-    if trade.status != "ACTIVE" or exit_price <= 0:
+    if trade.status != "ACTIVE" or not isfinite(exit_price) or exit_price <= 0:
         raise ValueError("Trade is not active or exit price is invalid")
     pnl = trade._close_fraction(1.0, exit_price)
     trade.status = "CLOSED"

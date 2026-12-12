@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import sqlite3
@@ -16,11 +17,18 @@ NOW = 1_800_000
 @pytest.fixture
 def comparison(tmp_path):
     roots = {}
-    for variant, source in (("B", PAPER / "B"), ("C", PAPER / "runs/C"), ("D", PAPER / "runs/D")):
-        root = tmp_path / variant
+    template_path = os.environ.get("MCORE_TEST_ACCOUNTS")
+    if not template_path:
+        pytest.skip("Run paper/verify-v097.sh with the pinned M-CORE checkout to stage all accounts")
+    template = Path(template_path)
+    accounts = tmp_path / "accounts"
+    accounts.mkdir()
+    for variant in ("main", "lab-a", "lab-b", "lab-c"):
+        source = template / variant
+        root = accounts / variant
         shutil.copytree(source, root, ignore=shutil.ignore_patterns("data", "__pycache__", ".pytest_cache"))
         roots[variant] = root
-        if variant != "B":
+        if variant == "lab-c":
             (root / "data").mkdir()
             subprocess.run([sys.executable, "-m", "scripts.init_v0965_paper",
                             "data/mcore-v0962.db"], check=True, cwd=root, capture_output=True)
@@ -31,9 +39,7 @@ def deliver(tmp_path, roots, observations, *, check=True):
     capture = tmp_path / "events.jsonl"
     capture.write_text("".join(json.dumps(item) + "\n" for item in observations))
     command = [sys.executable, str(HERE / "dispatch.py"), "--journal", str(tmp_path / "market.sqlite3"),
-               "--capture", str(capture)]
-    for variant, root in roots.items():
-        command.extend(["--" + variant.lower(), str(root)])
+               "--capture", str(capture), "--accounts", str(roots["main"].parent)]
     return subprocess.run(command, capture_output=True, check=check, text=True, timeout=30)
 
 
@@ -56,7 +62,7 @@ def test_paper_engines_receive_same_order_and_resume_with_independent_databases(
     for variant, root in comparison.items():
         with sqlite3.connect(root / "data" / "feed-progress.sqlite3") as db:
             assert db.execute("SELECT sequence,digest FROM progress").fetchone() == (6, status["digest"])
-        db_name = "paper-b.sqlite3" if variant == "B" else "mcore-v0962.db"
+        db_name = "paper-b.sqlite3" if variant != "lab-c" else "mcore-v0962.db"
         with sqlite3.connect(root / "data" / db_name) as db:
             assert float(db.execute("SELECT value FROM trading_meta WHERE key='initial_equity'").fetchone()[0]) == 1000
             assert db.execute("SELECT close FROM candles").fetchone() == (101.0,)
@@ -71,7 +77,7 @@ def test_paper_engines_receive_same_order_and_resume_with_independent_databases(
 
 def test_checkpoint_mismatch_refuses_new_observations(tmp_path, comparison):
     deliver(tmp_path, comparison, [tick(101, NOW + 1)])
-    with sqlite3.connect(comparison["D"] / "data" / "feed-progress.sqlite3") as db:
+    with sqlite3.connect(comparison["lab-c"] / "data" / "feed-progress.sqlite3") as db:
         db.execute("DELETE FROM progress")
     result = deliver(tmp_path, comparison, [tick(103, NOW + 2)], check=False)
     assert result.returncode and "checkpoints differ" in result.stderr
@@ -87,3 +93,44 @@ def test_unanimous_durable_receipts_recover_lost_dispatcher_ack(tmp_path, compar
     assert status["sequence"] == 2
     with sqlite3.connect(tmp_path / "market.sqlite3") as db:
         assert db.execute("SELECT SUM(acknowledged) FROM observations").fetchone() == (2,)
+
+
+def test_main_dashboard_lab_and_legacy_features(tmp_path, comparison):
+    deliver(tmp_path, comparison, [{"kind": "contracts", "contracts": []}, {"kind": "clock", "timestamp": NOW}])
+    checks = """
+from fastapi.testclient import TestClient
+from openpyxl import load_workbook
+from io import BytesIO
+from app.main import app
+
+with TestClient(app) as client:
+    home = client.get("/")
+    assert home.status_code == 200 and 'data-page="lab"' in home.text
+    assert home.text.index('data-page="history"') < home.text.index('data-page="lab"')
+    assert '/comparison/' in home.text and 'const chartEnabled = true;' in home.text
+    overview = client.get("/api/v093/overview").json()
+    assert overview["strategy_revision"] == "v0.97" and overview["equity_usd"] == 1000
+    assert overview["slot_limits"] == {"LONG": 5, "SHORT": 5}
+    assert client.get("/api/v093/trades/history?page=1").json()["total"] == 0
+    assert client.get("/api/v093/setups/history?page=1").json()["total"] == 0
+    assert client.get("/chart").status_code == 200
+    assert client.get("/api/chart/trade/missing").status_code == 404
+    response = client.get("/api/v961/history/export")
+    assert response.status_code == 200
+    assert "TP Records" in load_workbook(BytesIO(response.content), read_only=True).sheetnames
+"""
+    result = subprocess.run([sys.executable, "-c", checks], cwd=comparison["main"], text=True,
+                            env={**os.environ, "MCORE_PAPER_SHARED_FEED": "1"}, capture_output=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(("variant", "thresholds"), [
+    ("main", (70, 60)), ("lab-a", (65, 60)), ("lab-b", (70, 65)),
+])
+def test_deployed_profiles_select_correct_thresholds(comparison, variant, thresholds):
+    code = ("import json; from app.trading.paper_profile import DIRECTION_MINIMUM, OB_MINIMUM_EXCLUSIVE; "
+            "from app.watchlist.service import THRESHOLD; assert THRESHOLD == DIRECTION_MINIMUM; "
+            "print(json.dumps([DIRECTION_MINIMUM, OB_MINIMUM_EXCLUSIVE]))")
+    result = subprocess.run([sys.executable, "-c", code], cwd=comparison[variant], text=True, check=True,
+                            env={**os.environ, "MCORE_PAPER_PROFILE": variant}, capture_output=True, timeout=30)
+    assert tuple(json.loads(result.stdout)) == thresholds

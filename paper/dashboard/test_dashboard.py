@@ -25,7 +25,7 @@ def account(variant, direction="LONG", remaining=1, closed=False):
 
 
 @pytest.mark.parametrize("direction", ["LONG", "SHORT"])
-@pytest.mark.parametrize("variant", ["B", "C", "D"])
+@pytest.mark.parametrize("variant", ["main", "lab-a", "lab-b", "lab-c"])
 def test_normalized_partial_fees_and_rr(direction, variant):
     trade = account(variant, direction)
     gross, net, fees, remaining = trade.values()
@@ -42,7 +42,7 @@ def test_normalized_partial_fees_and_rr(direction, variant):
 
 
 def test_equity_curve_replays_causal_marks_and_allocated_entry_fee():
-    trade = account("B")
+    trade = account("main")
     prices = {15: 99, 20: 110, 30: None}
     points = equity_curve([trade], [1, 15, 20, 30], 1000, lambda _, at: prices[at])
     assert points[0] == [1, 1000]
@@ -52,8 +52,8 @@ def test_equity_curve_replays_causal_marks_and_allocated_entry_fee():
 
 
 def test_missing_execution_is_not_zero_and_real_zero_is_visible():
-    trade = account("D")
-    missing = make_trade(trade.row, "D", [], [])
+    trade = account("lab-c")
+    missing = make_trade(trade.row, "lab-c", [], [])
     assert summarize([missing], 1000, {}, [])["balance"] is None
     empty = summarize([], 1000, {}, [[0, 1000], [1, 1000]])
     assert empty["net"] == empty["fees"] == empty["drawdown"] == 0
@@ -61,8 +61,8 @@ def test_missing_execution_is_not_zero_and_real_zero_is_visible():
 
 
 def test_closed_profit_factor_drawdown_and_void():
-    trade = account("B", closed=True, remaining=0)
-    void = make_trade(dict(trade.row, trade_id="void", status=VOID), "B", [], [])
+    trade = account("main", closed=True, remaining=0)
+    void = make_trade(dict(trade.row, trade_id="void", status=VOID), "main", [], [])
     summary = summarize([trade, void], 1000, {}, [[0, 1000], [1, 1100], [2, 990]])
     assert summary["closed"] == 1 and summary["win_rate"] == 100
     assert summary["profit_factor_unbounded"] and summary["profit_factor"] is None

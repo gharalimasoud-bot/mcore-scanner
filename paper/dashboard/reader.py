@@ -1,4 +1,4 @@
-"""Read-only, cached projections over the three paper accounts and market journal."""
+"""Read-only, cached projections over the four paper accounts and market journal."""
 from collections import Counter, defaultdict
 from contextlib import contextmanager
 import json
@@ -9,8 +9,8 @@ import time
 
 from metrics import FEE, TARGET, VOID, equity_curve, make_trade, summarize
 
-PATHS = {"B": ("B", "paper-b.sqlite3"), "C": ("runs/C", "mcore-v0962.db"),
-         "D": ("runs/D", "mcore-v0962.db")}
+PATHS = {profile: (profile, "mcore-v0962.db" if profile == "lab-c" else "paper-b.sqlite3")
+         for profile in ("main", "lab-a", "lab-b", "lab-c")}
 SIGNAL_STATES = ("WAITING_5M_CONFIRMATION", "WAITING_1M_RETEST")
 
 
@@ -54,7 +54,7 @@ def millisecond():
 
 def engine_state():
     try:
-        result = subprocess.run(["systemctl", "show", "mcore-paper-bcd.service", "--property=ActiveState",
+        result = subprocess.run(["systemctl", "show", "mcore-v097-feed.service", "--property=ActiveState",
                                  "--value"], capture_output=True, text=True, timeout=2, check=True)
         return result.stdout.strip() or None
     except (OSError, subprocess.SubprocessError):
@@ -76,7 +76,7 @@ class Reader:
     def __init__(self, root: Path, cache_seconds=20):
         self.root = root.resolve()
         self.market = self.root / "market.sqlite3"
-        self.data = self.root / "src/paper"
+        self.data = self.root / "accounts"
         self.last_sequence = 0
         self.last_tick = None
         self.prices = {}
@@ -147,7 +147,7 @@ class Reader:
             records = contents(db, "SELECT * FROM v093_trades ORDER BY opened_at_ms DESC,trade_id")
             event_groups = grouped(contents(db, "SELECT * FROM v093_trade_events ORDER BY id"), "trade_id")
             executions, rates = {}, {}
-            if variant != "B":
+            if variant == "lab-c":
                 executions = grouped(contents(db, "SELECT * FROM v0962_execution_ledger ORDER BY timestamp_ms,id"), "trade_id")
                 rates = dict(db.execute("SELECT trade_id,fee_rate FROM v0962_trade_accounting"))
             trades = [make_trade(row, variant, executions.get(row["trade_id"], []),

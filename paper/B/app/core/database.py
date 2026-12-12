@@ -49,7 +49,7 @@ def init_db():
         CREATE INDEX IF NOT EXISTS idx_candles_lookup
             ON candles(symbol,interval,timestamp);
         """)
-        defaults = {"initial_equity":"1000", "leverage":"10", "allocation_percent":"1"}
+        defaults = {"initial_equity":"1000", "leverage":"10", "allocation_percent":"5"}
         for key, value in defaults.items():
             db.execute("INSERT OR IGNORE INTO system_state(key,value) VALUES(?,?)", (key,value))
 

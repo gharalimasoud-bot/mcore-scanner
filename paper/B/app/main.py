@@ -1,11 +1,13 @@
 import asyncio
 import json
 import logging
+import os
 import time
+from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, HTMLResponse
 
 from app.core.database import init_db, get_db
 from app.market.data_engine import DataEngine
@@ -15,11 +17,28 @@ from app.trading.v093_service import (
     close_v093_trade, list_equity_snapshots,
 )
 from app.watchlist.service import get_watchlist, search_watchlist
+from app.trading.paper_risk import BTC_SYMBOL, btc_intervals, slot_allocation
+from app.web.history_export import history_export
+from app.web.feed_view import recent_mark
 
 logger = logging.getLogger("mcore.engine.lifecycle")
-app = FastAPI(title="M-CORE v0.93", version="0.93")
+app = FastAPI(title="M-CORE v0.97", version="0.97")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 ENGINE_RUNTIME = {"engine": None, "task": None, "shutting_down": False}
+HISTORY_PAGE_SIZE = 20
+app.add_api_route("/api/v961/history/export", history_export, methods=["GET"])
+app.add_api_route("/api/v096/history/export", history_export, methods=["GET"], include_in_schema=False)
+
+if Path(__file__).with_name("web").joinpath("chart.py").is_file():
+    from app.web.chart import chart_data, chart_enabled, chart_library, chart_page, chart_script
+
+    app.add_api_route("/chart", chart_page, methods=["GET"])
+    app.add_api_route("/chart/lightweight-charts-5.2.0.js", chart_library, methods=["GET"])
+    app.add_api_route("/chart/chart.js", chart_script, methods=["GET"])
+    app.add_api_route("/api/chart/{kind}/{key}", chart_data, methods=["GET"])
+else:
+    def chart_enabled():
+        return False
 
 
 async def engine_supervisor():
@@ -27,7 +46,7 @@ async def engine_supervisor():
         engine = DataEngine()
         ENGINE_RUNTIME["engine"] = engine
         try:
-            logger.info("Starting M-CORE v0.93 data engine")
+            logger.info("Starting M-CORE v0.97 data engine")
             await engine.run_forever()
         except asyncio.CancelledError:
             raise
@@ -42,12 +61,16 @@ async def engine_supervisor():
 
 @app.on_event("startup")
 async def startup():
+    if os.environ.get("MCORE_PAPER_SHARED_FEED") == "1":
+        with get_db() as db:
+            db.execute("SELECT value FROM trading_meta WHERE key='initial_equity'").fetchone()
+        return
     init_db()
     init_evaluation_table()
     init_v093_schema()
     ENGINE_RUNTIME["shutting_down"] = False
     ENGINE_RUNTIME["task"] = asyncio.create_task(engine_supervisor())
-    logger.info("M-CORE v0.93 startup complete; fresh strategy database initialized")
+    logger.info("M-CORE v0.97 startup complete; fresh strategy database initialized")
 
 
 @app.on_event("shutdown")
@@ -66,12 +89,17 @@ async def shutdown():
 def health():
     with get_db() as db:
         db.execute("SELECT 1").fetchone()
-    return {"status": "OK", "service": "M-CORE v0.93"}
+    return {"status": "OK", "service": "M-CORE v0.97"}
 
 
 @app.get("/api/engine/status")
 def engine_status():
     engine, task = ENGINE_RUNTIME["engine"], ENGINE_RUNTIME["task"]
+    if os.environ.get("MCORE_PAPER_SHARED_FEED") == "1":
+        with get_db() as db:
+            count, latest = db.execute("SELECT COUNT(DISTINCT symbol),MAX(timestamp) FROM candles WHERE interval='1m'").fetchone()
+        return {"running": latest is not None and time.time() * 1000 - latest < 180_000,
+                "contracts": count}
     return {"running": bool(task and not task.done() and engine and engine.running),
             "contracts": len(engine.contracts) if engine else 0}
 
@@ -119,19 +147,31 @@ def v093_setups():
 
 
 @app.get("/api/v093/setups/history")
-def v093_setup_history():
+def v093_setup_history(page: int | None = Query(default=None, ge=1)):
     items = list_v093_setup_history()
-    return {"count": len(items), "setups": items}
+    return _history_page(items, page, "setups")
 
 
 @app.get("/api/v093/trades/active")
 def v093_active_trades():
-    return {"trades": list_v093_trades("ACTIVE")}
+    trades = list_v093_trades("ACTIVE")
+    for trade in trades:
+        quantity = trade["initial_quantity"]
+        trade["remaining_margin_usd"] = trade["margin_usd"] * trade["remaining_quantity"] / quantity if quantity else 0
+    return {"trades": trades}
 
 
 @app.get("/api/v093/trades/history")
-def v093_trade_history():
-    return {"trades": [t for t in list_v093_trades() if t["status"] != "ACTIVE"]}
+def v093_trade_history(page: int | None = Query(default=None, ge=1)):
+    trades = [t for t in list_v093_trades() if t["status"] != "ACTIVE"]
+    return _history_page(trades, page, "trades")
+
+
+def _history_page(items, page, key):
+    if page is None:
+        return {key: items, "count": len(items)}
+    start = (page - 1) * HISTORY_PAGE_SIZE
+    return {key: items[start:start + HISTORY_PAGE_SIZE], "total": len(items), "page_size": HISTORY_PAGE_SIZE}
 
 
 def _overview_trade_summary(trade):
@@ -199,13 +239,32 @@ def v093_overview():
             "SELECT value FROM trading_meta WHERE key='initial_equity'"
         ).fetchone()
 
+        now = time.time_ns() // 1_000_000
+        intervals = btc_intervals(db, now, recent_mark)
+        btc = db.execute("SELECT close FROM candles WHERE symbol=? AND interval='1m' ORDER BY timestamp DESC LIMIT 1",
+                         (BTC_SYMBOL,)).fetchone()
+
+    allocation = slot_allocation(intervals)
+    long_count = sum(t["direction"] == "LONG" for t in active)
+    short_count = len(active) - long_count
+    long_slots, short_slots = allocation["long_slots"], allocation["short_slots"]
     initial = float(initial_row[0]) if initial_row else 1000.0
     return {
+        "strategy_revision": "v0.97",
+        "btc_sma_snapshot": {"symbol": BTC_SYMBOL, "intervals": intervals, **allocation},
+        "btc_price": recent_mark(BTC_SYMBOL, now) or (btc[0] if btc else None),
+        "slot_limits": {"LONG": long_slots, "SHORT": short_slots},
+        "open_long": long_count, "open_short": short_count,
+        "active_long_slots": long_count, "active_short_slots": short_count,
+        "capacity_status": {
+            "remaining": {"long": max(0, long_slots - long_count), "short": max(0, short_slots - short_count)},
+            "excess": {"long": max(0, long_count - long_slots), "short": max(0, short_count - short_slots)},
+        },
         "initial_equity_usd": initial,
         "equity_usd": initial + realized + unrealized,
         "realized_pnl_usd": realized,
         "unrealized_pnl_usd": unrealized,
-        "active_trades": sum(1 for t in active if not t.get("capacity_released")),
+        "active_trades": len(active),
         "active_positions": len(active),
         "active_margin_usd": margin,
         "waiting_setups": waiting,
@@ -219,8 +278,11 @@ def v093_overview():
 
 
 @app.get("/api/v093/equity-history")
-def v093_equity_history():
-    return {"snapshots": list_equity_snapshots()}
+def v093_equity_history(hourly: bool = False):
+    snapshots = list_equity_snapshots()
+    if hourly:
+        snapshots = list({point["timestamp_ms"] // 3_600_000: point for point in snapshots}.values())
+    return {"snapshots": snapshots}
 
 
 @app.post("/api/v093/trades/{trade_id}/close")
@@ -233,7 +295,11 @@ def v093_manual_close(trade_id: str, payload: dict):
 
 @app.get("/")
 def dashboard():
-    return FileResponse("app/web/index.html")
+    path = Path(__file__).with_name("web") / "index.html"
+    if chart_enabled():
+        markup = path.read_text(encoding="utf-8").replace("const chartEnabled = false;", "const chartEnabled = true;", 1)
+        return HTMLResponse(markup)
+    return FileResponse(path)
 
 
 @app.get("/watchlist-guide")

@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>M-CORE v0.93</title>
+<title>M-CORE v0.97</title>
 <style>
 :root{color-scheme:dark;--bg:#0b1017;--panel:#121b25;--panel2:#182431;--line:#293747;--text:#e8eef5;--muted:#9aabba;--green:#3bd59a;--red:#ff6b78;--blue:#7eb6ff}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
@@ -16,8 +16,8 @@ main{padding:22px 24px;max-width:1600px;margin:auto}.page{display:none}.page.act
 .equity-card{margin-bottom:14px}.equity-heading{display:flex;justify-content:space-between;align-items:flex-start;gap:12px}.equity-current{font-size:22px;font-weight:750;font-variant-numeric:tabular-nums}.chart-wrap{width:100%;height:280px;margin-top:12px}.chart-wrap canvas{width:100%;height:100%;display:block}.performance-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin-bottom:14px}.performance-grid summary{cursor:pointer;font-weight:700;margin-top:8px}.performance-details{display:grid;gap:6px;margin-top:12px;color:var(--muted);font-size:13px}.performance-details b{color:var(--text)}@media(max-width:700px){.performance-grid{grid-template-columns:1fr}.equity-heading{flex-direction:column}.chart-wrap{height:230px}}
 </style></head>
 <body>
-<header><div class="brand">M-CORE <small>v0.93 · OB HYBRID</small></div><div id="apiStatus" class="status">Connecting…</div></header>
-<nav id="tabs"><button class="active" data-page="overview">Overview</button><button data-page="watchlist">Watchlist</button><button data-page="signals">Signals</button><button data-page="active">Active Trades</button><button data-page="history">History</button></nav>
+<header><div class="brand">M-CORE <small>v0.97 · OB HYBRID</small></div><div id="apiStatus" class="status">Connecting…</div></header>
+<nav id="tabs"><button class="active" data-page="overview">Overview</button><button data-page="watchlist">Watchlist</button><button data-page="signals">Signals</button><button data-page="active">Active Trades</button><button data-page="history">History</button><button data-page="lab">Lab</button></nav>
 <main>
 <section id="overview" class="page active">
 <div class="heading"><h1>Account Overview</h1><button id="refresh">Refresh</button></div>
@@ -37,6 +37,8 @@ main{padding:22px 24px;max-width:1600px;margin:auto}.page{display:none}.page.act
 <section id="signals" class="page"><div class="heading"><h1>Order Block Signals</h1><button id="signalReload">Refresh</button></div><div id="signalTable"></div></section>
 <section id="active" class="page"><div class="heading"><h1>Active Trades</h1><button id="activeReload">Refresh</button></div><div id="activeTable"></div></section>
 <section id="history" class="page"><div class="heading"><h1>Trade History</h1><button id="historyReload">Refresh</button></div><div id="historyTable"></div><div class="heading" style="margin-top:26px"><h1>Setup History</h1></div><div id="setupHistoryTable"></div></section>
+<section id="lab" class="page"><div class="heading"><h1>Lab</h1></div>
+<div class="card"><a href="/comparison/">Comparison</a></div></section>
 <div class="footer" id="lastUpdated">—</div>
 </main>
 <script>
@@ -150,6 +152,7 @@ $("historyTable").innerHTML=table(["SYMBOL","SIDE","STATUS","ENTRY","INITIAL STO
 $("setupHistoryTable").innerHTML=table(["SYMBOL","SIDE","OUTCOME","OB RANGE","ENTRY","SCORE","CREATED","EVENTS"],setupHistory.map(x=>`<tr><td><b>${esc(String(x.symbol||"").replace(/-SWAP-USDT$/i,""))}</b></td><td class="${x.direction==="LONG"?"long":"short"}">${esc(x.direction)}</td><td>${status(x.status)}</td><td>${n(x.ob_low)} – ${n(x.ob_high)}</td><td>${n(x.entry)}</td><td>${n(x.quality_score)}</td><td>${x.created_at_ms?new Date(x.created_at_ms).toISOString().replace("T"," ").slice(0,16):"—"}</td><td class="details">${(x.events||[]).map(e=>`${esc(e.event_type)} ${e.timestamp_ms?new Date(e.timestamp_ms).toISOString().replace("T"," ").slice(0,16):""}`).join(" · ")}</td></tr>`));}
 async function refresh(){try{await Promise.all([loadOverview(),loadWatchlist(),loadSignals(),loadTrades()]);$("apiStatus").textContent="API CONNECTED";$("apiStatus").className="status ok";$("lastUpdated").textContent="Updated "+new Date().toLocaleTimeString()}catch(e){$("apiStatus").textContent="API ERROR · "+e.message;$("apiStatus").className="status bad"}}
 $("tabs").addEventListener("click",e=>{const b=e.target.closest("[data-page]");if(!b)return;document.querySelectorAll("nav button").forEach(x=>x.classList.toggle("active",x===b));document.querySelectorAll(".page").forEach(x=>x.classList.toggle("active",x.id===b.dataset.page))});
+if (location.hash === "#lab") document.querySelector('[data-page="lab"]').click();
 $("refresh").onclick=refresh;$("watchReload").onclick=loadWatchlist;$("signalReload").onclick=loadSignals;$("activeReload").onclick=loadTrades;$("historyReload").onclick=loadTrades;
 $("watchSearch").addEventListener("input",()=>{clearTimeout(watchTimer);watchTimer=setTimeout(loadWatchlist,250)});refresh();setInterval(refresh,15000);
 </script></body></html>

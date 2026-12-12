@@ -1,0 +1,180 @@
+diff --git a/app/web/chart.py b/app/web/chart.py
+index cdab490..8fea2e1 100644
+--- a/app/web/chart.py
++++ b/app/web/chart.py
+@@ -13,10 +13,8 @@ from fastapi import HTTPException, Query
+ from fastapi.responses import FileResponse
+ 
+ from app.core import database
+-from app.market.live_cache import get_live_candle
+-from app.strategy.ob_hybrid import TIMEFRAME_MS
+-from app.trading.strategy_revisions import STRUCTURAL_STOP_REVISIONS
+-from app.trading.structural_stop import get_price_tick, structural_loss_price
++from app.market.candles import INTERVAL_MS as TIMEFRAME_MS
++from app.web.feed_view import recent_tick
+ 
+ workers = CapacityLimiter(2)
+ assets = Path(__file__).parent
+@@ -73,16 +71,6 @@ def chart_state(db, kind, key):
+         trade_record = dict(trade)
+         state.update({field: trade_record.get(field) for field in trade_fields})
+         state["symbol"] = trade["symbol"]
+-        accounting = db.execute(
+-            "SELECT * FROM v0962_trade_accounting WHERE trade_id=?", (trade["trade_id"],)
+-        ).fetchone()
+-        if accounting:
+-            state["accounting"] = dict(accounting)
+-        state["executions"] = [dict(row) for row in db.execute(
+-            """SELECT execution_key, timestamp_ms, price, quantity, side, estimated_fee
+-               FROM v0962_execution_ledger WHERE trade_id=? ORDER BY timestamp_ms,id LIMIT 32""",
+-            (trade["trade_id"],),
+-        )]
+         # Older revisions may have fills in the event log only.
+         state["events"] = [dict(row) for row in db.execute(
+             """SELECT event_type, timestamp_ms, price, pnl, details_json FROM v093_trade_events
+@@ -97,25 +85,6 @@ def chart_state(db, kind, key):
+     state["active"] = active
+     state["tick"] = next((item["tick_size"] for item in reversed(updates)
+                           if item.get("tick_size")), None)
+-    if not state["tick"]:
+-        state["tick"] = get_price_tick(state["symbol"])
+-    if (trade and active and trade["strategy_revision"] in STRUCTURAL_STOP_REVISIONS
+-            and state["remaining_quantity"] > 0):
+-        budget = state["execution_r"]
+-        if budget is None:
+-            budget = trade["margin_usd"] * 0.30
+-        fees = (accounting["estimated_fees"] if accounting else
+-                state["target_fee_rate"] * state["entry_price"] * state["initial_quantity"])
+-        state["emergency_stop"] = structural_loss_price(
+-            1 if state["direction"] == "LONG" else -1, state["entry_price"],
+-            state["remaining_quantity"], state["target_fee_rate"], fees,
+-            state["realized_pnl"], 2 * budget,
+-        )
+-    else:
+-        emergency = next((item for item in reversed(state.get("events", []))
+-                          if item["event_type"] == "EMERGENCY_STOP"), None)
+-        if emergency:
+-            state["emergency_stop"] = json.loads(emergency["details_json"]).get("trigger_reference_price")
+     cutoff = state.get("closed_at_ms")
+     if not active and not cutoff:
+         if trade:
+@@ -127,19 +96,11 @@ def chart_state(db, kind, key):
+     return state, cutoff
+ 
+ 
+-def live_candle(symbol, interval, bucket, minute_rows):
+-    live = get_live_candle(symbol, interval)
+-    if live and live["timestamp"] == bucket:
+-        return live
+-    if interval == "1m":
+-        return None
+-
+-    # Toobit streams 1m and 5m. Build only the current higher-timeframe
+-    # candle from the existing 1m feed and persisted closed minutes.
+-    minute = get_live_candle(symbol, "1m")
+-    if minute and bucket <= minute["timestamp"] < bucket + TIMEFRAME_MS[interval]:
+-        if not minute_rows or minute["timestamp"] > minute_rows[-1]["timestamp"]:
+-            minute_rows.append(minute)
++def live_candle(symbol, interval, bucket, minute_rows, now):
++    tick = recent_tick(symbol, now)
++    if tick and tick["timestamp"] >= bucket:
++        price = tick["price"]
++        minute_rows.append({"open": price, "high": price, "low": price, "close": price})
+     if not minute_rows:
+         return None
+     return {"timestamp": bucket, "open": minute_rows[0]["open"],
+@@ -148,7 +109,7 @@ def live_candle(symbol, interval, bucket, minute_rows):
+ 
+ 
+ def read_chart(kind, key, after, version, live_version, interval, before):
+-    with closing(sqlite3.connect(database.DB_PATH.as_uri() + "?mode=ro", uri=True, timeout=0.15)) as db:
++    with closing(sqlite3.connect(Path(database.DB_PATH).resolve().as_uri() + "?mode=ro", uri=True, timeout=0.15)) as db:
+         db.row_factory = sqlite3.Row
+         deadline = time.monotonic() + 0.18
+         db.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
+@@ -190,7 +151,7 @@ def read_chart(kind, key, after, version, live_version, interval, before):
+                        ORDER BY timestamp""",
+                     (state["symbol"], bucket, now // 60_000 * 60_000 - 60_000),
+                 )]
+-            live = live_candle(state["symbol"], interval, bucket, minutes)
++            live = live_candle(state["symbol"], interval, bucket, minutes, now)
+     live_key = digest(live) if live else None
+     state_key = digest(state)
+     return {"state": state if version != state_key else None, "version": state_key,
+diff --git a/app/web/index.html b/app/web/index.html
+index 0ad0c6d..ee00e34 100644
+--- a/app/web/index.html
++++ b/app/web/index.html
+@@ -2,7 +2,7 @@
+ <html lang="en">
+ <head>
+ <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+-<title>M-CORE v0.965</title>
++<title>M-CORE v0.97</title>
+ <style>
+ 
+ :root{color-scheme:dark;--bg:#0b1017;--panel:#121b25;--panel2:#182431;--line:#293747;--text:#e8eef5;--muted:#9aabba;--green:#3bd59a;--red:#ff6b78;--blue:#7eb6ff}
+@@ -237,8 +237,8 @@ main{padding:12px 18px;max-width:1700px}
+ </style>
+ </head>
+ <body>
+-<header><div class="brand">M-CORE <small>v0.965 · OB HYBRID · OB≥65 · DIR≥65</small></div><div id="apiStatus" class="status">Connecting…</div></header>
+-<nav id="tabs"><button class="active" data-page="overview">Overview</button><button data-page="signals">Signals</button><button data-page="active">Active Trades</button><button data-page="history">History</button></nav>
++<header><div class="brand">M-CORE <small>v0.97 · OB HYBRID · OB>60 · DIR≥70</small></div><div id="apiStatus" class="status">Connecting…</div></header>
++<nav id="tabs"><button class="active" data-page="overview">Overview</button><button data-page="signals">Signals</button><button data-page="active">Active Trades</button><button data-page="history">History</button><button data-page="lab">Lab</button></nav>
+ <main>
+ <section id="overview" class="page active">
+ <div class="heading"><h1>Account Overview</h1><button id="refresh">Refresh</button></div>
+@@ -268,6 +268,7 @@ main{padding:12px 18px;max-width:1700px}
+ <section id="signals" class="page"><div class="heading"><h1>Order Block Signals</h1><button id="signalReload">Refresh</button></div><div id="signalTable"></div></section>
+ <section id="active" class="page"><div class="heading"><h1>Active Trades</h1><button id="activeReload">Refresh</button></div><div id="activeTable"></div></section>
+ <section id="history" class="page"><div class="heading"><h1>Trade History</h1><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><button id="historyReload">Refresh</button><button id="historyDownload">Download Excel</button></div></div><div class="card" style="display:flex;gap:12px;align-items:end;flex-wrap:wrap;margin-bottom:16px"><label>From (local)<br><input id="historyStart" type="datetime-local"></label><label>To (local)<br><input id="historyEnd" type="datetime-local"></label><span class="muted small">Leave dates empty to export all history. Failed setups remain in the Excel report.</span></div><div id="historyTable"></div><div class="heading" style="margin-top:26px"><h1>Setup History</h1></div><div class="muted small">Failed/rejected setups are retained in storage and Excel exports, but hidden from this screen.</div><div id="setupHistoryTable"></div></section>
++<section id="lab" class="page"><div class="heading"><h1>Lab</h1></div><div class="card"><a href="/comparison/">Comparison</a></div></section>
+ <div class="footer" id="lastUpdated">—</div>
+ </main>
+ <script>
+@@ -317,6 +318,7 @@ const usesExecutionLedger = revision => ["v0962", "v0963", "v0963-direction65",
+  "v0963-direction65-rsi5m-ob65-structural-stop-ttl180-mtf-tp1-margin80-close60",
+  "v0963-direction65-rsi5m-ob65-structural-stop-ttl180-mtf-tp1-margin80-close60-live-retest"].includes(revision);
+ const strategyLabel = revision => ({
++  "v0.97": "v0.97",
+  "v0963": "v0963 · Experimental 55",
+  "v0963-direction65": "v0963 · Direction 65",
+  "v0963-direction65-rsi5m": "v0963 · Direction 65 + RSI 5m",
+@@ -436,7 +438,7 @@ function updateUtcClock(){
+ }
+ async function loadOverview(){
+  const [d,setupData,activeData,closedData]=await Promise.all([api("/api/v093/overview"),api("/api/v093/setups"),api("/api/v093/trades/active"),api("/api/v093/trades/history")]);
+- const btc=d.btc_sma_snapshot||{},limits=d.slot_limits||{LONG:3,SHORT:7};
++ const btc=d.btc_sma_snapshot||{},limits=d.slot_limits||{LONG:5,SHORT:5};
+  const waitingRows=(setupData.setups||[]).filter(x=>["WAITING_5M_CONFIRMATION","WAITING_1M_RETEST"].includes(x.status));
+  const waitingLong=waitingRows.filter(x=>x.direction==="LONG").length,waitingShort=waitingRows.filter(x=>x.direction==="SHORT").length;
+  const allTrades=[...(activeData.trades||[]),...(closedData.trades||[])];
+@@ -526,7 +528,7 @@ async function loadHistoryPage(kind, page = 1) {
+     if (page > totalPages) return loadHistoryPage(kind, totalPages);
+     const openTrades = new Set(Array.from(container.querySelectorAll("details[open][data-history-id]"), el => el.dataset.historyId));
+     const historyPageRows = data.trades || [], setupPageRows = data.setups || [];
+-const tradeCards=historyPageRows.map(t=>{const b=t.btc_sma_snapshot||{},events=Array.isArray(t.events)?t.events:[],exitEvent=events.filter(e=>["STOP_LOSS","EMERGENCY_STOP","MANUAL_CLOSE","TRADE_CLOSED"].includes(e.event_type)).slice(-1)[0],tpHits=events.filter(e=>/^TP[1-8]$/.test(e.event_type)).map(e=>e.event_type).join(", ")||"—",duration=t.closed_at_ms&&t.opened_at_ms?((t.closed_at_ms-t.opened_at_ms)/60000).toFixed(0)+" min":"—",opened=t.opened_at_ms?new Date(t.opened_at_ms).toLocaleString():"—",eventText=events.map(e=>`${esc(e.event_type)} · ${e.timestamp_ms?new Date(e.timestamp_ms).toLocaleString():""} · ${e.price!=null?n(e.price):(e.details?.stop!=null?n(e.details.stop):"")} · ${e.pnl!=null?usd(e.pnl):""}`).join("<br>")||"No events";return `<article class="history-trade-card"><div class="history-trade-head"><div><span class="history-symbol">${esc(String(t.symbol||"").replace(/-SWAP-USDT$/i,""))}</span> <b class="${t.direction==="LONG"?"long":"short"}">${esc(t.direction||"—")}</b></div><div class="history-meta">${status(t.status)}${chartLink("trade",t.trade_id)} <span>${esc(opened)}</span></div></div><div class="history-metrics">${historyMetric("Entry",n(t.entry_price))}${historyMetric("Exit",n(exitEvent?.price))}${historyMetric("Initial SL",n(t.initial_stop))}${historyMetric("Margin",usd(t.margin_usd))}${historyMetric("Realized PNL",usd(usesExecutionLedger(t.strategy_revision)?t.net_realized_pnl:t.realized_pnl),moneyClass(usesExecutionLedger(t.strategy_revision)?t.net_realized_pnl:t.realized_pnl))}${historyMetric("Duration",duration)}${historyMetric("TP Hits",tpHits)}${historyMetric("Closed",t.closed_at_ms?new Date(t.closed_at_ms).toLocaleString():"—")}</div><details class="history-more" data-history-id="${esc(t.trade_id)}" ${openTrades.has(String(t.trade_id))?"open":""}><summary>More details · scores, BTC SMA and full event log</summary><div class="history-extra">${historyMetric("OB Score",n(t.ob_score))}${historyMetric("Direction Score",n(t.direction_score))}${historyMetric("Total Score",n(t.total_score))}${usesExecutionLedger(t.strategy_revision)?historyMetric("Estimated Fees",usd(t.estimated_fees))+historyMetric("Realized RR",n(t.realized_rr)+"R")+historyMetric("Fee Status",t.fee_status||"ESTIMATED"):""}${historyMetric("BTC SMA 5m",btcSmaText(b,"5m"))}${historyMetric("BTC SMA 15m",btcSmaText(b,"15m"))}${historyMetric("BTC SMA 1h",btcSmaText(b,"1h"))}</div><div class="history-events">${eventText}</div></details></article>`;}).join("");
++const tradeCards=historyPageRows.map(t=>{const b=t.btc_sma_snapshot||{},events=Array.isArray(t.events)?t.events:[],exitEvent=events.filter(e=>["STOP_LOSS","EMERGENCY_STOP","MANUAL_CLOSE","TRADE_CLOSED"].includes(e.event_type)).slice(-1)[0],tpHits=events.filter(e=>/^TP[1-9]\d*$/.test(e.event_type)).map(e=>e.event_type).join(", ")||"—",duration=t.closed_at_ms&&t.opened_at_ms?((t.closed_at_ms-t.opened_at_ms)/60000).toFixed(0)+" min":"—",opened=t.opened_at_ms?new Date(t.opened_at_ms).toLocaleString():"—",eventText=events.map(e=>`${esc(e.event_type)} · ${e.timestamp_ms?new Date(e.timestamp_ms).toLocaleString():""} · ${e.price!=null?n(e.price):(e.details?.stop!=null?n(e.details.stop):"")} · ${e.pnl!=null?usd(e.pnl):""}`).join("<br>")||"No events";return `<article class="history-trade-card"><div class="history-trade-head"><div><span class="history-symbol">${esc(String(t.symbol||"").replace(/-SWAP-USDT$/i,""))}</span> <b class="${t.direction==="LONG"?"long":"short"}">${esc(t.direction||"—")}</b></div><div class="history-meta">${status(t.status)}${chartLink("trade",t.trade_id)} <span>${esc(opened)}</span></div></div><div class="history-metrics">${historyMetric("Entry",n(t.entry_price))}${historyMetric("Exit",n(exitEvent?.price))}${historyMetric("Initial SL",n(t.initial_stop))}${historyMetric("Margin",usd(t.margin_usd))}${historyMetric("Realized PNL",usd(usesExecutionLedger(t.strategy_revision)?t.net_realized_pnl:t.realized_pnl),moneyClass(usesExecutionLedger(t.strategy_revision)?t.net_realized_pnl:t.realized_pnl))}${historyMetric("Duration",duration)}${historyMetric("TP Hits",tpHits)}${historyMetric("Closed",t.closed_at_ms?new Date(t.closed_at_ms).toLocaleString():"—")}</div><details class="history-more" data-history-id="${esc(t.trade_id)}" ${openTrades.has(String(t.trade_id))?"open":""}><summary>More details · scores, BTC SMA and full event log</summary><div class="history-extra">${historyMetric("OB Score",n(t.ob_score))}${historyMetric("Direction Score",n(t.direction_score))}${historyMetric("Total Score",n(t.total_score))}${usesExecutionLedger(t.strategy_revision)?historyMetric("Estimated Fees",usd(t.estimated_fees))+historyMetric("Realized RR",n(t.realized_rr)+"R")+historyMetric("Fee Status",t.fee_status||"ESTIMATED"):""}${historyMetric("BTC SMA 5m",btcSmaText(b,"5m"))}${historyMetric("BTC SMA 15m",btcSmaText(b,"15m"))}${historyMetric("BTC SMA 1h",btcSmaText(b,"1h"))}</div><div class="history-events">${eventText}</div></details></article>`;}).join("");
+ const setupCards=setupPageRows.map(x=>{const events=Array.isArray(x.events)?x.events:[],eventText=events.map(e=>`${esc(e.event_type)} · ${e.timestamp_ms?new Date(e.timestamp_ms).toLocaleString():""}`).join("<br>")||"No events";return `<article class="setup-history-card"><div class="history-trade-head"><div><span class="history-symbol">${esc(String(x.symbol||"").replace(/-SWAP-USDT$/i,""))}</span> <b class="${x.direction==="LONG"?"long":"short"}">${esc(x.direction||"—")}</b></div><div class="history-meta">${status(x.status)}${chartLink("setup",x.ob_id)} <span>${x.created_at_ms?new Date(x.created_at_ms).toLocaleString():"—"}</span></div></div><div class="history-metrics">${historyMetric("OB Range",`${n(x.ob_low)} – ${n(x.ob_high)}`)}${historyMetric("Entry",n(x.entry))}${historyMetric("OB Score",n(x.score))}${historyMetric("Direction Score",n(x.direction_score))}${historyMetric("Total Score",n(x.total_score))}</div><details class="history-more" data-history-id="${esc(x.ob_id)}" ${openTrades.has(String(x.ob_id))?"open":""}><summary>Setup event details</summary><div class="history-events">${eventText}</div></details></article>`;}).join("");
+     const cards = isTrade ? tradeCards : setupCards;
+     container.innerHTML = `<div class="${isTrade ? "history-trade-list" : "setup-history-list"}">${cards || '<div class="empty">No history</div>'}</div>`;
+@@ -558,8 +560,8 @@ async function refresh(force=false){
+    jobs.push(loadSignals().then(()=>{lastSignalsRefresh=Date.now();}));
+   }
+   const results=await Promise.all(jobs),engine=results[1];
+-  $("apiStatus").textContent=`API CONNECTED · ${engine.websocket_connected&&!engine.websocket_stale?"WS LIVE":(engine.websocket_connected?"WS STALE":"WS RECONNECTING")} · ${engine.contracts} contracts`;
+-  $("apiStatus").className=engine.websocket_connected&&!engine.websocket_stale?"status ok":"status";
++  $("apiStatus").textContent=`API CONNECTED · ${engine.running?"FEED CURRENT":"AWAITING MARKET DATA"} · ${engine.contracts} contracts`;
++  $("apiStatus").className=engine.running?"status ok":"status";
+   $("lastUpdated").textContent="Updated "+new Date().toLocaleTimeString();
+  }catch(e){
+   $("apiStatus").textContent="API ERROR · "+e.message;
+@@ -569,6 +571,7 @@ async function refresh(force=false){
+  }
+ }
+ $("tabs").addEventListener("click",e=>{const b=e.target.closest("[data-page]");if(!b)return;document.querySelectorAll("nav button").forEach(x=>x.classList.toggle("active",x===b));document.querySelectorAll(".page").forEach(x=>x.classList.toggle("active",x.id===b.dataset.page));if(b.dataset.page==="history"){loadHistory();}if(b.dataset.page==="signals"&&Date.now()-lastSignalsRefresh>=signalPriceRefreshMs)loadSignals().then(()=>{lastSignalsRefresh=Date.now();});});
++if (location.hash === "#lab") document.querySelector('[data-page="lab"]').click();
+ $("refresh").onclick=()=>refresh(true);$("signalReload").onclick=()=>loadSignals().then(()=>{lastSignalsRefresh=Date.now();});$("activeReload").onclick=()=>loadTrades();$("historyReload").onclick=()=>{loadHistory();};
+ $("historyDownload").onclick=()=>{const params=new URLSearchParams();const from=$("historyStart").value;const to=$("historyEnd").value;if(from)params.set("start_ms",String(new Date(from).getTime()));if(to)params.set("end_ms",String(new Date(to).getTime()));if(from&&to&&new Date(to)<new Date(from)){alert("End date must be after start date.");return;}window.location.href="/api/v961/history/export"+(params.toString()?"?"+params.toString():"");};
+ updateUtcClock();setInterval(updateUtcClock,1000);

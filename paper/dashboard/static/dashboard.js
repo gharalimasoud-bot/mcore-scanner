@@ -1,8 +1,10 @@
 "use strict";
 
-const variants = ["B", "C", "D"];
-const colors = {B: "#7eb6ff", C: "#45d6a5", D: "#c3a5ff"};
-const descriptions = {B: "Swing-cycle baseline", C: "v0.965 reference", D: "v0.965 entries · B exits"};
+const variants = ["main", "lab-a", "lab-b", "lab-c"];
+const labels = {"main": "Main", "lab-a": "Lab A", "lab-b": "Lab B", "lab-c": "Lab C"};
+const colors = {"main": "#7eb6ff", "lab-a": "#45d6a5", "lab-b": "#e9ab6a", "lab-c": "#c3a5ff"};
+const descriptions = {"main": "DIR ≥70 · OB >60", "lab-a": "DIR ≥65 · OB >60",
+  "lab-b": "DIR ≥70 · OB >65", "lab-c": "v0.965 entries · swing exits"};
 const byId = id => document.getElementById(id);
 const money = new Intl.NumberFormat("en-US", {minimumFractionDigits: 2, maximumFractionDigits: 2});
 const integer = new Intl.NumberFormat("en-US");
@@ -41,7 +43,7 @@ function variantPanel(variant, withMetrics, defs) {
   const header = el("div", "variant-head");
   const block = el("div");
   const title = el("h3", "variant-id");
-  title.append(el("span", "swatch"), document.createTextNode("Variant " + variant));
+  title.append(el("span", "swatch"), document.createTextNode(labels[variant]));
   block.append(title, el("p", "label", descriptions[variant]));
   const status = el("span", "engine", "Waiting");
   header.append(block, status);
@@ -115,7 +117,7 @@ function patchRows(host, rows, kind, message) {
     }
     keys.delete(key);
     const [sym, side, result] = node.querySelector("summary").children;
-    sym.textContent = (item.variant ? item.variant + " · " : "") + item.symbol.replace("-SWAP-USDT", "");
+    sym.textContent = (item.variant ? labels[item.variant] + " · " : "") + item.symbol.replace("-SWAP-USDT", "");
     side.textContent = kind === "signals" ? item.direction + " · " + (item.status === "WAITING_5M_CONFIRMATION" ? "5m" : "1m") : item.direction;
     const value = kind === "signals" ? item.score : kind === "active" ? item.unrealized : item.net;
     mark(result, fmt(value), kind === "signals" ? null : value);
@@ -157,19 +159,19 @@ function distribution(packet) {
     return;
   }
   const table = el("table"), head = el("thead"), row = el("tr"), body = el("tbody");
-  for (const key of ["Target", ...keys]) row.append(el("th", "", key === "Target" ? key : "Variant " + key));
+  for (const key of ["Target", ...keys]) row.append(el("th", "", key === "Target" ? key : labels[key]));
   head.append(row);
   const max = Math.max(1, ...keys.flatMap(v => Object.values(packet.variants[v]?.targets || {})));
   for (const n of targets) {
     const tr = el("tr");
     const heading = el("th", "", "TP" + n);
-    if (keys.some(v => v !== "C")) {
+    if (keys.length) {
       heading.append(el("span", "cycle-caption", "Cycle " + Math.ceil(n / 4) + " · Target " + ((n - 1) % 4 + 1)));
     }
     tr.append(heading);
     for (const v of keys) {
       const account = packet.variants[v];
-      const count = v === "C" && n > 8 ? null : account?.targets && (account.targets[n] ?? 0);
+      const count = account?.targets && (account.targets[n] ?? 0);
       const td = el("td", present(count) ? "" : "missing", fmt(count, integer));
       if (present(count)) {
         const bar = el("span", "bar"), fill = el("span", "bar-fill");
@@ -177,7 +179,7 @@ function distribution(packet) {
         fill.style.width = (100 * count / max) + "%";
         bar.append(fill);
         td.append(bar);
-        if (v !== "C") td.title = "Swing cycle " + Math.ceil(n / 4) + ", target " + ((n - 1) % 4 + 1);
+        td.title = "Swing cycle " + Math.ceil(n / 4) + ", target " + ((n - 1) % 4 + 1);
       }
       tr.append(td);
     }
@@ -330,7 +332,7 @@ function draw() {
   legend.replaceChildren(...curves.map(([v, curve]) => {
     const label = el("span");
     label.dataset.variant = v;
-    label.append(el("i", "swatch"), document.createTextNode(v + " · " + fmt(curve.at(-1)?.[1])));
+    label.append(el("i", "swatch"), document.createTextNode(labels[v] + " · " + fmt(curve.at(-1)?.[1])));
     return label;
   }));
   const points = curves.flatMap(([, curve]) => curve.filter(([, value]) => present(value)));
@@ -367,7 +369,7 @@ function draw() {
     ctx.beginPath();
     ctx.strokeStyle = colors[variant];
     ctx.lineWidth = 2;
-    ctx.setLineDash(variant === "B" ? [] : variant === "C" ? [8, 4] : [2, 4]);
+    ctx.setLineDash([[], [8, 4], [2, 4], [8, 4, 2, 4]][variants.indexOf(variant)]);
     let preceding = false;
     for (const [t, value] of curve) {
       if (!present(value)) { preceding = false; continue; }

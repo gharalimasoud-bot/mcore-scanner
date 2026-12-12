@@ -10,7 +10,7 @@
 </head>
 <body>
   <header class="masthead">
-    <a class="brand" href="/" aria-label="M-CORE home"><span class="brand-mark" aria-hidden="true">M</span><strong>M-CORE</strong></a>
+    <a class="brand" href="/#lab" aria-label="Back to M-CORE Lab"><span class="brand-mark" aria-hidden="true">M</span><strong>M-CORE</strong></a>
     <div class="mast-divider"></div>
     <span class="mast-title">Strategy comparison</span>
     <span class="paper">Paper trading</span>
@@ -19,13 +19,14 @@
     <section class="page-head">
       <div>
         <h1>Strategy comparison</h1>
-        <p>Variants B, C and D on the shared M-CORE market feed.</p>
+        <p>Main and all three Lab accounts on the shared market feed.</p>
       </div>
       <div id="variants" class="segmented" role="group" aria-label="Variants">
         <button type="button" data-choice="all" aria-pressed="true">All variants</button>
-        <button type="button" data-choice="B" aria-pressed="false">B</button>
-        <button type="button" data-choice="C" aria-pressed="false">C</button>
-        <button type="button" data-choice="D" aria-pressed="false">D</button>
+        <button type="button" data-choice="main" aria-pressed="false">Main</button>
+        <button type="button" data-choice="lab-a" aria-pressed="false">Lab A</button>
+        <button type="button" data-choice="lab-b" aria-pressed="false">Lab B</button>
+        <button type="button" data-choice="lab-c" aria-pressed="false">Lab C</button>
       </div>
     </section>
     <section class="feed" aria-label="Market feed health">
@@ -61,7 +62,7 @@
     <section id="performance" role="tabpanel" aria-labelledby="tab-performance" hidden>
       <div id="performance-grid" class="variant-grid"></div>
       <article class="panel chart-card">
-        <div class="panel-head"><div><h2>Take-profit distribution</h2><p>Unique trades reaching each target. B and D continue in four-target swing cycles.</p></div></div>
+        <div class="panel-head"><div><h2>Take-profit distribution</h2><p>Unique trades reaching each target. All accounts use four-target swing cycles.</p></div></div>
         <div id="target-distribution" class="distribution"></div>
       </article>
     </section>

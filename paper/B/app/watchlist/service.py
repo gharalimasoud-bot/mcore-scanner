@@ -1,7 +1,7 @@
 import json
 from app.core.database import get_db
 
-THRESHOLD = 70.0
+from app.trading.paper_profile import DIRECTION_MINIMUM as THRESHOLD
 
 
 def get_watchlist(limit=600):

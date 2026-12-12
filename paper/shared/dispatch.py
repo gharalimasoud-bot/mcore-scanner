@@ -1,4 +1,4 @@
-"""Durably order one market feed and require matching acknowledgements from B/C/D."""
+"""Durably order one market feed and require matching acknowledgements from all four v0.97 engines."""
 import argparse
 import asyncio
 import hashlib
@@ -7,6 +7,9 @@ import math
 import sqlite3
 import sys
 from pathlib import Path
+
+
+PROFILES = ("main", "lab-a", "lab-b", "lab-c")
 
 
 def canonical(value):
@@ -32,8 +35,10 @@ class Feed:
             ) for variant, root in roots.items()
         ])
         hello = await self._receive()
-        if len({h["database"] for h in hello}) != 3:
-            raise RuntimeError("Paper DBs must have three distinct paths")
+        if tuple(h["variant"] for h in hello) != tuple(roots):
+            raise RuntimeError("Unexpected paper worker profiles")
+        if len({Path(h["database"]).resolve() for h in hello}) != len(roots):
+            raise RuntimeError("Paper DBs must have distinct paths")
         latest = self.db.execute("""SELECT sequence,digest,acknowledged
             FROM observations ORDER BY sequence DESC LIMIT 1""").fetchone()
         self.sequence, self.digest = latest[:2] if latest else (0, None)
@@ -76,7 +81,7 @@ class Feed:
             process.stdin.write(line)
         await asyncio.gather(*(process.stdin.drain() for process in self.processes))
         result = await self._receive()
-        if result != [{"sequence": sequence, "digest": digest}] * 3:
+        if result != [{"sequence": sequence, "digest": digest}] * len(self.processes):
             raise RuntimeError(f"Paper feed acknowledgment mismatch at sequence {sequence}")
         self.db.execute("UPDATE observations SET acknowledged=1 WHERE sequence=?", (sequence,))
         self.db.commit()
@@ -99,8 +104,8 @@ class Feed:
 
 async def run(args):
     import fcntl
-    roots = dict(zip("BCD", (args.b.resolve(), args.c.resolve(), args.d.resolve())))
-    if len(set(roots.values())) != 3:
+    roots = {name: (args.accounts / name).resolve() for name in PROFILES}
+    if len(set(roots.values())) != len(PROFILES):
         raise ValueError("The paper engines require separate working directories")
     lock_path = args.journal.with_suffix(".lock")
     with lock_path.open("a") as lock:
@@ -110,7 +115,7 @@ async def run(args):
             await feed.start(roots)
             if args.live:
                 from producer import stream
-                await stream(feed, roots["C"], duration=args.smoke_seconds)
+                await stream(feed, roots["lab-c"], duration=args.smoke_seconds)
             else:
                 with args.capture.open() as capture:
                     for line in capture:
@@ -122,8 +127,7 @@ async def run(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    for variant in "bcd":
-        parser.add_argument(f"--{variant}", type=Path, required=True)
+    parser.add_argument("--accounts", type=Path, required=True)
     parser.add_argument("--journal", type=Path, required=True)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--capture", type=Path)

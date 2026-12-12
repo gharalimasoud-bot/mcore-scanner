@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+paper=$(cd -- "$(dirname -- "$0")" && pwd)
+scanner=$(dirname "$paper")
+base=bcce7d32f26049761db7f296357f0ce00fac6b12
+old_b=735c261085ac66038215e588a98ca8d1c767aaae
+checkout=${1:?Pass the M-CORE source checkout}
+destination=${2:?Pass a new accounts directory}
+[[ ! -e "$destination" && ! -L "$destination" ]]
+[[ "$(git -C "$checkout" rev-parse "$base^{commit}")" == "$base" ]]
+temp=$(mktemp -d "$(dirname "$destination")/.v097-accounts.XXXXXXXX")
+trap 'if [[ -d "$temp" ]]; then rm -rf -- "$temp"; fi' EXIT
+for profile in main lab-a lab-b; do
+    mkdir "$temp/$profile"
+    cp -R "$paper/B/app" "$temp/$profile/"
+    cp "$paper/B/requirements.txt" "$temp/$profile/"
+done
+lab="$temp/lab-c"
+mkdir "$lab"
+git -C "$checkout" archive "$base" app requirements.txt scripts/init_v0965_paper.py | tar -xf - -C "$lab"
+(cd "$lab" && GIT_CEILING_DIRECTORIES="$temp" git apply "$paper/lab-c-cyclic-exits.patch" "$paper/v097-lab-c.patch")
+git -C "$scanner" show "$old_b:paper/B/app/strategy/ob_hybrid.py" > "$lab/app/strategy/variant_b.py"
+cp "$paper/B/app/trading/paper_risk.py" "$lab/app/trading/"
+printf '%s\n' "$base" > "$lab/SOURCE_COMMIT"
+main="$temp/main"
+cp "$lab"/app/web/{index.html,chart.py,chart.html,chart.js} "$main/app/web/"
+cp -R "$lab/app/web/vendor" "$main/app/web/"
+(cd "$main" && GIT_CEILING_DIRECTORIES="$temp" git apply "$paper/v097-main-ui.patch")
+mv "$temp" "$destination"

@@ -1,12 +1,15 @@
 """Consume the comparison feed through each variant's native strategy functions."""
 import asyncio
 import json
+import os
 import sqlite3
 import sys
 from pathlib import Path
 
 
 async def run(variant, root):
+    if variant != "lab-c":
+        os.environ["MCORE_PAPER_PROFILE"] = variant
     sys.path.insert(0, str(root))
     from app.core import database
     from app.market import candle_cache
@@ -18,7 +21,7 @@ async def run(variant, root):
     database.init_db()
     init_evaluation_table()
     strategy.init_v093_schema()
-    if variant != "B":
+    if variant == "lab-c":
         from app.trading import v0962_ledger
         from app.trading.structural_stop import update_price_ticks
         from app.exchange.stablecoins import remember_venue_stablecoins
@@ -49,7 +52,7 @@ async def run(variant, root):
             kind = event["kind"]
             if kind == "contracts":
                 engine.contracts = event["contracts"]
-                if variant != "B":
+                if variant == "lab-c":
                     update_price_ticks(engine.contracts)
                     remember_venue_stablecoins(event.get("venue_contracts", []))
             elif kind == "candles":
@@ -58,7 +61,7 @@ async def run(variant, root):
             elif kind == "clock":
                 now = event["timestamp"]
                 symbols = [item["symbol"] for item in engine.contracts]
-                if variant == "B":
+                if variant != "lab-c":
                     await engine.evaluate_due_symbols(now)
                     symbols = [row["symbol"] for row in get_watchlist()]
                 else:
@@ -68,7 +71,7 @@ async def run(variant, root):
                 strategy.expire_unactivated_setups(now)
                 strategy.process_new_5m_bos(symbols, now)
                 strategy.process_new_5m_candles(symbols, now)
-                if variant != "B":
+                if variant == "lab-c":
                     cutoffs = {symbol: pending[0][1] for symbol, pending in deferred.items()}
                     strategy.process_new_1m_candles(symbols, now, tick_cutoffs=cutoffs)
                     for symbol, pending in list(deferred.items()):
@@ -87,9 +90,11 @@ async def run(variant, root):
                     strategy.process_new_1m_candles(symbols, now)
                 strategy.record_equity_snapshot(now)
             elif kind == "tick":
-                # B's native decision model uses closed candles. It still
-                # consumes and acknowledges the same price observation.
-                if variant != "B":
+                # B-derived engines use ticks for account marks and BTC allocation.
+                # Their trade signals and exits still use closed candles.
+                if variant != "lab-c":
+                    strategy.observe_market_tick(event["symbol"], event["price"], event["timestamp"])
+                if variant == "lab-c":
                     symbol, price, timestamp = event["symbol"], event["price"], event["timestamp"]
                     previous = last_ticks.get(symbol)
                     last_ticks[symbol] = (price, timestamp)

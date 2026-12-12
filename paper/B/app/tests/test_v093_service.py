@@ -139,7 +139,7 @@ class V093FreshDatabaseTests(unittest.TestCase):
         trade = _load_trade('legacy-trade')
         self.assertEqual(trade.cycle_number, 1)
         self.assertEqual(trade.cycle_entry_price, 100)
-        for target, rr in zip(trade.targets, (1.2, 1.4, 1.6, 1.8), strict=True):
+        for target, rr in zip(trade.targets, (1.4, 1.8, 2.2, 2.6), strict=True):
             self.assertAlmostEqual(target - 100 - 0.0008 * (100 + target), rr * (10 + 0.0008 * 190))
 
     def test_net_partial_and_final_exit_survive_reload(self):
@@ -159,7 +159,7 @@ class V093FreshDatabaseTests(unittest.TestCase):
                 candle = Candle(60_000, 100, max(100, target), min(100, target), 100, 1)
                 events = trade.process_candle(candle)
                 self.assertEqual(events[0]["type"], "TP1")
-                self.assertAlmostEqual(events[0]["pnl"], 0.5 * 1.2 * risk)
+                self.assertAlmostEqual(events[0]["pnl"], 0.5 * 1.4 * risk)
                 _save_trade(trade, 120_000, events)
                 self.assertEqual(_load_trade(direction).remaining_quantity, 0.5)
 
@@ -282,19 +282,22 @@ class V093FreshDatabaseTests(unittest.TestCase):
         from unittest.mock import patch
         from app.strategy.ob_hybrid import OrderBlock
         from app.signals.evaluation_repository import init_evaluation_table
+        from app.trading.v093_service import DIRECTION_MINIMUM, MIN_WAITING_OB_SCORE
 
         init_evaluation_table()
+        direction_boundary = DIRECTION_MINIMUM
+        ob_boundary = MIN_WAITING_OB_SCORE
 
         cases = [
-            ("LONG-PASS-SWAP-USDT", "LONG", 75.0, 70.0, 70.0,
+            ("LONG-PASS-SWAP-USDT", "LONG", 75.0, direction_boundary, 70.0,
              900000, "WAITING_5M_CONFIRMATION"),
-            ("SHORT-PASS-SWAP-USDT", "SHORT", 70.0, 95.0, 70.0,
+            ("SHORT-PASS-SWAP-USDT", "SHORT", 70.0, 95.0, direction_boundary,
              900000, "WAITING_5M_CONFIRMATION"),
-            ("LONG-LOW-SWAP-USDT", "LONG", 69.99, 69.99, 90.0,
+            ("LONG-LOW-SWAP-USDT", "LONG", 69.99, direction_boundary - 0.01, 90.0,
              900000, "REJECTED_LOW_DIRECTION_SCORE"),
-            ("SHORT-LOW-SWAP-USDT", "SHORT", 69.99, 90.0, 69.99,
+            ("SHORT-LOW-SWAP-USDT", "SHORT", 69.99, 90.0, direction_boundary - 0.01,
              900000, "REJECTED_LOW_DIRECTION_SCORE"),
-            ("OB-BOUNDARY-SWAP-USDT", "LONG", 60.0, 70.0, 70.0,
+            ("OB-BOUNDARY-SWAP-USDT", "LONG", ob_boundary, direction_boundary, 70.0,
              900000, "REJECTED_LOW_OB_SCORE"),
             ("NO-EVAL-SWAP-USDT", "LONG", 80.0, None, None,
              None, "REJECTED_NO_DIRECTION_EVALUATION"),

@@ -42,9 +42,9 @@ button:disabled { opacity: .46; cursor: default }
 .variant-head, .panel-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 13px 15px; border-bottom: 1px solid var(--line) }
 .variant-id { display: flex; gap: 8px; align-items: center; white-space: nowrap }
 .swatch { width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex: none }
-[data-variant=B] .swatch, .bar-fill[data-variant=B] { background: var(--b) }
-[data-variant=C] .swatch, .bar-fill[data-variant=C] { background: var(--c) }
-[data-variant=D] .swatch, .bar-fill[data-variant=D] { background: var(--d) }
+[data-variant=main] .swatch, .bar-fill[data-variant=main] { background: var(--b) }
+[data-variant=lab-a] .swatch, .bar-fill[data-variant=lab-a] { background: var(--c) }
+[data-variant=lab-c] .swatch, .bar-fill[data-variant=lab-c] { background: var(--d) }
 .engine { font-size: 11px; text-align: right; color: var(--muted) }
 .metrics { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 16px; margin: 0; padding: 8px 15px 12px }
 .metrics > div { padding: 8px 0 7px; border-bottom: 1px solid #223041; overflow: hidden }
@@ -96,3 +96,5 @@ footer { margin-top: 20px; display: flex; gap: 12px; justify-content: space-betw
 }
 
 .cycle-caption { display: block; color: var(--subtle); font-size: 11px }
+
+[data-variant=lab-b] .swatch, .bar-fill[data-variant=lab-b] { background: #e9ab6a }

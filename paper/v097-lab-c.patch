@@ -1,0 +1,152 @@
+diff --git a/app/trading/v093_service.py b/app/trading/v093_service.py
+index 0457730..397f204 100644
+--- a/app/trading/v093_service.py
++++ b/app/trading/v093_service.py
+@@ -24,6 +24,7 @@ from app.trading.strategy_revisions import (
+     EXPERIMENTAL_V0963, LEDGER_REVISIONS, LIVE_RETEST_REVISION, PRIMARY_V0963, RSI5M_OB65_V0963, RSI5M_REVISIONS, STRUCTURAL_STOP_REVISIONS, TP1_MARGIN_60_REVISION, TP1_MARGIN_REVISION, TTL180_MTF_REVISIONS, V0963_REVISIONS, V0965,
+ )
+ from app.strategy import variant_b
++from app.trading.paper_risk import admission_margin, btc_intervals, slot_allocation as paper_slot_allocation
+ from app.trading.structural_stop import MarginThreshold60Trade, MarginThresholdTrade, StructuralStopTrade, get_price_tick
+ from app.trading.v0962_accounting import (
+     calculate_slot_allocation, estimate_execution_fee, execution_realized_rr,
+@@ -186,7 +187,7 @@ from app.strategy.ob_hybrid import (
+ )
+ 
+ INITIAL_EQUITY = 1000.0
+-MARGIN_ALLOCATION = 0.02  # 2% of equity is margin, not notional.
++MARGIN_ALLOCATION = 0.02  # Retained for pre-v0.965 revisions.
+ MAX_OPEN_TRADES = 10
+ MAX_LONG_TRADES = 5  # fallback when BTC SMA50 consensus is unavailable/mixed
+ MAX_SHORT_TRADES = 5
+@@ -963,6 +964,16 @@ def _equity() -> float:
+     return max(0.0, initial + realized + unrealized)
+ 
+ 
++def _paper_mark(symbol: str, as_of_ms: int) -> float | None:
++    ticker = get_ticker(symbol)
++    if ticker:
++        price = float(ticker.get("last_price") or 0)
++        event_ms = int(ticker.get("event_time_ms") or 0)
++        if math.isfinite(price) and price > 0 and 0 <= as_of_ms - event_ms <= 30_000:
++            return price
++    return None
++
++
+ def get_btc_sma_snapshot(as_of_ms: int | None = None) -> dict:
+     """Return closed-candle BTC SMA50 state for 5m/15m/1h at a given UTC time."""
+     as_of_ms = int(as_of_ms if as_of_ms is not None else time.time() * 1000)
+@@ -1048,6 +1059,14 @@ def get_btc_sma_snapshot(as_of_ms: int | None = None) -> dict:
+     }
+ 
+ 
++def get_v097_btc_snapshot(as_of_ms: int | None = None) -> dict:
++    as_of_ms = int(as_of_ms if as_of_ms is not None else time.time() * 1000)
++    with get_db() as db:
++        intervals = btc_intervals(db, as_of_ms, _paper_mark)
++    return {"symbol": BTC_SYMBOL, "as_of_ms": as_of_ms, "total_slots": MAX_OPEN_TRADES,
++            "intervals": intervals, **paper_slot_allocation(intervals)}
++
++
+ def get_v0962_capacity_status(as_of_ms: int | None = None) -> dict:
+     snapshot = get_btc_sma_snapshot(as_of_ms)
+     allocation = calculate_slot_allocation(snapshot.get("intervals") or {})
+@@ -1088,8 +1107,12 @@ def get_v0962_capacity_status(as_of_ms: int | None = None) -> dict:
+ 
+ 
+ def record_v0962_allocation_if_changed(timestamp_ms: int) -> bool:
+-    snapshot = get_btc_sma_snapshot(timestamp_ms)
+-    allocation = calculate_slot_allocation(snapshot.get("intervals") or {})
++    if get_active_strategy_revision() == V0965:
++        snapshot = get_v097_btc_snapshot(timestamp_ms)
++        allocation = paper_slot_allocation(snapshot["intervals"])
++    else:
++        snapshot = get_btc_sma_snapshot(timestamp_ms)
++        allocation = calculate_slot_allocation(snapshot["intervals"])
+     intervals = snapshot.get("intervals") or {}
+     distance = (intervals.get("5m") or {}).get("distance_percent")
+     with get_db() as db:
+@@ -1291,29 +1314,38 @@ def _activate_setup_impl(setup: dict, activation_at_ms: int) -> bool:
+                     readiness["last_missing_open_ms"] + INTERVAL_MS[interval],
+                 )
+             return blocked("MARKET_DATA_NOT_READY", **readiness)
+-    btc_sma_snapshot = get_btc_sma_snapshot(activation_at_ms)
+-    direction_slot_limit = _slot_limit_for_direction(setup["direction"], btc_sma_snapshot, strategy_revision)
+-    occupied = _open_trade_count()
+-    directional = _open_trade_count(setup["direction"])
+-    if occupied >= MAX_OPEN_TRADES or directional >= direction_slot_limit:
+-        return blocked("CAPACITY_FULL", occupied=occupied, directional=directional, limit=direction_slot_limit)
+-    if _symbol_has_active_trade(setup["symbol"]):
+-        return blocked("SYMBOL_ALREADY_ACTIVE")
+-    equity = _equity()
+-    margin = equity * MARGIN_ALLOCATION
+-    if margin <= 0:
+-        return blocked("NONPOSITIVE_MARGIN")
+-    if strategy_revision in LEDGER_REVISIONS:
++    if strategy_revision == V0965:
++        btc_sma_snapshot = get_v097_btc_snapshot(activation_at_ms)
++        direction_slot_limit = btc_sma_snapshot[setup["direction"].lower() + "_slots"]
+         with get_db() as db:
+-            used_margin = float(db.execute("""
+-                SELECT COALESCE(SUM(CASE WHEN initial_quantity > 0
+-                    THEN margin_usd * MAX(0.0, MIN(1.0, remaining_quantity / initial_quantity))
+-                    ELSE margin_usd END), 0)
+-                FROM v093_trades WHERE status='ACTIVE'
+-            """).fetchone()[0])
+-        entry_fee = margin * LEVERAGE * 0.0008
+-        if margin + entry_fee > max(0.0, equity - used_margin):
+-            return blocked("INSUFFICIENT_MARGIN", equity=equity, used_margin=used_margin, required=margin + entry_fee)
++            margin = admission_margin(db, setup["symbol"], setup["direction"], activation_at_ms,
++                                      _paper_mark, slots=btc_sma_snapshot)
++        if margin is None:
++            return blocked("PAPER_ADMISSION_LIMIT")
++    else:
++        btc_sma_snapshot = get_btc_sma_snapshot(activation_at_ms)
++        direction_slot_limit = _slot_limit_for_direction(setup["direction"], btc_sma_snapshot, strategy_revision)
++        occupied = _open_trade_count()
++        directional = _open_trade_count(setup["direction"])
++        if occupied >= MAX_OPEN_TRADES or directional >= direction_slot_limit:
++            return blocked("CAPACITY_FULL", occupied=occupied, directional=directional, limit=direction_slot_limit)
++        if _symbol_has_active_trade(setup["symbol"]):
++            return blocked("SYMBOL_ALREADY_ACTIVE")
++        equity = _equity()
++        margin = equity * MARGIN_ALLOCATION
++        if margin <= 0:
++            return blocked("NONPOSITIVE_MARGIN")
++        if strategy_revision in LEDGER_REVISIONS:
++            with get_db() as db:
++                used_margin = float(db.execute("""
++                    SELECT COALESCE(SUM(CASE WHEN initial_quantity > 0
++                        THEN margin_usd * MAX(0.0, MIN(1.0, remaining_quantity / initial_quantity))
++                        ELSE margin_usd END), 0)
++                    FROM v093_trades WHERE status='ACTIVE'
++                """).fetchone()[0])
++            entry_fee = margin * LEVERAGE * 0.0008
++            if margin + entry_fee > max(0.0, equity - used_margin):
++                return blocked("INSUFFICIENT_MARGIN", equity=equity, used_margin=used_margin, required=margin + entry_fee)
+     trade_id = uuid.uuid4().hex
+     trade_type = _trade_type(strategy_revision)
+     trade = trade_type(trade_id, setup["symbol"], setup["direction"],
+@@ -1375,7 +1407,8 @@ def _activate_setup_impl(setup: dict, activation_at_ms: int) -> bool:
+                     trade.stop_pending_since, json.dumps(trade.targets), setup["ob_id"]))
+     if strategy_revision in LEDGER_REVISIONS:
+         fee = estimate_execution_fee(trade.initial_quantity, trade.entry)
+-        allocation = calculate_slot_allocation(btc_sma_snapshot.get("intervals") or {})
++        allocation = (paper_slot_allocation if strategy_revision == V0965 else calculate_slot_allocation)(
++            btc_sma_snapshot["intervals"])
+         with get_db() as db:
+             db.execute("""INSERT INTO v0962_trade_accounting(
+                 trade_id,strategy_revision,entry_price,initial_stop,initial_quantity,
+diff --git a/scripts/init_v0965_paper.py b/scripts/init_v0965_paper.py
+index d02e7d4..a32aed0 100644
+--- a/scripts/init_v0965_paper.py
++++ b/scripts/init_v0965_paper.py
+@@ -21,6 +21,8 @@ def initialize(path: Path) -> dict[str, int]:
+         init_v0962_accounting_schema()
+         with database.get_db() as db:
+             db.execute("UPDATE trading_meta SET value=? WHERE key='active_strategy_revision'", (V0965,))
++            for table in ("trading_meta", "system_state"):
++                db.execute(f"UPDATE {table} SET value='5' WHERE key='allocation_percent'")
+             equity = db.execute("SELECT value FROM system_state WHERE key='initial_equity'").fetchone()[0]
+             if float(equity) != 1000 or db.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                 raise RuntimeError("Fresh paper database failed integrity or initial equity verification")
