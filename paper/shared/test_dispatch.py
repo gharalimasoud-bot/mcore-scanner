@@ -163,3 +163,38 @@ def test_feed_resumes_after_all_four_account_caches_are_pruned(tmp_path, compari
     with sqlite3.connect(tmp_path / "market.sqlite3") as db:
         payload = db.execute("SELECT payload FROM observations WHERE sequence=?", (before["sequence"],)).fetchone()[0]
         assert json.loads(payload)["series"][0][2] == rows
+
+
+def test_archive_keeps_audit_history_and_allows_worker_restart(tmp_path, comparison, monkeypatch):
+    import journal_archive
+
+    monkeypatch.setattr(journal_archive, "TICK_WARMUP", 2)
+    candle = [NOW - 60_000, 99, 102, 98, 101, 2, 0, 200, 3]
+    capture = [{"kind": "candles", "series": [["BTC-SWAP-USDT", "1m", [candle]]]},
+               tick(101, NOW + 1), tick(102, NOW + 2), tick(103, NOW + 3)]
+    before = json.loads(deliver(tmp_path, comparison, capture).stdout)
+    journal = tmp_path / "market.sqlite3"
+    accounts = tmp_path / "accounts"
+    with sqlite3.connect(journal) as db:
+        original = list(journal_archive.replay_rows(db))
+    lagging = comparison["lab-c"] / "data" / "feed-progress.sqlite3"
+    with sqlite3.connect(lagging) as db:
+        db.execute("UPDATE progress SET sequence=sequence-1")
+    with pytest.raises(RuntimeError, match="blocked by lab-c"):
+        journal_archive.compact(journal, accounts, 1)
+    with sqlite3.connect(lagging) as db:
+        db.execute("UPDATE progress SET sequence=sequence+1")
+    assert journal_archive.compact(journal, accounts, 1) == 2
+    assert journal_archive.compact(journal, accounts, 1) == 0
+    with sqlite3.connect(journal) as db:
+        assert [tuple(row) for row in journal_archive.replay_rows(db)] == original
+        assert db.execute("SELECT * FROM archived_candle_watermarks").fetchall() == [
+            ("BTC-SWAP-USDT", "1m", NOW - 60_000)
+        ]
+    after = json.loads(deliver(tmp_path, comparison, [tick(104, NOW + 4)]).stdout)
+    assert after["sequence"] == before["sequence"] + 1
+    with sqlite3.connect(journal) as db:
+        assert list(journal_archive.replay_rows(db))[-1][:2] == (after["sequence"], after["digest"])
+        db.execute("UPDATE observation_archive SET digest='damaged'")
+        with pytest.raises(RuntimeError, match="Archive anchor differs"):
+            list(journal_archive.replay_rows(db))

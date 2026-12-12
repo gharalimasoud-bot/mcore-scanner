@@ -25,6 +25,10 @@ async def stream(feed, source, duration=None):
     loop.add_signal_handler(signal.SIGINT, stopping.set)
     timer = loop.call_later(duration, stopping.set) if duration else None
     latest = {}
+    if feed.db.execute("SELECT 1 FROM sqlite_schema WHERE name='archived_candle_watermarks'").fetchone():
+        latest.update(((symbol, interval), timestamp) for symbol, interval, timestamp in feed.db.execute(
+            "SELECT symbol,interval,timestamp FROM archived_candle_watermarks"
+        ))
     # Recover the last fetched open on restart, without importing trade state.
     for payload, in feed.db.execute("""SELECT payload FROM observations
         WHERE json_extract(payload,'$.kind')='candles' ORDER BY sequence"""):
