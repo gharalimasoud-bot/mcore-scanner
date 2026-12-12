@@ -20,7 +20,7 @@ MAX_OB_CANDLES_BEFORE_BOS = 5
 MIN_DISPLACEMENT_ATR = 1.0
 EXTERNAL_SWING_ATR = 1.5
 MIN_SCORE = 50.0  # minimum structural score: BOS + displacement + freshness
-TARGET_RR = (1.2, 1.4, 1.6, 1.8)
+TARGET_RR = (1.4, 1.8, 2.2, 2.6)
 PAPER_FEE_RATE = 0.0008
 
 
