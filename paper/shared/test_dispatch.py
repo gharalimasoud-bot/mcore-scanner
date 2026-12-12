@@ -48,6 +48,30 @@ def tick(price, at):
             "timestamp": at, "observed": NOW + 100}
 
 
+def test_hot_journal_delivery_matches_sqlite_after_eviction(tmp_path, monkeypatch):
+    import asyncio
+    import dispatch
+
+    monkeypatch.setattr(dispatch, "HOT_JOURNAL_ROWS", 2)
+
+    async def verify():
+        feed = dispatch.Feed(tmp_path / "market.sqlite3")
+        try:
+            items = [tick(100, NOW), tick(101, NOW + 1), {"kind": "clock", "timestamp": NOW + 2},
+                     tick(102, NOW + 3), tick(103, NOW + 4)]
+            assert await feed.publish_many(items) == 5
+            assert list(feed.hot_rows) == [4, 5]
+            assert [row[0] for row in feed.delivery_batch(0)] == [1, 2]
+            assert [row[0] for row in feed.delivery_batch(2)] == [3]
+            cached = feed.delivery_batch(3)
+            feed.hot_rows.clear()
+            assert cached == feed.delivery_batch(3)
+        finally:
+            await feed.close()
+
+    asyncio.run(verify())
+
+
 def test_paper_engines_receive_same_order_and_resume_with_independent_databases(tmp_path, comparison):
     market = [{"kind": "contracts", "contracts": [{"symbol": "BTC-SWAP-USDT", "price_tick": "0.1"}]},
               {"kind": "candles", "series": [["BTC-SWAP-USDT", "1m",

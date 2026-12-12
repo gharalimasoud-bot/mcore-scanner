@@ -44,7 +44,11 @@ class ObservationTransaction:
         self.db.execute("PRAGMA synchronous=FULL")
         self.lock = RLock()
         self.connection = StrategyConnection(self.db)
+        self.execution_context = (None,) * 6
+        self.batch_start = None
+        self.batch_checkpoint = None
         self.db.create_function("execution_mark_ns", 0, time.time_ns)
+        self.db.create_function("execution_context_value", 1, lambda index: self.execution_context[index])
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS observation_progress (
                 id INTEGER PRIMARY KEY CHECK(id=1), sequence INTEGER NOT NULL,
@@ -65,28 +69,24 @@ class ObservationTransaction:
             CREATE TABLE IF NOT EXISTS paper_execution_commits (
                 sequence INTEGER PRIMARY KEY, committed_ns INTEGER NOT NULL
             );
-            CREATE TEMP TABLE execution_context (
-                sequence INTEGER, kind TEXT, venue_ms INTEGER, received_ns INTEGER,
-                journal_ns INTEGER, started_ns INTEGER
-            );
             CREATE TEMP TRIGGER measure_entry AFTER INSERT ON main.v093_trades
+            WHEN execution_context_value(0) IS NOT NULL
             BEGIN
                 INSERT INTO paper_execution_latency
-                    SELECT NULL, sequence, NEW.trade_id, 'Entry', NEW.opened_at_ms,
-                        kind, execution_mark_ns(), venue_ms, received_ns, journal_ns, started_ns
-                    FROM execution_context;
+                    SELECT NULL, execution_context_value(0), NEW.trade_id, 'Entry', NEW.opened_at_ms,
+                        execution_context_value(1), execution_mark_ns(), execution_context_value(2),
+                        execution_context_value(3), execution_context_value(4), execution_context_value(5);
             END;
             CREATE TEMP TRIGGER measure_exit AFTER INSERT ON main.v093_trade_events
-            WHEN NEW.pnl IS NOT NULL AND NEW.price IS NOT NULL AND
+            WHEN execution_context_value(0) IS NOT NULL AND NEW.pnl IS NOT NULL AND NEW.price IS NOT NULL AND
                 (NEW.event_type IN ('STOP_LOSS','EMERGENCY_STOP') OR
                  (NEW.event_type GLOB 'TP[1-9]*' AND substr(NEW.event_type,3) NOT GLOB '*[^0-9]*'))
             BEGIN
                 INSERT INTO paper_execution_latency
-                    SELECT NULL, sequence, NEW.trade_id,
+                    SELECT NULL, execution_context_value(0), NEW.trade_id,
                         CASE WHEN (NEW.event_type GLOB 'TP[1-9]*' AND substr(NEW.event_type,3) NOT GLOB '*[^0-9]*') THEN 'TP' ELSE 'SL' END,
-                        NEW.timestamp_ms, kind, execution_mark_ns(), venue_ms,
-                        received_ns, journal_ns, started_ns
-                    FROM execution_context;
+                        NEW.timestamp_ms, execution_context_value(1), execution_mark_ns(), execution_context_value(2),
+                        execution_context_value(3), execution_context_value(4), execution_context_value(5);
             END;
         """)
         self.active = False
@@ -98,7 +98,6 @@ class ObservationTransaction:
                 updated_ns INTEGER NOT NULL
             )""")
         self.market_price = None
-        self.execution_sequences = []
 
     @contextmanager
     def connect(self):
@@ -136,14 +135,15 @@ class ObservationTransaction:
         venue = observation.get("timestamp") if observation["kind"] in ("clock", "tick") else None
         if not self.db.in_transaction:
             self.db.execute("BEGIN IMMEDIATE")
-        row = self.db.execute("SELECT sequence,digest FROM observation_progress").fetchone()
-        if (tuple(row) if row else (0, None)) != previous:
+            row = self.db.execute("SELECT sequence,digest FROM observation_progress").fetchone()
+            self.batch_checkpoint = tuple(row) if row else (0, None)
+            self.batch_start = envelope["sequence"]
+        if self.batch_checkpoint != previous:
             raise RuntimeError("Account checkpoint advanced during worker startup")
-        self.db.execute("DELETE FROM execution_context")
-        self.db.execute("INSERT INTO execution_context VALUES(?,?,?,?,?,?)", (
+        self.execution_context = (
             envelope["sequence"], observation["kind"], venue, observation.get("received_ns"),
             observation.get("journal_admission_ns"), started_ns,
-        ))
+        )
         self.active = True
         if self.track_market_prices and observation["kind"] == "tick":
             self.market_price = (
@@ -154,28 +154,29 @@ class ObservationTransaction:
 
     def finish(self, sequence, digest, state, *, commit=True):
         self.active = False
+        self.execution_context = (None,) * 6
         self.db.executemany("INSERT OR REPLACE INTO observation_state VALUES(?,?)", (
             (key, json.dumps(value, separators=(",", ":"))) for key, value in state.items()
         ))
-        self.db.execute("INSERT OR REPLACE INTO observation_progress VALUES(1,?,?)",
-                        (sequence, digest))
         if self.market_price is not None:
             self.db.execute("""INSERT OR REPLACE INTO main_market_prices
                 VALUES(?,?,?,?,?,?,?,?,?)""", (*self.market_price, time.time_ns()))
             self.market_price = None
-        if self.db.execute("SELECT 1 FROM paper_execution_latency WHERE sequence=? LIMIT 1",
-                           (sequence,)).fetchone():
-            self.execution_sequences.append(sequence)
+        self.batch_checkpoint = (sequence, digest)
         if not commit:
             return
+        self.db.execute("INSERT OR REPLACE INTO observation_progress VALUES(1,?,?)",
+                        self.batch_checkpoint)
         self.db.commit()
         committed_ns = time.time_ns()
-        # If interrupted here, durable executions retain their write stamps.
-        if self.execution_sequences:
+        # A crash here leaves the execution and write timing durable. The
+        # completion stamp is supplemental and is written only if a fill exists.
+        executions = self.db.execute("""SELECT DISTINCT sequence FROM paper_execution_latency
+                                       WHERE sequence BETWEEN ? AND ?""", (self.batch_start, sequence)).fetchall()
+        if executions:
             with self.db:
                 self.db.executemany("INSERT INTO paper_execution_commits VALUES(?,?)",
-                                    ((item, committed_ns) for item in self.execution_sequences))
-            self.execution_sequences.clear()
+                                    ((item[0], committed_ns) for item in executions))
 
 
 def read_legacy(root):

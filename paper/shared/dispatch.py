@@ -1,7 +1,7 @@
 """Journal market observations and deliver them independently to the four paper engines."""
 import argparse
 import asyncio
-from collections import deque
+from collections import OrderedDict, deque
 import hashlib
 import json
 import math
@@ -12,6 +12,9 @@ from pathlib import Path
 
 
 MAX_PENDING_BYTES = 512 * 1024**2
+HOT_JOURNAL_ROWS = 8192
+HOT_JOURNAL_BYTES = 8 * 1024**2
+ACK_DELAY_SECONDS = 0.020
 PROFILES = ("main", "lab-a", "lab-b", "lab-c")
 
 
@@ -52,6 +55,9 @@ class Feed:
         ))
         self.pending_bytes = sum(size for _, size in self.pending)
         self.journal_commits = {}
+        self.hot_rows = OrderedDict()
+        self.hot_bytes = 0
+        self.published = {profile: asyncio.Event() for profile in PROFILES}
         self.ack_timer = None
         self.ack_due = asyncio.Event()
         self.ack_task = None
@@ -150,26 +156,17 @@ class Feed:
                 if not ready.done():
                     ready.set_result(None)
                 while True:
-                    await self.wait_for(lambda: self.sequence > sequence)
-                    window = 1 if self.synchronized else 64
-                    rows = self.db.execute(
-                        "SELECT sequence,digest,payload FROM observations WHERE sequence>? ORDER BY sequence LIMIT ?",
-                        (sequence, window),
-                    ).fetchall()
-                    if not rows or rows[0][0] != sequence + 1:
-                        raise RuntimeError(f"Missing observation {sequence + 1}")
-                    batch = rows[:1]
-                    if is_tick_payload(rows[0][2]):
-                        for row in rows[1:]:
-                            if not is_tick_payload(row[2]):
-                                break
-                            batch.append(row)
-                    for index, (sequence, digest, payload) in enumerate(batch):
+                    while self.sequence <= sequence:
+                        self.published[profile].clear()
+                        await self.published[profile].wait()
+                    batch = self.delivery_batch(sequence)
+                    frames = []
+                    for index, (sequence, digest, payload, _tick) in enumerate(batch):
                         committed = self.journal_commits.get(sequence)
                         journal_stamp = f',"journal_committed_ns":{committed}' if committed is not None else ""
                         more = ',"batch_more":true' if index + 1 < len(batch) else ""
-                        line = f'{{"digest":"{digest}","observation":{payload},"sequence":{sequence}{journal_stamp}{more}}}\n'
-                        process.stdin.write(line.encode())
+                        frames.append(f'{{"digest":"{digest}","observation":{payload},"sequence":{sequence}{journal_stamp}{more}}}\n')
+                    process.stdin.write("".join(frames).encode())
                     await asyncio.wait_for(process.stdin.drain(), 180)
                     if await self.receive(process) != {"sequence": sequence, "digest": digest}:
                         raise RuntimeError(f"Receipt mismatch at sequence {sequence}")
@@ -181,13 +178,56 @@ class Feed:
                     await self.stop_worker(process)
             await asyncio.sleep(1)
 
+    def delivery_batch(self, sequence):
+        limit = 1 if self.synchronized else 64
+        if sequence + 1 in self.hot_rows:
+            rows = []
+            for number in range(sequence + 1, min(self.sequence, sequence + limit) + 1):
+                digest, payload, tick, _size = self.hot_rows[number]
+                if rows and not tick:
+                    break
+                rows.append((number, digest, payload, tick))
+                if not tick:
+                    break
+            return rows
+
+        rows = self.db.execute(
+            "SELECT sequence,digest,payload FROM observations WHERE sequence>? ORDER BY sequence LIMIT ?",
+            (sequence, limit),
+        )
+        batch = []
+        for number, digest, payload in rows:
+            tick = is_tick_payload(payload)
+            if batch and not tick:
+                break
+            batch.append((number, digest, payload, tick))
+            if not tick:
+                break
+        if not batch or batch[0][0] != sequence + 1:
+            raise RuntimeError(f"Missing observation {sequence + 1}")
+        return batch
+
+    def remember_committed(self, rows, timestamp):
+        for number, size, timed, digest, payload, tick in rows:
+            self.pending.append((number, size))
+            if timed:
+                self.journal_commits[number] = timestamp
+            self.hot_rows[number] = (digest, payload, tick, size)
+            self.hot_bytes += size
+        while len(self.hot_rows) > HOT_JOURNAL_ROWS or self.hot_bytes > HOT_JOURNAL_BYTES:
+            _, (_, _, _, evicted_size) = self.hot_rows.popitem(last=False)
+            self.hot_bytes -= evicted_size
+        if rows:
+            for ready in self.published.values():
+                ready.set()
+
     def advance(self, profile, sequence):
         self.checkpoints[profile] = sequence
         if min(self.checkpoints.values()) > self.acknowledged and self.ack_timer is None:
             if self.synchronized:
                 self.flush_acknowledgements()
             else:
-                self.ack_timer = asyncio.get_running_loop().call_later(0.005, self.ack_due.set)
+                self.ack_timer = asyncio.get_running_loop().call_later(ACK_DELAY_SECONDS, self.ack_due.set)
         self.changed.set()
 
     async def persist_acknowledgements(self):
@@ -258,7 +298,7 @@ class Feed:
                     digest = hashlib.sha256(((digest or "") + payload).encode()).hexdigest()
                     size = len(payload.encode())
                     self.db.execute("INSERT INTO observations VALUES(?,?,?,0)", (sequence, digest, payload))
-                    rows.append((sequence, size, timed))
+                    rows.append((sequence, size, timed, digest, payload, event["kind"] == "tick"))
                     reserved += size
                     if self.synchronized:
                         break
@@ -266,10 +306,7 @@ class Feed:
             self.prices.update(recent)
             self.sequence, self.digest = sequence, digest
             self.pending_bytes = reserved
-            for number, size, timed in rows:
-                self.pending.append((number, size))
-                if timed:
-                    self.journal_commits[number] = committed
+            self.remember_committed(rows, committed)
             accepted += len(rows)
             self.changed.set()
             await asyncio.sleep(0)

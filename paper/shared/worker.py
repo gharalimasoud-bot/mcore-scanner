@@ -18,6 +18,10 @@ from observation_transaction import ObservationTransaction, read_legacy
 async def run(variant, root):
     os.environ["MCORE_PAPER_SHARED_ENTRY"] = "1"
     if variant != "main" and os.environ.get("MCORE_PRIORITIZE_MAIN") == "1":
+        if os.environ.get("MCORE_RESERVE_MAIN_CPU") == "1" and hasattr(os, "sched_getaffinity"):
+            cpus = sorted(os.sched_getaffinity(0))
+            if len(cpus) > 1:
+                os.sched_setaffinity(0, cpus[1:])
         os.nice(5)
         subprocess.run(["/usr/bin/ionice", "-c", "2", "-n", "5", "-p", str(os.getpid())],
                        check=True)

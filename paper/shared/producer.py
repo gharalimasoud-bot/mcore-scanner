@@ -120,7 +120,7 @@ async def stream(feed, source, duration=None):
     async def dispatch():
         while True:
             batch = [await queue.get()]
-            while len(batch) < 32 and not queue.empty():
+            while len(batch) < 96 and not queue.empty():
                 batch.append(queue.get_nowait())
             try:
                 await feed.publish_many(batch)
@@ -142,7 +142,7 @@ async def stream(feed, source, duration=None):
             await refresh_contracts()
 
     # Public-price stream is common. Closed candles come from the REST scheduler.
-    ws = ToobitMarketWebSocket(lambda: [], websocket_event)
+    ws = ToobitMarketWebSocket(lambda: [], websocket_event, subscribe_book=False)
     try:
         async with asyncio.TaskGroup() as tasks:
             tasks.create_task(ws.run_forever())
