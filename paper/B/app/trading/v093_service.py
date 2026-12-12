@@ -23,7 +23,7 @@ from app.strategy.ob_hybrid import (
 
 from app.trading.paper_profile import DIRECTION_MINIMUM, OB_MINIMUM_EXCLUSIVE
 from app.trading.paper_risk import INITIAL_EQUITY, admission_margin, btc_intervals, slot_allocation
-SETUP_TTL_MS = 24 * 60 * 60 * 1000
+SETUP_TTL_MS = 4 * 60 * 60 * 1000
 MIN_WAITING_OB_SCORE = OB_MINIMUM_EXCLUSIVE
 STRATEGY_REVISION = "v093-5m-primary-v0965-entry"
 
@@ -471,7 +471,7 @@ def process_new_5m_bos(symbols: Iterable[str], server_time: int) -> int:
 
 
 def expire_unactivated_setups(server_time: int) -> int:
-    """Archive pending setups after 24h; active trades are never expired."""
+    """Archive expired pending setups while leaving active trades alone."""
     expired = []
     with get_db() as db:
         rows = db.execute(
@@ -489,7 +489,7 @@ def expire_unactivated_setups(server_time: int) -> int:
             )
     for ob_id in expired:
         _record_setup_event(ob_id, "SETUP_EXPIRED", int(server_time),
-                            {"reason": "24h_unactivated_lifetime"})
+                            {"reason": "4h_unactivated_lifetime"})
     return len(expired)
 
 
@@ -604,20 +604,29 @@ def _activate_setup(setup: dict, activation_at_ms: int, price: float) -> bool:
     with get_db() as db:
         if admission_margin(db, setup["symbol"], setup["direction"], activation_at_ms, _paper_mark) is None:
             return False
-    candles_1m = _candles_since(setup["symbol"], setup["created_at_ms"], activation_at_ms // 60_000 * 60_000 - 60_000)
-    # Use a 1m swing confirmed at/before entry, formed after the OB break.
-    pivots = [p for p in confirmed_pivots(candles_1m, "1m")
-              if p.pivot_timestamp > setup["created_at_ms"] and p.confirmed_timestamp <= activation_at_ms]
-    wanted = "LOW" if setup["direction"] == "LONG" else "HIGH"
-    swing = next((p for p in reversed(pivots) if p.kind == wanted), None)
-    if swing:
-        average = atr(candles_1m, 14) or swing.atr_at_pivot
-        candidate = calculate_initial_stop(setup["direction"], swing, _ob_from_row(setup), average)
-        if average > 0 and abs(price - candidate) > MAX_STOP_DISTANCE_ATR * average:
+    revised_stop = setup.get("_v097_stop")
+    if revised_stop is not None:
+        average = setup["_v097_atr"]
+        if average > 0 and abs(price - revised_stop) > MAX_STOP_DISTANCE_ATR * average:
             _set_setup_status(setup["ob_id"], "REJECTED_STOP_TOO_WIDE")
             _record_setup_event(setup["ob_id"], "STOP_DISTANCE_REJECTED", activation_at_ms,
-                                {"distance": abs(price - candidate), "max_atr": MAX_STOP_DISTANCE_ATR})
+                                {"distance": abs(price - revised_stop), "max_atr": MAX_STOP_DISTANCE_ATR})
             return False
+    else:
+        candles_1m = _candles_since(setup["symbol"], setup["created_at_ms"], activation_at_ms // 60_000 * 60_000 - 60_000)
+        # Use a 1m swing confirmed at/before entry, formed after the OB break.
+        pivots = [p for p in confirmed_pivots(candles_1m, "1m")
+                  if p.pivot_timestamp > setup["created_at_ms"] and p.confirmed_timestamp <= activation_at_ms]
+        wanted = "LOW" if setup["direction"] == "LONG" else "HIGH"
+        swing = next((p for p in reversed(pivots) if p.kind == wanted), None)
+        if swing:
+            average = atr(candles_1m, 14) or swing.atr_at_pivot
+            candidate = calculate_initial_stop(setup["direction"], swing, _ob_from_row(setup), average)
+            if average > 0 and abs(price - candidate) > MAX_STOP_DISTANCE_ATR * average:
+                _set_setup_status(setup["ob_id"], "REJECTED_STOP_TOO_WIDE")
+                _record_setup_event(setup["ob_id"], "STOP_DISTANCE_REJECTED", activation_at_ms,
+                                    {"distance": abs(price - candidate), "max_atr": MAX_STOP_DISTANCE_ATR})
+                return False
     with get_db() as db:
         db.execute("BEGIN IMMEDIATE")
         current = db.execute("SELECT status FROM ob_setups WHERE ob_id=?", (setup["ob_id"],)).fetchone()
@@ -632,7 +641,9 @@ def _activate_setup(setup: dict, activation_at_ms: int, price: float) -> bool:
         trade = Trade(uuid.uuid4().hex, setup["symbol"], setup["direction"], price,
                       margin, LEVERAGE, fee_rate=PAPER_FEE_RATE)
         trade.stop_pending_since = activation_at_ms
-        if swing:
+        if revised_stop is not None:
+            trade.set_initial_stop(revised_stop, activation_at_ms, "confirmed_structural_swing")
+        elif swing:
             trade.update_stop_after_confirmed_swing(swing, _ob_from_row(setup), average,
                                                     recorded_at_ms=activation_at_ms)
         db.execute("""INSERT INTO v093_trades(
@@ -655,7 +666,10 @@ def _activate_setup(setup: dict, activation_at_ms: int, price: float) -> bool:
     _record_setup_event(setup["ob_id"], "TRADE_ACTIVATED", activation_at_ms,
                         {"trade_id": trade.trade_id, "margin_usd": margin,
                          "entry_ob_score": entry_ob_score,
-                         "stop_pending": trade.stop is None})
+                         "stop_pending": trade.stop is None,
+                         **({"trigger_tick_price": setup["_v097_trigger"], "trigger_tick_ms": activation_at_ms,
+                             "entry_reference": price, "swing_at_ms": setup["_v097_swing_ms"],
+                             "entry_rule_version": 2} if revised_stop is not None else {})})
     return True
 
 

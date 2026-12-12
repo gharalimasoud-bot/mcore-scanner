@@ -19,7 +19,7 @@ done
 lab="$temp/lab-c"
 mkdir "$lab"
 git -C "$checkout" archive "$base" app requirements.txt scripts/init_v0965_paper.py | tar -xf - -C "$lab"
-(cd "$lab" && GIT_CEILING_DIRECTORIES="$temp" git apply "$paper/lab-c-cyclic-exits.patch" "$paper/v097-lab-c.patch")
+(cd "$lab" && GIT_CEILING_DIRECTORIES="$temp" git apply "$paper/lab-c-cyclic-exits.patch" "$paper/v097-lab-c.patch" "$paper/v097-entry-lab-c.patch")
 git -C "$scanner" show "$old_b:paper/B/app/strategy/ob_hybrid.py" > "$lab/app/strategy/variant_b.py"
 cp "$paper/B/app/trading/paper_risk.py" "$lab/app/trading/"
 printf '%s\n' "$base" > "$lab/SOURCE_COMMIT"

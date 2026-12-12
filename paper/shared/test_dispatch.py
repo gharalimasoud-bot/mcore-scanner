@@ -324,23 +324,25 @@ os.kill(os.getpid(), signal.SIGKILL)
 
 
 @pytest.mark.parametrize("direction", ["LONG", "SHORT"])
-@pytest.mark.parametrize("direct", [True, False])
-def test_archived_v0965_entry_sequence_in_every_profile(tmp_path, comparison, direction, direct):
-    # Lab C runs the pinned v0.965 entry implementation. Feed identical OHLC
-    # and ticks to it and to the B-derived engines, crossing worker restarts.
+@pytest.mark.parametrize("outcome", ["entry", "stop", "expiry"])
+def test_v097_entry_sequence_in_every_profile(tmp_path, comparison, direction, outcome):
     symbol = "PARITY-SWAP-USDT"
-
     start = 90_000_000
     confirmation = start + 600_000
-    sign = 1 if direction == "LONG" else -1
     edge = 100
-    touch = edge - sign
+    sign = 1 if direction == "LONG" else -1
+
+    def mirror(value):
+        return edge + sign * (value - edge)
 
     def price(value, at):
-        return {**tick(value, at), "symbol": symbol, "observed": at + 1}
+        return {**tick(mirror(value), at), "symbol": symbol, "observed": at + 1}
 
-    def candle(at, opening, close):
-        return [at, opening, max(opening, close) + .1, min(opening, close) - .1, close, 2, 0, 200, 3]
+    def candle(at, opening, close, *, low=None, high=None):
+        low = min(opening, close) - 1.5 if low is None else low
+        high = max(opening, close) + 1.5 if high is None else high
+        low, high = sorted((mirror(low), mirror(high)))
+        return [at, mirror(opening), high, low, mirror(close), 2, 0, 200, 3]
 
     def market(interval, *rows):
         return {"kind": "candles", "series": [[symbol, interval, rows]]}
@@ -360,57 +362,73 @@ def test_archived_v0965_entry_sequence_in_every_profile(tmp_path, comparison, di
                 ob_id,symbol,direction,ob_high,ob_low,entry,score,score_json,
                 created_at_ms,bos_swing_price,status,direction_score,expires_at_ms
             ) VALUES('parity',?,?,?,?,?,90,'{}',?,100,'WAITING_5M_CONFIRMATION',90,?)""",
-                       (symbol, direction, max(edge, edge - 5 * sign),
-                        min(edge, edge - 5 * sign), edge, start, start + 3_600_000))
+                       (symbol, direction, max(edge, mirror(95)), min(edge, mirror(95)),
+                        mirror(97), start, start + 14_400_000))
             if variant == "lab-c":
-                momentum = {f"{direction.lower()}_strength": 1.0}
-                evidence = {"v0963_filter_evidence": {
-                    "rsi_divergence": {"interval_breakdown": {"5m": {"components": {"momentum": momentum}}}},
-                }}
+                evidence = {"v0963_filter_evidence": {"rsi_divergence": {
+                    "interval_breakdown": {"5m": {"components": {"momentum": {f"{direction.lower()}_strength": 1.0}}}}
+                }}}
                 db.execute("""UPDATE ob_setups SET strategy_revision='v0965', direction_score_json=?
                               WHERE ob_id='parity'""", (json.dumps(evidence),))
 
-    def verify(expected_state, fill=None):
+    def verify(expected, *, fill=None):
         for variant, path in db_paths.items():
             with sqlite3.connect(path) as db:
                 state = db.execute("""SELECT status,five_min_confirmed_at_ms,breakout_close_ms,touch_count
                                       FROM ob_setups WHERE ob_id='parity'""").fetchone()
-                assert state == expected_state, variant
-                trades = db.execute("SELECT entry_price,opened_at_ms FROM v093_trades").fetchall()
-                assert trades == ([] if fill is None else [fill]), variant
+                assert state == expected, variant
+                trades = db.execute("SELECT entry_price,opened_at_ms,initial_stop FROM v093_trades").fetchall()
+                if fill is None:
+                    assert trades == [], variant
+                else:
+                    ((reference, opened, stop),) = trades
+                    assert (reference, opened, stop) == (edge, fill, 91.9 if sign > 0 else 108.1), variant
+                    details = db.execute("""SELECT details_json FROM v093_setup_events
+                                           WHERE ob_id='parity' AND event_type='TRADE_ACTIVATED'""").fetchone()
+                    audit = json.loads(details[0])
+                    assert audit["trigger_tick_price"] == mirror(100.2), variant
+                    assert audit["entry_reference"] == edge and audit["trigger_tick_ms"] == fill, variant
 
     histories = []
     for interval, duration, count in (("5m", 300_000, 50), ("15m", 900_000, 50), ("1m", 60_000, 15)):
         end = confirmation // duration * duration
-        rows = [candle(at, touch, touch) for at in range(end - count * duration, end, duration)]
+        rows = [candle(at, 97, 97) for at in range(end - count * duration, end, duration)]
         if interval == "5m":
-            rows[-2] = candle(start, edge + sign, edge + 2 * sign)
+            rows[-2] = candle(start, 104, 104)
+            rows[-1] = candle(start + duration, 104, 104, low=100)
         if interval == "1m":
-            rows[-1] = candle(confirmation - duration, edge, edge + sign)
+            rows[-5] = candle(confirmation - 5 * duration, 97, 97, low=92)
+            rows[-1] = candle(confirmation - duration, 100, 103)
         histories.append(market(interval, *rows))
-    deliver(tmp_path, comparison, [*histories, clock(confirmation - 1)])
+    # Keep the last 5m candle out of the journal until its simulated close.
+    five = histories[0]["series"][0][2]
+    deliver(tmp_path, comparison, [market("5m", *five[:-1]), *histories[1:], clock(confirmation - 1)])
     verify(("WAITING_5M_CONFIRMATION", None, None, 0))
-
-    # An intrabar touch and an outside 1m candle ending at the 5m close
-    # cannot qualify. Also withhold the first post-confirmation minute.
-    breakout = candle(confirmation + 60_000, edge - sign,
-                      edge + sign * (1.1 if direct else 1))
-    deliver(tmp_path, comparison, [clock(confirmation), price(touch, confirmation + 1),
-                                  market("1m", breakout), price(touch, confirmation + 120_001)])
+    deliver(tmp_path, comparison, [market("5m", five[-1]), clock(confirmation), price(98, confirmation + 1)])
     verify(("WAITING_1M_RETEST", confirmation, None, 0))
 
-    # Repair the hole, then process a fresh tick. The first touch only fills
-    # when strictly more than half of the breakout body is outside.
-    at = confirmation + 120_002
-    flat = candle(confirmation, touch, touch)
-    deliver(tmp_path, comparison, [market("1m", flat, breakout), price(touch, at)])
-    if direct:
-        verify(("ACTIVE", confirmation, confirmation + 120_000, 1), (touch, at))
+    # An out-of-order second minute is insufficient while the first is missing.
+    # The first contributes 1/4 and the second 2/2, so the total is exactly 3/6.
+    first = candle(confirmation, 97, 101)
+    second = candle(confirmation + 60_000, 100, 102)
+    breakout = confirmation + 120_000
+    deliver(tmp_path, comparison, [market("1m", second), price(98, breakout + 1)])
+    verify(("WAITING_1M_RETEST", confirmation, None, 0))
+    deliver(tmp_path, comparison, [market("1m", first), market("1m", first), price(102, breakout + 2)])
+    verify(("WAITING_1M_RETEST", confirmation, breakout, 0))
+
+    # A down-cross into the OB only retests. Passing the opposite edge,
+    # then bouncing inside, cannot enter. Replays use the stored state.
+    deliver(tmp_path, comparison, [price(100, breakout + 3), price(94.5, breakout + 4),
+                                  price(98, breakout + 5), price(99.9, breakout + 6)])
+    verify(("WAITING_1M_RETEST", confirmation, breakout, 1))
+    if outcome == "entry":
+        deliver(tmp_path, comparison, [price(100.2, breakout + 7)])
+        verify(("ACTIVE", confirmation, breakout, 1), fill=breakout + 7)
+    elif outcome == "stop":
+        deliver(tmp_path, comparison, [price(91, breakout + 7), price(100.2, breakout + 8)])
+        verify(("INVALIDATED", confirmation, breakout, 1))
     else:
-        verify(("WAITING_1M_RETEST", confirmation, confirmation + 120_000, 1))
-        deliver(tmp_path, comparison, [price(touch + sign * .1, at), price(touch + sign * .1, at - 1),
-                                      price(touch - sign * .1, at + 1), price(touch + sign * .09, at + 2)])
-        verify(("WAITING_1M_RETEST", confirmation, confirmation + 120_000, 1))
-        fill = touch + sign * .1
-        deliver(tmp_path, comparison, [price(fill, at + 3), price(fill, at + 4)])
-        verify(("ACTIVE", confirmation, confirmation + 120_000, 1), (fill, at + 3))
+        expires = start + 14_400_000
+        deliver(tmp_path, comparison, [price(100.2, expires), clock(expires)])
+        verify(("EXPIRED", confirmation, breakout, 1))

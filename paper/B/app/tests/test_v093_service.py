@@ -403,9 +403,10 @@ class V093FreshDatabaseTests(unittest.TestCase):
         self.assertEqual(actual, expected)
 
 
-    def test_pending_setup_expires_after_24h_and_is_retained_in_setup_history(self):
+    def test_pending_setup_expires_at_4h_and_is_retained_in_setup_history(self):
         self._insert_setup("WAITING_5M_CONFIRMATION")
-        expired = expire_unactivated_setups(300_000 + 24*60*60*1000)
+        self.assertEqual(expire_unactivated_setups(300_000 + 4*60*60*1000 - 1), 0)
+        expired = expire_unactivated_setups(300_000 + 4*60*60*1000)
         self.assertEqual(expired,1)
         self.assertEqual(list_v093_setups(),[])
         history = list_v093_setup_history()

@@ -1,0 +1,128 @@
+diff --git a/app/trading/v093_service.py b/app/trading/v093_service.py
+--- a/app/trading/v093_service.py
++++ b/app/trading/v093_service.py
+@@ -2,6 +2,7 @@
+ from __future__ import annotations
+ 
+ import json
++import os
+ import uuid
+ import time
+ import logging
+@@ -665,6 +666,8 @@
+             )
+             active_revision = get_active_strategy_revision()
+             ttl_ms = EXTENDED_SETUP_TTL_MS if active_revision in TTL180_MTF_REVISIONS else SETUP_TTL_MS
++            if active_revision == V0965 and os.environ.get("MCORE_PAPER_SHARED_ENTRY") == "1":
++                ttl_ms = 4 * 60 * 60 * 1000
+             expires_at_ms = ob.created_at + ttl_ms
+             direction_evaluation = (
+                 get_v0962_signal_audit_for_source(symbol, direction_source_timestamp)
+@@ -1198,5 +1199,7 @@
+             return False
+         current = dict(row)
+         current["_entry_retry"] = setup.get("_entry_retry", False)
++        current.update({key: value for key, value in setup.items()
++                        if key.startswith("_v097_") or key == "_activation_price"})
+         return _activate_setup_impl(current, activation_at_ms)
+ 
+@@ -1357,27 +1360,32 @@
+     if isinstance(trade, StructuralStopTrade):
+         trade.initialize_protection()
+     trade.stop_pending_since = activation_at_ms
+-    candles_1m = _candles_since(setup["symbol"], setup["created_at_ms"], activation_at_ms - 60_000)
+-    # Use a 1m swing confirmed at/before entry, formed after the OB break.
+-    pivot_function = variant_b.confirmed_pivots if cycling else confirmed_pivots
+-    pivots = [p for p in pivot_function(candles_1m, "1m")
+-              if p.pivot_timestamp > setup["created_at_ms"] and p.confirmed_timestamp <= activation_at_ms]
+-    wanted = "LOW" if setup["direction"] == "LONG" else "HIGH"
+-    swing = next((p for p in reversed(pivots) if p.kind == wanted), None)
+-    if swing and isinstance(trade, StructuralStopTrade):
+-        trade.confirm_structural_stop(swing, _ob_from_row(setup), activation_at_ms)
+-    elif swing:
+-        average = (variant_b.atr if cycling else atr)(candles_1m, 14) or swing.atr_at_pivot
+-        stop_function = variant_b.calculate_initial_stop if cycling else calculate_initial_stop
+-        candidate = stop_function(trade.direction, swing, _ob_from_row(setup), average)
+-        if not cycling and average > 0 and abs(trade.entry - candidate) > MAX_STOP_DISTANCE_ATR * average:
+-            _set_setup_status(setup["ob_id"], "REJECTED_STOP_TOO_WIDE")
+-            _record_setup_event(setup["ob_id"], "STOP_DISTANCE_REJECTED", activation_at_ms,
+-                                {"distance": abs(trade.entry-candidate), "max_atr": MAX_STOP_DISTANCE_ATR})
+-            setup["_rejected"] = True
+-            return False
+-        trade.update_stop_after_confirmed_swing(swing, _ob_from_row(setup), average,
+-                                                recorded_at_ms=activation_at_ms)
++    revised_stop = setup.get("_v097_stop")
++    if revised_stop is not None and isinstance(trade, StructuralStopTrade):
++        if not trade.confirm_structural_stop(None, None, activation_at_ms, structural_price=revised_stop):
++            return blocked("INVALID_STRUCTURAL_STOP")
++    else:
++        candles_1m = _candles_since(setup["symbol"], setup["created_at_ms"], activation_at_ms - 60_000)
++        # Use a 1m swing confirmed at/before entry, formed after the OB break.
++        pivot_function = variant_b.confirmed_pivots if cycling else confirmed_pivots
++        pivots = [p for p in pivot_function(candles_1m, "1m")
++                  if p.pivot_timestamp > setup["created_at_ms"] and p.confirmed_timestamp <= activation_at_ms]
++        wanted = "LOW" if setup["direction"] == "LONG" else "HIGH"
++        swing = next((p for p in reversed(pivots) if p.kind == wanted), None)
++        if swing and isinstance(trade, StructuralStopTrade):
++            trade.confirm_structural_stop(swing, _ob_from_row(setup), activation_at_ms)
++        elif swing:
++            average = (variant_b.atr if cycling else atr)(candles_1m, 14) or swing.atr_at_pivot
++            stop_function = variant_b.calculate_initial_stop if cycling else calculate_initial_stop
++            candidate = stop_function(trade.direction, swing, _ob_from_row(setup), average)
++            if not cycling and average > 0 and abs(trade.entry - candidate) > MAX_STOP_DISTANCE_ATR * average:
++                _set_setup_status(setup["ob_id"], "REJECTED_STOP_TOO_WIDE")
++                _record_setup_event(setup["ob_id"], "STOP_DISTANCE_REJECTED", activation_at_ms,
++                                    {"distance": abs(trade.entry-candidate), "max_atr": MAX_STOP_DISTANCE_ATR})
++                setup["_rejected"] = True
++                return False
++            trade.update_stop_after_confirmed_swing(swing, _ob_from_row(setup), average,
++                                                    recorded_at_ms=activation_at_ms)
+ 
+     if _tick_expired_after_lock():
+         return False
+@@ -1432,7 +1440,10 @@
+                          "entry_ob_score": entry_ob_score,
+                          "stop_pending": trade.initial_stop is None,
+                          "btc_sma_snapshot": btc_sma_snapshot,
+-                         "slot_limit_for_direction": direction_slot_limit})
++                         "slot_limit_for_direction": direction_slot_limit,
++                         **({"trigger_tick_price": setup["_v097_trigger"], "trigger_tick_ms": activation_at_ms,
++                             "entry_reference": trade.entry, "swing_at_ms": setup["_v097_swing_ms"],
++                             "entry_rule_version": 2} if revised_stop is not None else {})})
+     return True
+ 
+ 
+diff --git a/app/trading/structural_stop.py b/app/trading/structural_stop.py
+--- a/app/trading/structural_stop.py
++++ b/app/trading/structural_stop.py
+@@ -44,7 +44,7 @@
+             self.estimated_fees, self.realized_pnl, budget,
+         )
+ 
+-    def confirm_structural_stop(self, swing, ob, timestamp):
++    def confirm_structural_stop(self, swing, ob, timestamp, *, structural_price=None):
+         if self.initial_stop is not None or self.status != "ACTIVE":
+             return False
+         tick = _price_ticks.get(self.symbol)
+@@ -53,7 +53,10 @@
+         tick = Decimal(tick)
+         if not tick.is_finite() or tick <= 0:
+             return False
+-        if self.sign > 0:
++        if structural_price is not None:
++            raw = Decimal(str(structural_price))
++            rounding = ROUND_FLOOR if self.sign > 0 else ROUND_CEILING
++        elif self.sign > 0:
+             raw = Decimal(str(min(swing.price, ob.low))) * Decimal("0.9995")
+             rounding = ROUND_FLOOR
+         else:
+@@ -64,7 +67,8 @@
+             return False
+ 
+         self.stop = None
+-        self.set_initial_stop(structural_stop, timestamp, "confirmed_1m_swing_plus_ob_boundary_0.05_percent")
++        self.set_initial_stop(structural_stop, timestamp, "confirmed_structural_swing" if structural_price is not None
++                              else "confirmed_1m_swing_plus_ob_boundary_0.05_percent")
+         self.structural_r = self._calculate_structural_r(structural_stop)
+         self.execution_r = min(self.structural_r, self.margin_usd * 0.30)
+         self.stop = self.loss_price(self.execution_r)

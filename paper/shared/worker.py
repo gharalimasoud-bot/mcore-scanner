@@ -11,10 +11,12 @@ import sys
 from pathlib import Path
 
 from dispatch import canonical
+from entry_v097 import EntryRules, prepare
 from observation_transaction import ObservationTransaction, read_legacy
 
 
 async def run(variant, root):
+    os.environ["MCORE_PAPER_SHARED_ENTRY"] = "1"
     if variant != "main" and os.environ.get("MCORE_PRIORITIZE_MAIN") == "1":
         os.nice(5)
         subprocess.run(["/usr/bin/ionice", "-c", "2", "-n", "5", "-p", str(os.getpid())],
@@ -54,6 +56,15 @@ async def run(variant, root):
     else:
         from app.watchlist.service import get_watchlist
         update_price_ticks = strategy.update_price_ticks
+    with original_connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        prepare(db, time.time_ns() // 1_000_000)
+    if variant == "lab-c":
+        def activate(setup, timestamp, _price):
+            return strategy._activate_setup(setup, timestamp)
+    else:
+        activate = strategy._activate_setup
+    entry = EntryRules(database.get_db, strategy, activate)
     engine = DataEngine()
     transaction = ObservationTransaction(database)
     transaction.original_connect = original_connect
@@ -66,6 +77,7 @@ async def run(variant, root):
     engine.evaluation_attempted = state.get("evaluation_attempted", {})
     venue_contracts = state.get("venue_contracts", [])
     update_price_ticks(engine.contracts)
+    entry.contracts(engine.contracts)
     if variant == "lab-c" and engine.contracts:
         remember_venue_stablecoins(venue_contracts)
 
@@ -109,11 +121,16 @@ async def run(variant, root):
                 engine.contracts = event["contracts"]
                 venue_contracts = event.get("venue_contracts", [])
                 update_price_ticks(engine.contracts)
+                entry.contracts(engine.contracts)
                 if variant == "lab-c":
                     remember_venue_stablecoins(event.get("venue_contracts", []))
             elif kind == "candles":
                 for symbol, interval, rows in event["series"]:
                     candle_cache.save_candles(symbol, interval, [parse_candle(row) for row in rows])
+                    if interval == "1m":
+                        entry.candles_changed(symbol)
+                    elif interval == "5m" and rows:
+                        entry.advance_5m(int(rows[-1][0]) + 300_000, symbol)
             elif kind == "clock":
                 clock_start = time.monotonic_ns()
                 now = event["timestamp"]
@@ -126,9 +143,8 @@ async def run(variant, root):
                     strategy.record_v0962_allocation_if_changed(now)
                 evaluation_done = time.monotonic_ns()
                 strategy.initialize_live_cursors(symbols, now)
-                strategy.expire_unactivated_setups(now)
                 strategy.process_new_5m_bos(symbols, now)
-                strategy.process_new_5m_candles(symbols, now)
+                entry.advance_5m(now)
                 five_minute_done = time.monotonic_ns()
                 if variant == "lab-c":
                     cutoffs = {symbol: pending[0][1] for symbol, pending in deferred.items()}
@@ -157,21 +173,16 @@ async def run(variant, root):
                               (evaluation_done, five_minute_done, clock_done))),
                           file=sys.stderr, flush=True)
             elif kind == "tick":
-                # Entry uses ordered trades. B-derived exits remain close-driven.
+                symbol, price, timestamp = event["symbol"], event["price"], event["timestamp"]
                 if variant != "lab-c":
-                    strategy.observe_market_tick(event["symbol"], event["price"], event["timestamp"])
-                    strategy.process_entry_tick(event["symbol"], event["price"], event["timestamp"])
+                    strategy.observe_market_tick(symbol, price, timestamp)
                 else:
-                    symbol, price, timestamp = event["symbol"], event["price"], event["timestamp"]
-                    previous = last_ticks.get(symbol)
                     last_ticks[symbol] = (price, timestamp)
                     update_ticker(symbol, last_price=price, event_time_ms=timestamp,
                                   updated_at_ms=event["observed"])
+                entry.tick(symbol, price, timestamp)
+                if variant == "lab-c":
                     if strategy.execution_symbol_is_relevant(symbol):
-                        if previous is not None and timestamp - previous[1] <= 10_000:
-                            strategy.process_retest_entry_tick(symbol, previous[0], price, timestamp)
-                        else:
-                            strategy.observe_live_retest_touch(symbol, price, timestamp)
                         if symbol in deferred:
                             strategy.process_deferred_trade_emergency(symbol, price, timestamp)
                             deferred[symbol].append((price, timestamp))
