@@ -41,7 +41,18 @@ public() { curl --connect-to "$public_ip:443:127.0.0.1:443" -fsS --max-time 8 "h
 public /comparison/api/state > /dev/null
 public_main=0
 if public / > /dev/null 2>&1; then public_main=1; fi
-for unit in "${old_units[@]}"; do systemctl is-active --quiet "$unit"; done
+previously_active=()
+for unit in "${old_units[@]}"; do
+    [[ $(systemctl show "$unit" --property=LoadState --value) == loaded ]] ||
+        die "Legacy unit is not loaded: $unit"
+    state=$(systemctl show "$unit" --property=ActiveState --value)
+    case "$unit:$state" in
+        *:active) previously_active+=("$unit") ;;
+        "$legacy_feed:failed"|"$legacy_feed:inactive")
+            printf 'Legacy feed is %s; rollback will leave it stopped.\n' "$state" >&2 ;;
+        *) die "Unexpected legacy unit state: $unit ($state)" ;;
+    esac
+done
 for unit in "${new_units[@]}"; do
     [[ $(systemctl show "$unit" --property=LoadState --value) == not-found ]]
     [[ ! -e "/etc/systemd/system/$unit" && ! -L "/etc/systemd/system/$unit" ]]
@@ -58,6 +69,14 @@ gitm -C "$legacy/src" fetch origin refs/heads/paper/v097
 [[ $(gitm -C "$legacy/src" rev-parse FETCH_HEAD) == "$release" ]] || die 'GitHub branch moved.'
 gitm -C "$legacy/src" merge-base --is-ancestor "$scanner_base" "$release"
 
+check_space() {
+    local minimum=$1 path=$2 available
+    available=$(df -PB1 -- "$path" | awk 'NR == 2 {print $4}')
+    [[ "$available" =~ ^[0-9]+$ ]] && (( available >= minimum )) ||
+        die "Insufficient free space at $path: ${available:-unknown} bytes available, $minimum required."
+}
+check_space 536870912 "$legacy"
+
 # All test and live databases are built under new paths before the cutover.
 run_as_mcore mkdir -m 700 -- "$root" "$root/verify"
 gitm clone --branch paper/v097 --single-branch "$scanner_url" "$root/src"
@@ -65,6 +84,7 @@ gitm clone --branch paper/v097 --single-branch "$scanner_url" "$root/src"
 gitm -C "$root/src" checkout --detach "$release"
 paper="$root/src/paper"
 run_as_mcore bash "$paper/verify-v097.sh" "$legacy_app" "$root/verify" "$python"
+run_as_mcore rm -rf -- "$root/verify"
 run_as_mcore bash "$paper/stage-v097.sh" "$legacy_app" "$account_root"
 (
     cd "$account_root/lab-c"
@@ -141,7 +161,9 @@ cleanup() {
         fi
         if (( stopped )); then
             if (( ${#previously_enabled[@]} )); then systemctl enable "${previously_enabled[@]}"; fi
-            systemctl start "${old_units[@]}" || echo 'Legacy service restart failed.' >&2
+            if (( ${#previously_active[@]} )); then
+                systemctl start "${previously_active[@]}" || echo 'Legacy service restart failed.' >&2
+            fi
         fi
         echo "Cutover failed. Release and rollback files retained at $root and $backup." >&2
     fi
@@ -181,8 +203,13 @@ for unit in "${new_units[@]}"; do
 done
 systemctl daemon-reload
 
+check_space 268435456 "$legacy"
 stopped=1
 systemctl stop "${old_units[@]}"
+for unit in "${old_units[@]}"; do
+    state=$(systemctl show "$unit" --property=ActiveState --value)
+    [[ "$state" == inactive || "$state" == failed ]] || die "Legacy unit did not stop: $unit ($state)"
+done
 systemctl start "${new_units[@]}"
 healthy=0
 for ((attempt=0; attempt<60; attempt++)); do
@@ -213,6 +240,16 @@ PY
     sleep 3
 done
 (( healthy )) || die 'The four-worker live cutover did not pass health checks.'
+public /comparison/api/state > "$backup/public-comparison.json"
+"$python" - "$backup/public-comparison.json" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1]) as response:
+    state = json.load(response)
+assert set(state["variants"]) == {"main", "lab-a", "lab-b", "lab-c"}
+assert all(variant["metrics"]["initial"] == 1000 for variant in state["variants"].values())
+PY
 public /comparison/ > "$backup/public-comparison.html"
 grep -q 'data-choice="lab-c"' "$backup/public-comparison.html"
 if (( public_main )); then
@@ -228,12 +265,20 @@ if (( ${#previously_enabled[@]} )); then systemctl disable "${previously_enabled
 
 # Verified replacement is running. Remove old runtime state from operational
 # paths while keeping root-only recovery copies and leaving Git trees in place.
+# A rename on the same filesystem preserves the rollback data without copying it.
+for path in "${db_paths[@]}" "$legacy/market.lock"; do
+    [[ $(stat -c %d -- "$(dirname "$path")") == "$(stat -c %d -- "$backup")" ]] ||
+        die "Rollback archive is on a different filesystem: $path"
+done
 for database in "${db_paths[@]}" "$legacy/market.lock"; do
     for suffix in '' -wal -shm -journal; do
         path="$database$suffix"
         [[ ! -L "$path" ]] || die "Unexpected symlink: $path"
         if [[ -e "$path" ]]; then
             [[ -f "$path" && $(realpath "$path") == "$path" ]]
+            if command -v lsof >/dev/null && lsof -t -- "$path" >/dev/null 2>&1; then
+                die "Legacy runtime file is still open: $path"
+            fi
             mkdir -p -- "$(dirname "$backup$path")"
             mv -- "$path" "$backup$path"
             quarantined+=("$path")
@@ -242,3 +287,9 @@ for database in "${db_paths[@]}" "$legacy/market.lock"; do
 done
 complete=1
 printf 'M-CORE v0.97 running at %s\nAccount databases: %s\nArchived legacy state: %s\n' "$release" "$account_root" "$backup"
+if [[ ${MCORE_PURGE_LEGACY_STATE:-0} == 1 ]]; then
+    for path in "${quarantined[@]}"; do
+        rm -- "$backup$path"
+    done
+    printf 'Deleted %s archived legacy runtime files after health checks.\n' "${#quarantined[@]}"
+fi
