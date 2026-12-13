@@ -5,14 +5,17 @@ import os
 from pathlib import Path
 import sqlite3
 
-from app.core.database import DB_PATH
+from app.core import database
 from app.trading.paper_profile import PROFILE
 
 
 def main_market_prices(symbols):
     if not symbols or PROFILE != "main":
         return {}
-    uri = DB_PATH.resolve().as_uri() + "?mode=ro"
+    path = Path(database.DB_PATH)
+    if not path.is_file():
+        return {}
+    uri = path.resolve().as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True, timeout=0.1)) as db:
         if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='main_market_prices'").fetchone():
             return {}

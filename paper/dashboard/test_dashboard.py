@@ -21,7 +21,7 @@ def account(variant, direction="LONG", remaining=1, closed=False):
     fills = [{"side": "ENTRY", "estimated_fee": 2 * entry * FEE},
              {"side": "EXIT", "estimated_fee": quantity * target * FEE, "quantity": quantity,
               "timestamp_ms": 20, "price": target, "execution_key": "TP9"}]
-    return make_trade(row, variant, fills, events)
+    return make_trade(row, variant == "lab-c", fills, events)
 
 
 @pytest.mark.parametrize("direction", ["LONG", "SHORT"])
@@ -53,7 +53,7 @@ def test_equity_curve_replays_causal_marks_and_allocated_entry_fee():
 
 def test_missing_execution_is_not_zero_and_real_zero_is_visible():
     trade = account("lab-c")
-    missing = make_trade(trade.row, "lab-c", [], [])
+    missing = make_trade(trade.row, True, [], [])
     assert summarize([missing], 1000, {}, [])["balance"] is None
     empty = summarize([], 1000, {}, [[0, 1000], [1, 1000]])
     assert empty["net"] == empty["fees"] == empty["drawdown"] == 0
@@ -62,7 +62,7 @@ def test_missing_execution_is_not_zero_and_real_zero_is_visible():
 
 def test_closed_profit_factor_drawdown_and_void():
     trade = account("main", closed=True, remaining=0)
-    void = make_trade(dict(trade.row, trade_id="void", status=VOID), "main", [], [])
+    void = make_trade(dict(trade.row, trade_id="void", status=VOID), False, [], [])
     summary = summarize([trade, void], 1000, {}, [[0, 1000], [1, 1100], [2, 990]])
     assert summary["closed"] == 1 and summary["win_rate"] == 100
     assert summary["profit_factor_unbounded"] and summary["profit_factor"] is None

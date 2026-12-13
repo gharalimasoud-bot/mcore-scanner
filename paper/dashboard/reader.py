@@ -147,10 +147,13 @@ class Reader:
             records = contents(db, "SELECT * FROM v093_trades ORDER BY opened_at_ms DESC,trade_id")
             event_groups = grouped(contents(db, "SELECT * FROM v093_trade_events ORDER BY id"), "trade_id")
             executions, rates = {}, {}
-            if variant == "lab-c":
+            ledger = db.execute(
+                "SELECT 1 FROM sqlite_schema WHERE name='v0962_execution_ledger'"
+            ).fetchone() is not None
+            if ledger:
                 executions = grouped(contents(db, "SELECT * FROM v0962_execution_ledger ORDER BY timestamp_ms,id"), "trade_id")
                 rates = dict(db.execute("SELECT trade_id,fee_rate FROM v0962_trade_accounting"))
-            trades = [make_trade(row, variant, executions.get(row["trade_id"], []),
+            trades = [make_trade(row, ledger, executions.get(row["trade_id"], []),
                                  event_groups.get(row["trade_id"], []), rates.get(row["trade_id"], FEE))
                       for row in records]
 

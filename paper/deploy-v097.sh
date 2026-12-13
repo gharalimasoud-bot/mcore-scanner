@@ -93,8 +93,8 @@ paper="$root/src/paper"
 run_as_mcore rm -rf -- "$root/verify"
 run_as_mcore bash "$paper/stage-v097.sh" "$legacy_app" "$account_root"
 (
-    cd "$account_root/lab-c"
-    run_as_mcore env PYTHONDONTWRITEBYTECODE=1 "$python" -m scripts.init_v0965_paper data/mcore-v0962.db
+    cd "$account_root/main"
+    run_as_mcore env PYTHONDONTWRITEBYTECODE=1 "$python" -m scripts.init_v0965_paper data/paper-b.sqlite3
 )
 # Start the worker protocol with an empty capture to initialize four schemas
 # and verify the journal has no observations before starting the live stream.

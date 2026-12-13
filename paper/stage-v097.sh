@@ -27,4 +27,18 @@ main="$temp/main"
 cp "$lab"/app/web/{index.html,chart.py,chart.html,chart.js} "$main/app/web/"
 cp -R "$lab/app/web/vendor" "$main/app/web/"
 (cd "$main" && GIT_CEILING_DIRECTORIES="$temp" git apply "$paper/v097-main-ui.patch" "$paper/v097-equity-ui.patch" && GIT_CEILING_DIRECTORIES="$temp" git apply "$paper/v097-corrective-main-ui.patch")
+# Keep the routing directories and DB filenames tied to the paper accounts.
+cp -R "$main/app/web" "$temp/main-web"
+mv "$main/app" "$temp/variant-b"
+mv "$lab/app" "$main/app"
+mv "$lab/scripts" "$lab/SOURCE_COMMIT" "$main/"
+cp "$lab/requirements.txt" "$main/requirements.txt"
+cp "$paper/B/app/trading/paper_profile.py" "$main/app/trading/"
+cp "$temp/main-web/"{index.html,feed_view.py} "$main/app/web/"
+rm -r "$temp/main-web"
+mv "$temp/variant-b" "$lab/app"
+cp "$paper/B/requirements.txt" "$lab/requirements.txt"
+sed 's/"paper-b.sqlite3"/"mcore-v0962.db"/' "$lab/app/core/database.py" > "$lab/database.py"
+mv "$lab/database.py" "$lab/app/core/database.py"
+(cd "$main" && GIT_CEILING_DIRECTORIES="$temp" git apply "$paper/v097-swap-main.patch")
 mv "$temp" "$destination"

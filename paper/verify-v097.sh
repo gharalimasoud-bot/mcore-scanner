@@ -9,9 +9,9 @@ scratch=$(cd "$scratch" && pwd)
 export PYTHONDONTWRITEBYTECODE=1
 "$paper/stage-v097.sh" "$checkout" "$scratch/accounts"
 export MCORE_TEST_ACCOUNTS="$scratch/accounts"
-for profile in main lab-a lab-b; do
+for profile in lab-a lab-b lab-c; do
     (cd "$scratch/accounts/$profile" &&
         MCORE_PAPER_PROFILE="$profile" "$python" -m pytest -q -p no:cacheprovider app/tests)
 done
-(cd "$scratch/accounts/lab-c" && "$python" -m pytest -q -p no:cacheprovider app/tests)
+(cd "$scratch/accounts/main" && "$python" -m pytest -q -p no:cacheprovider app/tests)
 "$python" -m pytest -q -p no:cacheprovider "$paper/shared" "$paper/dashboard"

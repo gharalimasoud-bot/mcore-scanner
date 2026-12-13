@@ -344,7 +344,8 @@ async def run(args):
             await feed.start(roots)
             if args.live:
                 from producer import stream
-                await stream(feed, roots["lab-c"], duration=args.smoke_seconds)
+                source = next(root for root in roots.values() if (root / "SOURCE_COMMIT").is_file())
+                await stream(feed, source, duration=args.smoke_seconds)
             else:
                 with args.capture.open() as capture:
                     for line in capture:

@@ -28,10 +28,10 @@ def comparison(tmp_path):
         root = accounts / variant
         shutil.copytree(source, root, ignore=shutil.ignore_patterns("data", "__pycache__", ".pytest_cache"))
         roots[variant] = root
-        if variant == "lab-c":
+        if variant == "main":
             (root / "data").mkdir()
             subprocess.run([sys.executable, "-m", "scripts.init_v0965_paper",
-                            "data/mcore-v0962.db"], check=True, cwd=root, capture_output=True)
+                            "data/paper-b.sqlite3"], check=True, cwd=root, capture_output=True)
     return roots
 
 
@@ -135,7 +135,7 @@ with TestClient(app) as client:
     assert home.text.index('data-page="history"') < home.text.index('data-page="lab"')
     assert '/comparison/' in home.text and 'const chartEnabled = true;' in home.text
     overview = client.get("/api/v093/overview").json()
-    assert overview["strategy_revision"] == "v0.97" and overview["equity_usd"] == 1000
+    assert overview["strategy_revision"] == "v0965" and overview["equity_usd"] == 1000
     assert overview["slot_limits"] == {"LONG": 5, "SHORT": 5}
     assert client.get("/api/v093/trades/history?page=1").json()["total"] == 0
     assert client.get("/api/v093/setups/history?page=1").json()["total"] == 0
@@ -427,7 +427,7 @@ def test_v097_entry_sequence_in_every_profile(tmp_path, comparison, direction, o
             ) VALUES('parity',?,?,?,?,?,90,'{}',?,100,'WAITING_5M_CONFIRMATION',90,?)""",
                        (symbol, direction, max(edge, mirror(95)), min(edge, mirror(95)),
                         mirror(97), start, start + 14_400_000))
-            if variant == "lab-c":
+            if variant == "main":
                 evidence = {"v0963_filter_evidence": {"rsi_divergence": {
                     "interval_breakdown": {"5m": {"components": {"momentum": {f"{direction.lower()}_strength": 1.0}}}}
                 }}}
@@ -446,6 +446,12 @@ def test_v097_entry_sequence_in_every_profile(tmp_path, comparison, direction, o
                 else:
                     ((reference, opened, stop),) = trades
                     assert (reference, opened, stop) == (edge, fill, 91.9 if sign > 0 else 108.1), variant
+                    targets, = db.execute("SELECT targets_json FROM v093_trades").fetchone()
+                    fee = 0.0008
+                    risk = abs(reference - stop) + fee * (reference + stop)
+                    rewards = [sign * (target - reference) - fee * (target + reference)
+                               for target in json.loads(targets)]
+                    assert rewards == pytest.approx([risk * rr for rr in (1.4, 1.8, 2.2, 2.6)]), variant
                     details = db.execute("""SELECT details_json FROM v093_setup_events
                                            WHERE ob_id='parity' AND event_type='TRADE_ACTIVATED'""").fetchone()
                     audit = json.loads(details[0])

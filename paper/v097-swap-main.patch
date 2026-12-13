@@ -1,0 +1,146 @@
+--- a/app/core/database.py
++++ b/app/core/database.py
+@@ -4,7 +4,7 @@
+ 
+ ROOT_DIR = Path(__file__).resolve().parents[2]
+ DATA_DIR = ROOT_DIR / "data"
+-DB_PATH = DATA_DIR / "mcore-v0962.db"
++DB_PATH = DATA_DIR / "paper-b.sqlite3"
+ DATA_DIR.mkdir(exist_ok=True)
+ 
+ 
+--- a/app/strategy/variant_b.py
++++ b/app/strategy/variant_b.py
+@@ -20,7 +20,7 @@
+ MIN_DISPLACEMENT_ATR = 1.0
+ EXTERNAL_SWING_ATR = 1.5
+ MIN_SCORE = 50.0  # minimum structural score: BOS + displacement + freshness
+-TARGET_RR = (1.2, 1.4, 1.6, 1.8)
++TARGET_RR = (1.4, 1.8, 2.2, 2.6)
+ PAPER_FEE_RATE = 0.0008
+ 
+ 
+--- a/app/trading/v093_service.py
++++ b/app/trading/v093_service.py
+@@ -21,6 +21,7 @@
+ from app.signals.evaluation_repository import get_evaluation_for_source
+ from app.signals.evidence_adapter import MTF_INTRADAY_WEIGHTS, adapt_multi_timeframe
+ from app.signals.scoring import score_evaluation
++from app.web.feed_view import main_market_prices
+ from app.trading.strategy_revisions import (
+     EXPERIMENTAL_V0963, LEDGER_REVISIONS, LIVE_RETEST_REVISION, PRIMARY_V0963, RSI5M_OB65_V0963, RSI5M_REVISIONS, STRUCTURAL_STOP_REVISIONS, TP1_MARGIN_60_REVISION, TP1_MARGIN_REVISION, TTL180_MTF_REVISIONS, V0963_REVISIONS, V0965,
+ )
+@@ -1072,8 +1073,13 @@
+ 
+ 
+ def get_v0962_capacity_status(as_of_ms: int | None = None) -> dict:
+-    snapshot = get_btc_sma_snapshot(as_of_ms)
+-    allocation = calculate_slot_allocation(snapshot.get("intervals") or {})
++    revision = get_active_strategy_revision()
++    if revision == V0965:
++        snapshot = get_v097_btc_snapshot(as_of_ms)
++        allocation = paper_slot_allocation(snapshot["intervals"])
++    else:
++        snapshot = get_btc_sma_snapshot(as_of_ms)
++        allocation = calculate_slot_allocation(snapshot.get("intervals") or {})
+     with get_db() as db:
+         rows = db.execute("""
+             SELECT direction,COUNT(*) AS count
+@@ -2095,7 +2101,7 @@
+                         {"type": "CYCLE_TARGETS_CREATED", "timestamp": candle_close_ms,
+                          "price": candle.close, "cycle": trade.cycle_number,
+                          "reference_price": candle.close, "risk": abs(candle.close-candidate),
+-                         "targets": new_targets, "rr": [1.2, 1.4, 1.6, 1.8]},
++                         "targets": new_targets, "rr": list(variant_b.TARGET_RR)},
+                     ])
+                     stop_set_on_this_candle = True
+                     break
+@@ -2280,6 +2286,7 @@
+ 
+ 
+ def _serialize_setup_rows(rows) -> list[dict]:
++    marks = main_market_prices({row["symbol"] for row in rows if row["status"] == "ACTIVE"})
+     result = []
+     for r in rows:
+         d = dict(r)
+@@ -2373,6 +2380,7 @@
+             rows = db.execute(query + " WHERE t.status=? ORDER BY t.opened_at_ms DESC,t.trade_id DESC", (status,)).fetchall()
+         else:
+             rows = db.execute(query + " ORDER BY t.opened_at_ms DESC,t.trade_id DESC").fetchall()
++    marks = main_market_prices({row["symbol"] for row in rows if row["status"] == "ACTIVE"})
+     result = []
+     for r in rows:
+         d = dict(r)
+@@ -2413,6 +2421,16 @@
+             else:
+                 d["unrealized_pnl_percent"] = 0.0
+         if d["strategy_revision"] == V0965:
++            mark = marks.get(d["symbol"])
++            if mark and 0 <= time.time_ns() // 1_000_000 - mark["venue_ms"] <= 30_000:
++                d["market_price"] = mark
++                d["current_price"] = mark["price"]
++                d["current_price_timestamp"] = mark["venue_ms"]
++            entry_fee = d["entry_price"] * d["initial_quantity"] * variant_b.PAPER_FEE_RATE
++            d["entry_fee"] = entry_fee
++            d["exit_fees"] = max(0.0, d["ledger_fees"] - entry_fee) if d["ledger_fees"] is not None else None
++            d["total_fees"] = d["ledger_fees"]
++            d["gross_realized_pnl"] = d["ledger_gross_pnl"]
+             d["net_realized_pnl"] = d["realized_pnl"]
+             if d["status"] == "ACTIVE" and d["current_price"] is not None:
+                 d["unrealized_pnl"] = variant_b.net_pnl(
+--- a/app/main.py
++++ b/app/main.py
+@@ -60,7 +60,6 @@
+     init_v093_schema()
+     init_v0962_accounting_schema()
+     ENGINE_RUNTIME["shutting_down"] = False
+-    ENGINE_RUNTIME["task"] = asyncio.create_task(engine_supervisor())
+     logger.info("M-CORE v%s startup complete; strategy database initialized", RELEASE_VERSION)
+ 
+ 
+@@ -123,14 +122,18 @@
+ 
+ @app.get("/api/engine/status")
+ def engine_status():
+-    engine, task = ENGINE_RUNTIME["engine"], ENGINE_RUNTIME["task"]
+-    ws = engine.ws_client if engine else None
+-    return {"running": bool(task and not task.done() and engine and engine.running),
+-            "contracts": len(engine.contracts) if engine else 0,
+-            "websocket_connected": bool(ws and ws.connected),
+-            "websocket_stale": bool(not ws or not ws.last_message_ms or int(time.time()*1000)-ws.last_message_ms>30_000),
+-            "websocket_last_message_ms": ws.last_message_ms if ws else None,
++    with get_db() as db:
++        exists = db.execute(
++            "SELECT 1 FROM sqlite_schema WHERE name='main_market_prices'"
++        ).fetchone()
++        contracts, last_ms = db.execute(
++            "SELECT COUNT(*), MAX(venue_ms) FROM main_market_prices"
++        ).fetchone() if exists else (0, None)
++    fresh = last_ms is not None and 0 <= time.time_ns() // 1_000_000 - last_ms < 30_000
++    return {"running": fresh, "contracts": contracts, "websocket_connected": fresh,
++            "websocket_stale": not fresh, "websocket_last_message_ms": last_ms,
+             "strategy_revision": get_active_strategy_revision()}
++
+ 
+ 
+ @app.get("/api/engine/metrics")
+@@ -568,7 +571,7 @@
+         "equity_usd": initial + realized + unrealized,
+         "realized_pnl_usd": realized,
+         "unrealized_pnl_usd": unrealized,
+-        "active_trades": sum(1 for t in active if not t.get("capacity_released")),
++        "active_trades": len(active),
+         "active_positions": len(active),
+         "open_long": open_long,
+         "open_short": open_short,
+--- a/app/tests/test_variant_d.py
++++ b/app/tests/test_variant_d.py
+@@ -38,7 +38,7 @@
+         risk = abs(base - stop) + b.PAPER_FEE_RATE * (base + stop)
+         for target, rr in zip(trade.targets[-4:], b.TARGET_RR):
+             assert b.net_pnl(base, target, direction, 1, b.PAPER_FEE_RATE) == pytest.approx(risk * rr)
+-        candle = b.Candle(at, base, base + 5, base - 5, base, 1)
++        candle = b.Candle(at, base, base + 6, base - 6, base, 1)
+         assert trading.process_trade_price_tick(SYMBOL, base + 6 * sign, at + 1) == 0
+         events = trade.process_candle(candle)
+         assert events == reference.process_candle(candle)

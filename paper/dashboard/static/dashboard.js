@@ -3,8 +3,8 @@
 const variants = ["main", "lab-a", "lab-b", "lab-c"];
 const labels = {"main": "Main", "lab-a": "Lab A", "lab-b": "Lab B", "lab-c": "Lab C"};
 const colors = {"main": "#7eb6ff", "lab-a": "#45d6a5", "lab-b": "#e9ab6a", "lab-c": "#c3a5ff"};
-const descriptions = {"main": "DIR ≥70 · OB >60", "lab-a": "DIR ≥65 · OB >60",
-  "lab-b": "DIR ≥70 · OB >65", "lab-c": "v0.965 entries · swing exits"};
+const descriptions = {"main": "v0.965 · DIR ≥65 · OB ≥65", "lab-a": "DIR ≥65 · OB >60",
+  "lab-b": "DIR ≥70 · OB >65", "lab-c": "Variant B · DIR ≥70 · OB >60"};
 const byId = id => document.getElementById(id);
 const money = new Intl.NumberFormat("en-US", {minimumFractionDigits: 2, maximumFractionDigits: 2});
 const integer = new Intl.NumberFormat("en-US");

@@ -1,5 +1,6 @@
 """Consume the comparison feed through each variant's native strategy functions."""
 import asyncio
+import fcntl
 import hashlib
 import json
 import os
@@ -24,8 +25,15 @@ async def run(variant, root):
         os.nice(5)
         subprocess.run(["/usr/bin/ionice", "-c", "2", "-n", "5", "-p", str(os.getpid())],
                        check=True)
-    if variant != "lab-c":
-        os.environ["MCORE_PAPER_PROFILE"] = variant
+    # Cutover holds this lock while replacing one paper account. The
+    # dispatcher can continue serving all other profiles and the journal.
+    if variant in ("main", "lab-c"):
+        gate = root / ".paper-cutover.lock"
+        if gate.is_file():
+            with gate.open("rb") as lock:
+                fcntl.flock(lock, fcntl.LOCK_SH)
+    ledger_engine = (root / "SOURCE_COMMIT").is_file()
+    os.environ["MCORE_PAPER_PROFILE"] = variant
     sys.path.insert(0, str(root))
     from app.core import database
     # Install before strategy modules bind get_db. Initialization still uses
@@ -48,7 +56,7 @@ async def run(variant, root):
     database.init_db()
     init_evaluation_table()
     strategy.init_v093_schema()
-    if variant == "lab-c":
+    if ledger_engine:
         from app.trading import v0962_ledger
         from app.trading.structural_stop import update_price_ticks
         from app.exchange.stablecoins import remember_venue_stablecoins
@@ -62,7 +70,7 @@ async def run(variant, root):
     with original_connect() as db:
         db.execute("BEGIN IMMEDIATE")
         prepare(db, time.time_ns() // 1_000_000)
-    if variant == "lab-c":
+    if ledger_engine:
         def activate(setup, timestamp, _price):
             return strategy._activate_setup(setup, timestamp)
     else:
@@ -81,7 +89,7 @@ async def run(variant, root):
     venue_contracts = state.get("venue_contracts", [])
     update_price_ticks(engine.contracts)
     entry.contracts(engine.contracts)
-    if variant == "lab-c" and engine.contracts:
+    if ledger_engine and engine.contracts:
         remember_venue_stablecoins(venue_contracts)
 
     writer = nullcontext
@@ -129,7 +137,7 @@ async def run(variant, root):
                 venue_contracts = event.get("venue_contracts", [])
                 update_price_ticks(engine.contracts)
                 entry.contracts(engine.contracts)
-                if variant == "lab-c":
+                if ledger_engine:
                     remember_venue_stablecoins(event.get("venue_contracts", []))
             elif kind == "candles":
                 for symbol, interval, rows in event["series"]:
@@ -142,7 +150,7 @@ async def run(variant, root):
                 clock_start = time.monotonic_ns()
                 now = event["timestamp"]
                 symbols = [item["symbol"] for item in engine.contracts]
-                if variant != "lab-c":
+                if not ledger_engine:
                     await engine.evaluate_due_symbols(now)
                     symbols = get_watchlist(symbols_only=True)
                 else:
@@ -155,7 +163,7 @@ async def run(variant, root):
                 transaction.refresh_entry_symbols()
                 transaction.refresh_active_trade_symbols()
                 five_minute_done = time.monotonic_ns()
-                if variant == "lab-c":
+                if ledger_engine:
                     cutoffs = {symbol: pending[0][1] for symbol, pending in deferred.items()}
                     strategy.process_new_1m_candles(symbols, now, tick_cutoffs=cutoffs)
                     for symbol, pending in list(deferred.items()):
@@ -184,7 +192,7 @@ async def run(variant, root):
                           file=sys.stderr, flush=True)
             elif kind == "tick":
                 symbol, price, timestamp = event["symbol"], event["price"], event["timestamp"]
-                if variant != "lab-c":
+                if not ledger_engine:
                     strategy.observe_market_tick(symbol, price, timestamp)
                 else:
                     last_ticks[symbol] = (price, timestamp)
@@ -194,7 +202,7 @@ async def run(variant, root):
                     entry.tick(symbol, price, timestamp)
                 if symbol in transaction.active_trade_symbols:
                     strategy.process_corrective_price_tick(symbol, price, timestamp)
-                if variant == "lab-c":
+                if ledger_engine:
                     if strategy.execution_symbol_is_relevant(symbol):
                         if symbol in deferred:
                             strategy.process_deferred_trade_emergency(symbol, price, timestamp)
@@ -209,9 +217,9 @@ async def run(variant, root):
                 updates = {"contracts": engine.contracts, "venue_contracts": venue_contracts}
             elif kind == "clock":
                 updates["evaluation_attempted"] = engine.evaluation_attempted
-                if variant == "lab-c":
+                if ledger_engine:
                     updates["deferred"] = deferred
-            elif variant == "lab-c" and kind == "tick":
+            elif ledger_engine and kind == "tick":
                 updates["tick:" + symbol] = last_ticks[symbol]
                 updates["deferred"] = deferred
             more = envelope.get("batch_more", False)
