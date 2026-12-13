@@ -947,13 +947,6 @@ def _serialize_setup_rows(rows) -> list[dict]:
     for r in rows:
         d = dict(r)
         d["strategy_revision"] = STRATEGY_REVISION
-        d["entry_fee"] = d["entry_price"] * d["initial_quantity"] * FEE_RATE
-        d["total_fees"] = d["entry_fee"] + d["exit_fees"]
-        d["net_realized_pnl"] = d["realized_pnl"]
-        d["gross_realized_pnl"] = d["realized_pnl"] + d["total_fees"]
-        d["btc_sma_snapshot"] = json.loads(d.pop("btc_sma_snapshot_json"))
-        d["fee_status"] = "PAPER FILLS"
-        d["estimated_fees"] = d["total_fees"]
         d.pop("leverage", None)
         d["score_parts"] = json.loads(d.pop("score_json") or "{}")
         try: d["direction_score_breakdown"] = json.loads(d.pop("direction_score_json", "{}") or "{}")

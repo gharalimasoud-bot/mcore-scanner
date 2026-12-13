@@ -143,3 +143,21 @@ def test_persisted_admission_fees_tp1_release_and_reserved_margin(fresh):
     assert trade["net_realized_pnl"] == pytest.approx(5 - trade["entry_fee"] - trade["exit_fees"])
     closed = strategy.close_v093_trade(trade["trade_id"], 100, fresh + 120_000)
     assert closed["realized_pnl"] == pytest.approx(5 - (500 + 255 + 250) * FEE_RATE)
+
+
+def test_unfilled_setups_can_be_serialized_and_charted(fresh):
+    from app.main import v093_setup_history, v093_setups
+    from app.web.chart import chart_state
+
+    with database.get_db() as db:
+        db.executemany("""INSERT INTO ob_setups(ob_id,symbol,direction,ob_high,ob_low,entry,
+                       score,score_json,created_at_ms,bos_swing_price,status,direction_score)
+                       VALUES(?,'X','LONG',101,98,100,55,'{}',?,105,?,60)""",
+                       (("pending", fresh, "WAITING_5M_CONFIRMATION"),
+                        ("expired", fresh, "EXPIRED")))
+        state, cutoff = chart_state(db, "setup", "pending")
+        assert state["active"] and cutoff is None
+    pending = v093_setups()["setups"][0]
+    assert pending["ob_id"] == "pending" and pending["total_score"] == 115
+    page = v093_setup_history(1)
+    assert page["total"] == 1 and page["setups"][0]["ob_id"] == "expired"
