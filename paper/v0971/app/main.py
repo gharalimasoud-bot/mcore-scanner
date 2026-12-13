@@ -20,6 +20,7 @@ from app.trading.v093_service import (
     SIGNAL_MIN_DIRECTION_SCORE, SIGNAL_MIN_TOTAL_SCORE,
 )
 
+from app.trading.paper_risk import FEE_RATE
 from app.web.chart import chart_data, chart_library, chart_page, chart_script
 
 logger = logging.getLogger("mcore.engine.lifecycle")
@@ -179,7 +180,9 @@ def v093_setup_history(page: int | None = Query(default=None, ge=1)):
 
 
 @app.get("/api/v093/trades/active")
-def v093_active_trades():
+def v093_active_trades(display: bool = False):
+    if display:
+        return {"trades": list_v093_trades("ACTIVE", include_marks=False), "exit_fee_rate": FEE_RATE}
     return {"trades": list_v093_trades("ACTIVE")}
 
 

@@ -1106,7 +1106,7 @@ def list_v093_setup_history() -> list[dict]:
     return result
 
 
-def list_v093_trades(status: str | None = None) -> list[dict]:
+def list_v093_trades(status: str | None = None, *, include_marks: bool = True) -> list[dict]:
     with get_db() as db:
         query = """SELECT t.*,s.score AS ob_score,s.score_json AS ob_score_json,
             s.ob_high AS ob_high,s.ob_low AS ob_low,
@@ -1140,18 +1140,20 @@ def list_v093_trades(status: str | None = None) -> list[dict]:
         with get_db() as db:
             ev = db.execute("SELECT event_type,timestamp_ms,price,pnl,details_json FROM v093_trade_events WHERE trade_id=? ORDER BY id",
                             (d["trade_id"],)).fetchall()
-            latest = db.execute("SELECT close,timestamp FROM candles WHERE symbol=? AND interval='1m' ORDER BY timestamp DESC LIMIT 1",
-                                (d["symbol"],)).fetchone()
-            ticker = db.execute("SELECT last_price,event_time_ms FROM market_tickers WHERE symbol=? AND price_received_at_ms>=?", (d["symbol"],int(time.time()*1000)-30_000)).fetchone()
+            if include_marks:
+                latest = db.execute("SELECT close,timestamp FROM candles WHERE symbol=? AND interval='1m' ORDER BY timestamp DESC LIMIT 1",
+                                    (d["symbol"],)).fetchone()
+                ticker = db.execute("SELECT last_price,event_time_ms FROM market_tickers WHERE symbol=? AND price_received_at_ms>=?", (d["symbol"],int(time.time()*1000)-30_000)).fetchone()
         d["events"] = [dict(e, details={k:v for k,v in json.loads(e["details_json"] or "{}").items() if k != "leverage"}) for e in ev]
-        d["current_price"] = float(ticker["last_price"]) if ticker and ticker["last_price"] else (float(latest["close"]) if latest else None)
-        d["current_price_timestamp"] = int(ticker["event_time_ms"]) if ticker else (int(latest["timestamp"]) if latest else None)
-        if d["current_price"] is not None and d["status"] == "ACTIVE":
-            sign = 1.0 if d["direction"] == "LONG" else -1.0
-            d["unrealized_pnl"] = (d["current_price"] - d["entry_price"]) * sign * d["remaining_quantity"]
-        else:
-            d["unrealized_pnl"] = 0.0
-        d["unrealized_pnl_percent"] = 100 * d["unrealized_pnl"] / d["margin_usd"] if d["margin_usd"] else 0
+        if include_marks:
+            d["current_price"] = float(ticker["last_price"]) if ticker and ticker["last_price"] else (float(latest["close"]) if latest else None)
+            d["current_price_timestamp"] = int(ticker["event_time_ms"]) if ticker else (int(latest["timestamp"]) if latest else None)
+            if d["current_price"] is not None and d["status"] == "ACTIVE":
+                sign = 1.0 if d["direction"] == "LONG" else -1.0
+                d["unrealized_pnl"] = (d["current_price"] - d["entry_price"]) * sign * d["remaining_quantity"]
+            else:
+                d["unrealized_pnl"] = 0.0
+            d["unrealized_pnl_percent"] = 100 * d["unrealized_pnl"] / d["margin_usd"] if d["margin_usd"] else 0
         result.append(d)
     return result
 

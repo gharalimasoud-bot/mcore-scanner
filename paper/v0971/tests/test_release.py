@@ -543,3 +543,34 @@ def test_tick_cannot_activate_fourth_touch_or_expired_setup(fresh, expire):
     assert not strategy.list_v093_trades()
     strategy.expire_unactivated_setups(current + 2)
     assert strategy.list_v093_setup_history()[0]["status"] == ("EXPIRED" if expire else "INVALIDATED")
+
+
+def test_stream_sends_latest_per_symbol_after_consumer_stalls():
+    import asyncio
+    import time
+    from app.market.live_prices import LivePrices
+
+    async def verify():
+        prices = LivePrices()
+        prices.set_connected(True)
+        now = time.time_ns() // 1_000_000
+        prices.update({"BTC": (100, now, now), "ETH": (50, now, now)})
+        stream = prices.frames({"BTC", "ETH"})
+        first = await asyncio.wait_for(anext(stream), 1)
+        assert set(first["quotes"]) == {"BTC", "ETH"}
+
+        # The generator remains paused at its yield while prices keep arriving.
+        prices.update({"BTC": (101, now + 1, now + 1), "OTHER": (20, now, now)})
+        prices.update({"BTC": (99, now - 1, now + 2), "ETH": (51, now + 2, now + 2)})
+        prices.update({"BTC": (102, now + 3, now + 3)})
+        latest = await asyncio.wait_for(anext(stream), 1)
+        assert latest["quotes"] == {"BTC": (102, now + 3, now + 3), "ETH": (51, now + 2, now + 2)}
+        await stream.aclose()
+
+        # A fresh subscription must not advertise an expired quote as live.
+        prices.update({"OLD": (1, now - 15_000, now)})
+        stream = prices.frames({"OLD"})
+        assert (await asyncio.wait_for(anext(stream), 1))["quotes"] == {}
+        await stream.aclose()
+
+    asyncio.run(verify())

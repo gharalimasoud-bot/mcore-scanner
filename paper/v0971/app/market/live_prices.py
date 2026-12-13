@@ -3,6 +3,7 @@ import asyncio
 import time
 
 STALE_MS = 10_000
+COALESCE_SECONDS = 0.025
 
 
 class LivePrices:
@@ -52,10 +53,14 @@ class LivePrices:
             if updates or connected != was_connected or now - last_sent >= 1_000:
                 last_sent = now
                 previous, was_connected = current, connected
+                sent = time.monotonic()
                 yield {"connected": connected, "sent_ms": now, "quotes": updates}
+                # Rate-limit bursts, but don't add delay after an idle period.
+                # A blocked transport resumes with the latest snapshot.
+                remaining = COALESCE_SECONDS - (time.monotonic() - sent)
+                if remaining > 0:
+                    await asyncio.sleep(remaining)
             try:
                 await asyncio.wait_for(changed.wait(), timeout=1)
             except TimeoutError:
                 pass
-            # Coalesce bursts for network and rendering. There is no client queue.
-            await asyncio.sleep(0.05)

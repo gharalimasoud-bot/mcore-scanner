@@ -490,48 +490,97 @@ async function loadOverview(){
 }
 const directionHighlight = direction => direction==="LONG" ? "stage-long" : direction==="SHORT" ? "stage-short" : "";
 const liveQuotes = new Map();
-let liveStream, liveSubscription = "", liveConnected = false, liveHeartbeat = 0;
-let liveClockOffset = Infinity;
+const liveConfirmed = new Set();
 const liveRows = new Map();
+const dirtyLiveSymbols = new Set();
+let liveStream, liveSubscription = "", liveConnected = false, liveHeartbeat = 0;
+let liveClockOffset = Infinity, livePaintPending = false, liveRetry = 1000;
 const livePriceCell = '<span data-live-value>—</span><span class="tag" data-live-status>Waiting</span>';
 
+function liveAge(quote) {
+ return quote ? Math.max(0, performance.now() - quote.observedAt + quote.age) : 0;
+}
+
+function isLiveFresh(symbol, quote) {
+ return liveConnected && quote && liveConfirmed.has(symbol) && liveAge(quote) < 10000;
+}
+
 function paintLive(symbol) {
- const cached = liveConnected ? liveQuotes.get(symbol) : null;
- const quote = cached && performance.now() < cached[3] ? cached : null;
- const price = quote?.[0] ?? null;
- for(const row of liveRows.get(symbol) || []) {
-  const value = row.querySelector("[data-live-value]");
-  const badge = row.querySelector("[data-live-status]");
+ const quote = liveQuotes.get(symbol);
+ const age = liveAge(quote);
+ const fresh = Boolean(isLiveFresh(symbol, quote));
+ const badgeText = (liveConnected ? (quote ? "Stale" : "Waiting") : "Offline") +
+   (quote ? " · " + Math.floor(age / 1000) + "s" : "");
+ for(const {row, value, badge, distance, pnlCell, close} of liveRows.get(symbol) || []) {
+  if(badge.hidden !== fresh) badge.hidden = fresh;
+  if(!fresh && badge.textContent !== badgeText) badge.textContent = badgeText;
+  if(close) {
+   const suggested = fresh ? String(quote.price) : "";
+   if(close.dataset.price !== suggested) close.dataset.price = suggested;
+  }
+  if(!quote || value.dataset.receivedMs === String(quote.received) &&
+      value.dataset.venueMs === String(quote.venue ?? "") && value.dataset.price === String(quote.price)) continue;
   const oldPrice = value.dataset.price || null;
-  if(price !== null) {
-   value.dataset.price = price;
-   value.dataset.receivedMs = quote[2];
-   value.dataset.venueMs = quote[1] ?? "";
-   value.title = "Received " + new Date(quote[2]).toISOString();
-  } else {
-   delete value.dataset.price;
-   delete value.dataset.receivedMs;
-   delete value.dataset.venueMs;
-   value.removeAttribute("title");
+  value.dataset.receivedMs = quote.received;
+  value.dataset.venueMs = quote.venue ?? "";
+  value.dataset.price = quote.price;
+  value.title = "Received " + new Date(quote.received).toISOString();
+  if(String(quote.price) !== oldPrice) {
+   value.className = priceMovement(oldPrice, quote.price);
+   value.textContent = n(quote.price);
   }
-  if(String(price ?? "") !== (oldPrice ?? "")) {
-   value.className = priceMovement(oldPrice, price);
-   value.textContent = n(price);
-  }
-  badge.hidden = price !== null;
-  badge.textContent = liveConnected ? "Stale" : "Disconnected";
-  const distance = row.querySelector("[data-live-distance]");
   const entry = Number(row.dataset.liveEntry);
-  if(distance) distance.textContent = price !== null && entry ? ((price / entry - 1) * 100).toFixed(2) + "%" : "—";
-  const pnlCell = row.querySelector("[data-live-pnl]");
+  if(distance && entry > 0) distance.textContent = ((quote.price / entry - 1) * 100).toFixed(2) + "%";
   if(pnlCell) {
-   const pnl = price === null ? null : (price - entry) * Number(row.dataset.liveQuantity) * Number(row.dataset.liveSide);
+   const quantity = Number(row.dataset.liveQuantity);
+   const feeRate = row.dataset.liveFeeRate === "" ? NaN : Number(row.dataset.liveFeeRate);
+   const pnl = ((quote.price - entry) * Number(row.dataset.liveSide) - quote.price * feeRate) * quantity;
    const margin = Number(row.dataset.liveMargin);
-   pnlCell.textContent = pnl === null ? "—" : usd(pnl) + " (" + (margin ? (pnl / margin * 100).toFixed(2) + "%" : "—") + ")";
-   pnlCell.className = pnl === null ? "" : moneyClass(pnl);
-   row.querySelector("[data-close]").dataset.price = price ?? "";
+   if(entry > 0 && row.dataset.liveQuantity !== "" && quantity >= 0 && Number.isFinite(pnl)) {
+    const label = usd(pnl) + " (" + (margin > 0 ? (pnl / margin * 100).toFixed(2) + "%" : "—") + ")";
+    if(pnlCell.textContent !== label) pnlCell.textContent = label;
+    const color = moneyClass(pnl);
+    if(pnlCell.className !== color) pnlCell.className = color;
+   }
   }
  }
+}
+
+function queueLivePaint(symbols) {
+ for(const symbol of symbols) dirtyLiveSymbols.add(symbol);
+ if(livePaintPending || !dirtyLiveSymbols.size) return;
+ livePaintPending = true;
+ requestAnimationFrame(() => {
+  livePaintPending = false;
+  for(const symbol of dirtyLiveSymbols) paintLive(symbol);
+  dirtyLiveSymbols.clear();
+ });
+}
+
+function acceptLiveQuote(symbol, data, sent, transportLag) {
+ if(!Array.isArray(data)) {
+  liveConfirmed.delete(symbol);
+  return;
+ }
+ const [price, venue, received] = data;
+ if(!Number.isFinite(price) || price <= 0 ||
+    !Number.isSafeInteger(received) || received <= 0 || received > sent ||
+    (venue != null && (!Number.isSafeInteger(venue) || venue <= 0))) return;
+ const old = liveQuotes.get(symbol);
+ const age = Math.max(0, sent - Math.min(venue ?? received, received) + transportLag);
+ if(old && (received < old.received || (venue != null && old.lastVenue != null && venue < old.lastVenue))) return;
+ if(age >= 10000) {
+  liveConfirmed.delete(symbol);
+  return;
+ }
+ liveQuotes.set(symbol, {price, venue, received, lastVenue: venue ?? old?.lastVenue, age, observedAt: liveHeartbeat});
+ liveConfirmed.add(symbol);
+}
+
+function markLiveOffline() {
+ liveConnected = false;
+ liveConfirmed.clear();
+ queueLivePaint(liveRows.keys());
 }
 
 function reconnectLiveRows() {
@@ -539,60 +588,59 @@ function reconnectLiveRows() {
  for(const row of document.querySelectorAll("[data-live-symbol]")) {
   const symbol = row.dataset.liveSymbol;
   if(!liveRows.has(symbol)) liveRows.set(symbol, []);
-  liveRows.get(symbol).push(row);
+  liveRows.get(symbol).push({
+   row, value: row.querySelector("[data-live-value]"), badge: row.querySelector("[data-live-status]"),
+   distance: row.querySelector("[data-live-distance]"), pnlCell: row.querySelector("[data-live-pnl]"),
+   close: row.querySelector("[data-close]")
+  });
  }
  const subscription = navigator.onLine ? [...liveRows.keys()].sort().join(",") : "";
  if(subscription !== liveSubscription) {
   liveStream?.close();
   liveStream = null;
-  liveClockOffset = Infinity;
   liveSubscription = subscription;
-  for(const symbol of liveQuotes.keys()) if(!liveRows.has(symbol)) liveQuotes.delete(symbol);
+  markLiveOffline();
   if(subscription) {
    const stream = new EventSource("/api/market/prices/stream?" + new URLSearchParams({symbols: subscription}));
    liveStream = stream;
+   liveHeartbeat = performance.now();
    stream.onmessage = event => {
     if(liveStream !== stream) return;
     const frame = JSON.parse(event.data), oldConnected = liveConnected;
-    liveConnected = frame.connected;
+    liveConnected = frame.connected === true;
     liveHeartbeat = performance.now();
+    liveRetry = 1000;
+    if(!liveConnected) liveConfirmed.clear();
     const offsetSample = Date.now() - frame.sent_ms;
-    if(Number.isFinite(offsetSample)) liveClockOffset = Math.min(liveClockOffset, offsetSample);
-    const transportLag = Number.isFinite(offsetSample) ? offsetSample - liveClockOffset : 0;
-    if(!liveConnected || !oldConnected) liveQuotes.clear();
-    for(const [symbol, quote] of Object.entries(frame.quotes)) {
-     if(quote) {
-      const oldestStamp = Math.min(quote[1] ?? quote[2], quote[2]);
-      const age = Math.max(0, frame.sent_ms - oldestStamp + transportLag);
-      liveQuotes.set(symbol, [...quote, liveHeartbeat + Math.max(0, 10000 - age)]);
-     } else liveQuotes.delete(symbol);
+    if(Number.isFinite(offsetSample)) {
+     liveClockOffset = Math.min(liveClockOffset, offsetSample);
+     if(liveConnected) {
+      for(const [symbol, quote] of Object.entries(frame.quotes)) {
+       if(liveRows.has(symbol)) acceptLiveQuote(symbol, quote, frame.sent_ms, offsetSample - liveClockOffset);
+      }
+     }
     }
-    const symbols = liveConnected === oldConnected ? Object.keys(frame.quotes) : liveRows.keys();
-    for(const symbol of symbols) paintLive(symbol);
+    queueLivePaint(liveConnected === oldConnected ? Object.keys(frame.quotes) : liveRows.keys());
    };
    stream.onerror = () => {
     if(liveStream !== stream) return;
-    liveConnected = false;
-    liveQuotes.clear();
-    for(const symbol of liveRows.keys()) paintLive(symbol);
+    markLiveOffline();
     if(stream.readyState === EventSource.CLOSED) {
      setTimeout(() => {
       if(liveStream !== stream) return;
       liveSubscription = "";
       reconnectLiveRows();
-     }, 1000);
+     }, liveRetry);
+     liveRetry = Math.min(liveRetry * 2, 15000);
     }
    };
-  } else {
-   liveStream = null;
   }
  }
  for(const symbol of liveRows.keys()) paintLive(symbol);
 }
 
 function disconnectLive() {
- liveConnected = false;
- liveQuotes.clear();
+ markLiveOffline();
  liveStream?.close();
  liveStream = null;
  liveSubscription = "";
@@ -602,28 +650,79 @@ function disconnectLive() {
 window.addEventListener("offline", disconnectLive);
 window.addEventListener("online", reconnectLiveRows);
 setInterval(() => {
- if(liveConnected && performance.now() - liveHeartbeat > 3500) {
+ if(liveStream?.readyState === EventSource.OPEN && performance.now() - liveHeartbeat > 3500) {
   disconnectLive();
-  return;
  }
- for(const [symbol, quote] of liveQuotes) {
-  if(performance.now() >= quote[3]) {
-   liveQuotes.delete(symbol);
-   paintLive(symbol);
-  }
- }
+ queueLivePaint(liveRows.keys());
 }, 500);
 
+// Update one row group at a time. Quote cells are repainted synchronously only
+// when their row changes. Ordinary snapshots leave existing DOM nodes in place.
+const snapshotRows = new WeakMap();
+function updateLiveTable(container, headers, groups, classes) {
+ let state = snapshotRows.get(container);
+ if(state && !state.body && !groups.length) return;
+ if(!state || Boolean(state.body) !== Boolean(groups.length)) {
+  container.innerHTML = groups.length
+   ? table(headers, [""]).replace('class="table-wrap"', 'class="table-wrap compact-table ' + classes + '"')
+   : table(headers, []);
+  state = {body: container.querySelector("tbody"), groups: new Map()};
+  snapshotRows.set(container, state);
+ }
+ if(!state.body) { reconnectLiveRows(); return; }
+ let changed = false;
+ const next = new Map();
+ let cursor = state.body.firstElementChild;
+ for(const [id, html] of groups) {
+  let group = state.groups.get(id);
+  if(group?.html !== html) {
+   const previous = group;
+   if(group) {
+    if(cursor === group.nodes[0]) cursor = group.nodes.at(-1).nextElementSibling;
+    for(const node of group.nodes) node.remove();
+   }
+   const range = document.createRange();
+   range.selectNodeContents(state.body);
+   group = {html, nodes: [...range.createContextualFragment(html).children]};
+   const row = group.nodes[0];
+   const details = row.querySelector("details[data-ob-id]");
+   if(details) details.open = expandedSignalDetails.has(details.dataset.obId);
+   if(previous?.nodes[0].dataset.liveSymbol === row.dataset.liveSymbol) {
+    const oldPnl = previous.nodes[0].querySelector("[data-live-pnl]");
+    const pnl = row.querySelector("[data-live-pnl]");
+    if(oldPnl && pnl) {
+     pnl.textContent = oldPnl.textContent;
+     pnl.className = oldPnl.className;
+    }
+   }
+   changed = true;
+  }
+  if(group.nodes[0] !== cursor) {
+   for(const node of group.nodes) state.body.insertBefore(node, cursor);
+   changed = true;
+  }
+  cursor = group.nodes.at(-1).nextElementSibling;
+  next.set(id, group);
+ }
+ for(const [id, group] of state.groups) {
+  if(next.has(id)) continue;
+  for(const node of group.nodes) node.remove();
+  changed = true;
+ }
+ state.groups = next;
+ if(changed) reconnectLiveRows();
+}
+
 let signalRequest=0, renderedSignalRequest=0;
-async function loadSignals(){const request=++signalRequest;const oldWrap=$("signalTable").querySelector(".table-wrap"),savedSignalScroll=oldWrap?oldWrap.scrollLeft:0;const d=await api("/api/v093/setups");if(request<renderedSignalRequest)return;renderedSignalRequest=request;const rows=d.setups||[];const openSignalIds=[...document.querySelectorAll("#signalTable details[open]")].map(el=>el.dataset.obId);expandedSignalDetails.clear();openSignalIds.forEach(id=>expandedSignalDetails.add(id));$("signalTable").innerHTML=table(["SYMBOL","SIDE","STATUS","OB RANGE","FIXED ENTRY","LIVE PRICE","DISTANCE","OB SCORE","DIRECTION SCORE","TOTAL SCORE","SCORE DETAILS","RETESTS","CREATED UTC","5M CONFIRM","STOP","MARGIN"],rows.map(x=>{
+async function loadSignals(){const request=++signalRequest;const d=await api("/api/v093/setups");if(request<renderedSignalRequest)return;renderedSignalRequest=request;const rows=d.setups||[];const openSignalIds=[...document.querySelectorAll("#signalTable details[open]")].map(el=>el.dataset.obId);expandedSignalDetails.clear();openSignalIds.forEach(id=>expandedSignalDetails.add(id));updateLiveTable($("signalTable"),["SYMBOL","SIDE","STATUS","OB RANGE","FIXED ENTRY","LIVE PRICE","DISTANCE","OB SCORE","DIRECTION SCORE","TOTAL SCORE","SCORE DETAILS","RETESTS","CREATED UTC","5M CONFIRM","STOP","MARGIN"],rows.map(x=>{
  const awaitingEntry=x.status==="WAITING_1M_RETEST" && x.retest_confirmed_at_ms!=null;
  const rowClass=awaitingEntry ? directionHighlight(x.direction) : "";
- return `<tr class="${rowClass}" data-live-symbol="${esc(x.symbol)}" data-live-entry="${esc(x.entry)}"><td><b>${esc(String(x.symbol||"").replace(/-SWAP-USDT$/i,""))}</b></td><td class="${x.direction==="LONG"?"long":"short"}">${esc(x.direction)}</td><td>${awaitingEntry ? '<span class="tag">1m Retest Confirmed · Awaiting Entry</span>' : status(x.status)}</td><td>${n(x.ob_low)} – ${n(x.ob_high)}</td><td class="entry">${n(x.entry)}</td><td>${livePriceCell}</td><td data-live-distance>—</td><td>${n(x.score)}</td><td>${n(x.direction_score)}</td><td>${n(x.total_score)}</td><td><details data-ob-id="${esc(x.ob_id)}" ${expandedSignalDetails.has(x.ob_id)?"open":""}><summary>${n(x.quality_score)} / 100 · full breakdown</summary><div class="performance-details">${Object.entries(x.score_parts||{}).map(([k,v])=>`<div>OB · ${esc(k.replaceAll('_',' '))}: <b>${(v==null?'—':typeof v==='object'?(v.earned_points??v.score)==null?'—':n(v.earned_points??v.score):typeof v==='number'?n(v):esc(String(v)))}</b></div>`).join('')}${usesExecutionLedger(x.strategy_revision)?`<div>Direction audit · ${esc(x.direction_score_breakdown?.direction||x.direction||"")}: <b>${n(x.direction_score_breakdown?.score??x.direction_score)}</b> / 100 · ${x.direction_score_breakdown?.qualified?"QUALIFIED":"REJECTED"}</div><pre style="white-space:pre-wrap;overflow-wrap:anywhere;font:10px/1.45 monospace;color:var(--muted)">${esc(JSON.stringify(x.direction_score_breakdown||{},null,2))}</pre>`:Object.entries(x.direction_score_breakdown||{}).map(([k,v])=>`<div>Direction · ${esc(k.replaceAll('_',' '))}: <b>${(v==null?'—':typeof v==='object'?(v.earned_points??v.score)==null?'—':n(v.earned_points??v.score):typeof v==='number'?n(v):esc(String(v)))}</b></div>`).join('')}</div></details></td><td>${n(x.touch_count)}</td><td>${x.created_at_ms?new Date(x.created_at_ms).toISOString().replace("T"," ").slice(0,16):"—"}</td><td>${x.five_min_confirmed_at_ms?new Date(x.five_min_confirmed_at_ms).toISOString().replace("T"," ").slice(0,16):"—"}</td><td>${n(x.initial_stop)}</td><td>${usd(x.margin_usd)}${chartLink("setup",x.ob_id)}</td></tr>`;
- })).replace('class="table-wrap"','class="table-wrap compact-table signals-compact"');reconnectLiveRows();const newSignalWrap=$("signalTable").querySelector(".table-wrap");if(newSignalWrap)newSignalWrap.scrollLeft=savedSignalScroll;}
+ return [x.ob_id, `<tr class="${rowClass}" data-live-symbol="${esc(x.symbol)}" data-live-entry="${esc(x.entry)}"><td><b>${esc(String(x.symbol||"").replace(/-SWAP-USDT$/i,""))}</b></td><td class="${x.direction==="LONG"?"long":"short"}">${esc(x.direction)}</td><td>${awaitingEntry ? '<span class="tag">1m Retest Confirmed · Awaiting Entry</span>' : status(x.status)}</td><td>${n(x.ob_low)} – ${n(x.ob_high)}</td><td class="entry">${n(x.entry)}</td><td>${livePriceCell}</td><td data-live-distance>—</td><td>${n(x.score)}</td><td>${n(x.direction_score)}</td><td>${n(x.total_score)}</td><td><details data-ob-id="${esc(x.ob_id)}"><summary>${n(x.quality_score)} / 100 · full breakdown</summary><div class="performance-details">${Object.entries(x.score_parts||{}).map(([k,v])=>`<div>OB · ${esc(k.replaceAll('_',' '))}: <b>${(v==null?'—':typeof v==='object'?(v.earned_points??v.score)==null?'—':n(v.earned_points??v.score):typeof v==='number'?n(v):esc(String(v)))}</b></div>`).join('')}${usesExecutionLedger(x.strategy_revision)?`<div>Direction audit · ${esc(x.direction_score_breakdown?.direction||x.direction||"")}: <b>${n(x.direction_score_breakdown?.score??x.direction_score)}</b> / 100 · ${x.direction_score_breakdown?.qualified?"QUALIFIED":"REJECTED"}</div><pre style="white-space:pre-wrap;overflow-wrap:anywhere;font:10px/1.45 monospace;color:var(--muted)">${esc(JSON.stringify(x.direction_score_breakdown||{},null,2))}</pre>`:Object.entries(x.direction_score_breakdown||{}).map(([k,v])=>`<div>Direction · ${esc(k.replaceAll('_',' '))}: <b>${(v==null?'—':typeof v==='object'?(v.earned_points??v.score)==null?'—':n(v.earned_points??v.score):typeof v==='number'?n(v):esc(String(v)))}</b></div>`).join('')}</div></details></td><td>${n(x.touch_count)}</td><td>${x.created_at_ms?new Date(x.created_at_ms).toISOString().replace("T"," ").slice(0,16):"—"}</td><td>${x.five_min_confirmed_at_ms?new Date(x.five_min_confirmed_at_ms).toISOString().replace("T"," ").slice(0,16):"—"}</td><td>${n(x.initial_stop)}</td><td>${usd(x.margin_usd)}${chartLink("setup",x.ob_id)}</td></tr>`];
+ }),"signals-compact");}
 let activeTradeRequest = 0, renderedActiveTradeRequest = 0;
 async function loadTrades(){
 const request = ++activeTradeRequest;
-const a=await api("/api/v093/trades/active"),active=a.trades||[];
+const a=await api("/api/v093/trades/active?display=true"),active=a.trades||[];
 if(request < renderedActiveTradeRequest)return;
 renderedActiveTradeRequest = request;
 const activeRows=active.map(t=>{
@@ -631,18 +730,33 @@ const tradeId=String(t.trade_id),isExpanded=expandedTradeEvents.has(tradeId),eve
 const secured=Number(t.capacity_released||0)===1;
 const securedLabel="SECURED";
 const targetHighlight=Number(t.target_index)>0 ? directionHighlight(t.direction) : "";
-const main=`<tr class="trade-main-row ${targetHighlight}" data-live-symbol="${esc(t.symbol)}" data-live-entry="${esc(t.entry_price)}" data-live-quantity="${esc(t.remaining_quantity)}" data-live-side="${t.direction==="LONG"?1:-1}" data-live-margin="${esc(t.margin_usd)}" data-expand-trade="${esc(tradeId)}" aria-expanded="${isExpanded}"><td><button type="button" class="trade-toggle" data-toggle-trade="${esc(tradeId)}" aria-expanded="${isExpanded}">${isExpanded?"Hide details":"Show details"}</button> <b>${esc(String(t.symbol||"").replace(/-SWAP-USDT$/i,""))}</b>${secured?`<span class="secured-tag">${securedLabel}</span>`:""}</td><td class="${t.direction==="LONG"?"long":"short"}">${esc(t.direction)}</td><td>${n(t.entry_price)}</td><td>${livePriceCell}</td><td>${t.initial_stop==null?"—":n(t.initial_stop)}</td><td>${t.stop_loss==null?'<span class="tag">Pending</span>':n(t.stop_loss)}</td><td class="details">${(t.targets||[]).map((v,i)=>`${i<Number(t.target_index||0)?"✓":"○"} TP${i+1}: ${n(v)}`).join(" · ")||"Waiting for Stop"}</td><td>${n(t.remaining_quantity)}</td><td>${usd(t.remaining_margin_usd)}</td><td>${n(t.ob_score)}</td><td>${n(t.direction_score)}</td><td>${n(t.total_score)}</td><td class="${moneyClass(usesExecutionLedger(t.strategy_revision)?t.net_realized_pnl:t.realized_pnl)}">${usd(usesExecutionLedger(t.strategy_revision)?t.net_realized_pnl:t.realized_pnl)}</td><td data-live-pnl>—</td><td>${t.opened_at_ms?new Date(t.opened_at_ms).toISOString().replace("T"," ").slice(0,16):"—"}</td><td><div class="trade-actions"><button type="button" class="trade-action" data-close="${esc(tradeId)}" data-price="">Close</button>${chartLink("trade",tradeId)}</div></td></tr>`;
+const main=`<tr class="trade-main-row ${targetHighlight}" data-live-symbol="${esc(t.symbol)}" data-live-entry="${esc(t.entry_price)}" data-live-quantity="${esc(t.remaining_quantity)}" data-live-fee-rate="${esc(a.exit_fee_rate)}" data-live-side="${t.direction==="LONG"?1:-1}" data-live-margin="${esc(t.margin_usd)}" data-expand-trade="${esc(tradeId)}" aria-expanded="${isExpanded}"><td><button type="button" class="trade-toggle" data-toggle-trade="${esc(tradeId)}" aria-expanded="${isExpanded}">${isExpanded?"Hide details":"Show details"}</button> <b>${esc(String(t.symbol||"").replace(/-SWAP-USDT$/i,""))}</b>${secured?`<span class="secured-tag">${securedLabel}</span>`:""}</td><td class="${t.direction==="LONG"?"long":"short"}">${esc(t.direction)}</td><td>${n(t.entry_price)}</td><td>${livePriceCell}</td><td>${t.initial_stop==null?"—":n(t.initial_stop)}</td><td>${t.stop_loss==null?'<span class="tag">Pending</span>':n(t.stop_loss)}</td><td class="details">${(t.targets||[]).map((v,i)=>`${i<Number(t.target_index||0)?"✓":"○"} TP${i+1}: ${n(v)}`).join(" · ")||"Waiting for Stop"}</td><td>${n(t.remaining_quantity)}</td><td>${usd(t.remaining_margin_usd)}</td><td>${n(t.ob_score)}</td><td>${n(t.direction_score)}</td><td>${n(t.total_score)}</td><td class="${moneyClass(usesExecutionLedger(t.strategy_revision)?t.net_realized_pnl:t.realized_pnl)}">${usd(usesExecutionLedger(t.strategy_revision)?t.net_realized_pnl:t.realized_pnl)}</td><td data-live-pnl>—</td><td>${t.opened_at_ms?new Date(t.opened_at_ms).toISOString().replace("T"," ").slice(0,16):"—"}</td><td><div class="trade-actions"><button type="button" class="trade-action" data-close="${esc(tradeId)}" data-price="">Close</button>${chartLink("trade",tradeId)}</div></td></tr>`;
 const scoreDetails=`<div class="trade-score-details"><b>Score breakdown</b><div class="performance-details">${Object.entries(t.ob_score_breakdown||{}).map(([k,v])=>`<div>OB · ${esc(k.replaceAll('_',' '))}: <b>${(v==null?'—':typeof v==='object'?(v.earned_points??v.score)==null?'—':n(v.earned_points??v.score):typeof v==='number'?n(v):esc(String(v)))}</b></div>`).join('')}${usesExecutionLedger(t.strategy_revision)?`<div>Direction audit · ${esc(t.direction_score_breakdown?.direction||t.direction||"")}: <b>${n(t.direction_score_breakdown?.score??t.direction_score)}</b> / 100 · ${t.direction_score_breakdown?.qualified?"QUALIFIED":"REJECTED"}</div><pre style="white-space:pre-wrap;overflow-wrap:anywhere;font:10px/1.45 monospace;color:var(--muted)">${esc(JSON.stringify(t.direction_score_breakdown||{},null,2))}</pre>`:Object.entries(t.direction_score_breakdown||{}).map(([k,v])=>`<div>Direction · ${esc(k.replaceAll('_',' '))}: <b>${(v==null?'—':typeof v==='object'?(v.earned_points??v.score)==null?'—':n(v.earned_points??v.score):typeof v==='number'?n(v):esc(String(v)))}</b></div>`).join('')}${usesExecutionLedger(t.strategy_revision)?`<div>Net realized PNL: <b>${usd(t.net_realized_pnl)}</b></div><div>Estimated fees: <b>${usd(t.estimated_fees)} · ${esc(t.fee_status||"ESTIMATED")}</b></div><div>Realized RR: <b>${n(t.realized_rr)}R</b></div>`:""}</div></div>`;
 const feeDetails=`<div class="performance-details"><div>Gross realized P&L <b>${usd(t.gross_realized_pnl)}</b></div><div>Entry fee <b>${usd(t.entry_fee)}</b></div><div>Exit fees <b>${usd(t.exit_fees)}</b></div><div>Total fees <b>${usd(t.total_fees)}</b></div><div>Net realized P&L <b>${usd(t.net_realized_pnl)}</b></div></div>`;
 const eventRows=isExpanded?`<tr class="trade-events-row"><td colspan="16">${scoreDetails}${feeDetails}<div class="event-list">${events.length?events.map(e=>{const details=e.details||{};const meta=[e.price!=null?`Price: ${n(e.price)}`:"",e.pnl!=null?`P&L: ${usd(e.pnl)}`:"",...Object.entries(details).filter(([k,v])=>v!=null&&v!==""&&!['leverage'].includes(k)).map(([k,v])=>`${k.replaceAll("_"," ")}: ${typeof v==="number"?n(v):esc(v)}`)].filter(Boolean).join(" · ");return `<div class="event-item"><div class="event-type">${esc(String(e.event_type||"EVENT").replaceAll("_"," "))}</div><div class="event-time">${e.timestamp_ms?new Date(e.timestamp_ms).toISOString().replace("T"," ").slice(0,19)+" UTC":"Time unavailable"}</div><div class="event-meta">${meta||"—"}</div></div>`}).join(""):'<div class="event-empty">No events recorded for this trade yet.</div>'}</div></td></tr>`:"";
-return main+eventRows;
+return [tradeId, main+eventRows];
 });
 
-const oldActiveWrap=$("activeTable").querySelector(".table-wrap"),savedActiveScroll=oldActiveWrap?oldActiveWrap.scrollLeft:0,savedActiveScrollTop=oldActiveWrap?oldActiveWrap.scrollTop:0;$("activeTable").innerHTML=table(["SYMBOL / EVENTS","SIDE","ENTRY","CURRENT","INITIAL SL","CURRENT SL","TARGETS / HIT","REMAINING QTY","REMAINING MARGIN (USD)","OB SCORE","DIRECTION SCORE","TOTAL SCORE","REALIZED P&L","UNREALIZED P&L","OPENED","ACTION"],activeRows).replace('class="table-wrap"','class="table-wrap compact-table active-compact"');const newActiveWrap=$("activeTable").querySelector(".table-wrap");if(newActiveWrap){newActiveWrap.scrollLeft=savedActiveScroll;newActiveWrap.scrollTop=savedActiveScrollTop;}
-reconnectLiveRows();
-$("activeTable").querySelectorAll("[data-toggle-trade]").forEach(button=>button.onclick=e=>{e.preventDefault();e.stopPropagation();const id=button.dataset.toggleTrade;if(expandedTradeEvents.has(id))expandedTradeEvents.delete(id);else expandedTradeEvents.add(id);loadTrades()});
-$("activeTable").querySelectorAll("[data-close]").forEach(b=>b.onclick=async e=>{e.stopPropagation();const val=prompt("Exit price (USD quote price):",b.dataset.price||"");if(val===null||!Number.isFinite(Number(val))||Number(val)<=0)return;await fetch("/api/v093/trades/"+encodeURIComponent(b.dataset.close)+"/close",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({exit_price:Number(val)})});await refresh()});
+updateLiveTable($("activeTable"),["SYMBOL / EVENTS","SIDE","ENTRY","CURRENT","INITIAL SL","CURRENT SL","TARGETS / HIT","REMAINING QTY","REMAINING MARGIN (USD)","OB SCORE","DIRECTION SCORE","TOTAL SCORE","REALIZED P&L","UNREALIZED P&L","OPENED","ACTION"],activeRows,"active-compact");
 }
+$("activeTable").addEventListener("click", async e => {
+ const toggle = e.target.closest("[data-toggle-trade]");
+ if(toggle) {
+  const id = toggle.dataset.toggleTrade;
+  if(expandedTradeEvents.has(id)) expandedTradeEvents.delete(id);
+  else expandedTradeEvents.add(id);
+  await loadTrades();
+  return;
+ }
+ const close = e.target.closest("[data-close]");
+ if(!close) return;
+ const symbol = close.closest("[data-live-symbol]").dataset.liveSymbol;
+ const quote = liveQuotes.get(symbol);
+ const price = prompt("Exit price (USD quote price):", isLiveFresh(symbol, quote) ? String(quote.price) : "");
+ if(price === null || !Number.isFinite(Number(price)) || Number(price) <= 0) return;
+ await fetch("/api/v093/trades/"+encodeURIComponent(close.dataset.close)+"/close",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({exit_price:Number(price)})});
+ await refresh();
+});
 const historyRequests = new Map();
 const historyMetric=(label,value,cls="")=>`<div class="history-metric"><span>${esc(label)}</span><b class="${cls}">${esc(String(value??"—"))}</b></div>`;
 async function loadHistoryPage(kind, page = 1) {
