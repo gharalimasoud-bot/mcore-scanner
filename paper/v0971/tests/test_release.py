@@ -190,3 +190,25 @@ def test_stream_keeps_latest_quote_and_invalidates_on_disconnect():
         await frames.aclose()
 
     asyncio.run(execute())
+
+
+def test_incremental_candle_update_reports_receipt_of_new_close(fresh):
+    from app.market.candle_cache import update_candle_cache
+
+    stamp = fresh // 60_000 * 60_000
+    with database.get_db() as db:
+        db.execute(
+            "INSERT INTO candles VALUES('X', '1m', ?, 100, 103, 99, 101, 2, 2, 1)",
+            (stamp - 60_000,),
+        )
+
+    class Exchange:
+        async def klines(self, symbol, **kwargs):
+            assert symbol == "X"
+            return [[stamp, 101, 104, 100, 102, 2, stamp + 59_999, 2, 1],
+                    [stamp + 60_000, 102, 105, 101, 103, 2, stamp + 119_999, 2, 1]]
+
+    result = asyncio.run(update_candle_cache("X", "1m", api=Exchange(), server_time=stamp + 60_000))
+    assert result["last_timestamp"] == stamp
+    assert result["inserted"] == 1
+    assert fresh <= result["latest_receipt_ms"] <= time.time_ns() // 1_000_000

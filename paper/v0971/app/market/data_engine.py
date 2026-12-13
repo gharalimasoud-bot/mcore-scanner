@@ -417,9 +417,12 @@ class DataEngine:
             receipts = {key: receipt for key, receipt in self.minute_receipts.items()
                         if key[0] not in blocked and key[1] + INTERVAL_MS["1m"] <= server_time}
             decisions = dict.fromkeys(receipts)
-            await asyncio.to_thread(process_new_1m_candles, (), server_time,
-                                    blocked_symbols=blocked, decision_times=decisions)
-            committed_ms = time.time_ns() // 1_000_000
+            def process_and_time_commit():
+                process_new_1m_candles((), server_time, blocked_symbols=blocked,
+                                       decision_times=decisions)
+                return time.time_ns() // 1_000_000
+
+            committed_ms = await asyncio.to_thread(process_and_time_commit)
             for (symbol, stamp), decision_ms in decisions.items():
                 if decision_ms is None:
                     continue

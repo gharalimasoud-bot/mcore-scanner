@@ -92,6 +92,7 @@ async def update_candle_cache(
                     limit=min(initial_limit + 2, 1000),
                     end_time=server_time,
                 )
+                received_ms = time.time_ns() // 1_000_000
 
                 pages = 1
 
@@ -105,7 +106,7 @@ async def update_candle_cache(
                 closed = closed[-initial_limit:]
 
                 total_received += len(closed)
-                latest_receipt_ms = time.time_ns() // 1_000_000
+                latest_receipt_ms = received_ms
                 total_inserted += await asyncio.to_thread(save_candles, symbol, interval, closed)
 
             else:
@@ -123,6 +124,7 @@ async def update_candle_cache(
                         start_time=cursor,
                         end_time=server_time,
                     )
+                    received_ms = time.time_ns() // 1_000_000
 
                     pages += 1
 
@@ -142,7 +144,7 @@ async def update_candle_cache(
                         break
 
                     total_received += len(closed)
-                    latest_receipt_ms = time.time_ns() // 1_000_000
+                    latest_receipt_ms = received_ms
                     total_inserted += await asyncio.to_thread(save_candles, symbol, interval, closed)
 
                     last_closed_timestamp = max(
@@ -176,6 +178,7 @@ async def update_candle_cache(
                     start_time=cursor,
                     end_time=server_time,
                 )
+                received_ms = time.time_ns() // 1_000_000
 
                 pages += 1
 
@@ -195,9 +198,8 @@ async def update_candle_cache(
                     break
 
                 total_received += len(closed)
-                total_inserted += save_candles(
-                    symbol, interval, closed
-                )
+                latest_receipt_ms = received_ms
+                total_inserted += await asyncio.to_thread(save_candles, symbol, interval, closed)
 
                 last_closed_timestamp = max(
                     c.timestamp for c in closed
