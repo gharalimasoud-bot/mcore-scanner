@@ -14,7 +14,7 @@ from app.market.data_engine import DataEngine
 from app.market.candle_repository import load_closed_candles
 from app.signals.evaluation_repository import init_evaluation_table, get_recent_evaluations
 from app.trading.v093_service import (
-    init_v093_schema, list_v093_setups, list_v093_setup_history, list_v093_trades,
+    HARD_LOSS_MARGIN_FRACTION, STRATEGY_REVISION, init_v093_schema, list_v093_setups, list_v093_setup_history, list_v093_trades,
     close_v093_trade, list_equity_snapshots, record_equity_snapshot, btc_snapshot,
     BASE_STRATEGY_REVISION, STRATEGY_REVISION, SIGNAL_MIN_OB_SCORE,
     SIGNAL_MIN_DIRECTION_SCORE, SIGNAL_MIN_TOTAL_SCORE,
@@ -84,8 +84,18 @@ def health():
 def engine_status():
     engine, task = ENGINE_RUNTIME["engine"], ENGINE_RUNTIME["task"]
     ws = engine.ws_client if engine else None
+    now_ms = int(time.time() * 1000)
     return {"running": bool(task and not task.done() and engine and engine.running),
             "paper_only": True,
+            "strategy_revision": STRATEGY_REVISION,
+            "execution_rules": {
+                "entry": "closed_5m_bos_then_closed_1m_inside_ob_then_live_edge_cross",
+                "hard_loss_margin_fraction": HARD_LOSS_MARGIN_FRACTION,
+                "hard_loss_quote": "bid_for_long_ask_for_short",
+            },
+            "fresh_book_symbols": sum(
+                0 <= now_ms - stamp <= 30_000 for stamp in engine.book_event_times.values()
+            ) if engine else 0,
             "price_flush_ms": engine.price_flush_ms if engine else None,
             "contracts": len(engine.contracts) if engine else 0,
             "websocket_connected": bool(ws and ws.connected),

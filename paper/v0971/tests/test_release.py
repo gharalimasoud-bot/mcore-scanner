@@ -9,7 +9,7 @@ from app.core import database
 from app.main import v093_overview, v093_equity_history
 from app.market.data_engine import DataEngine
 from app.signals.evaluation_repository import init_evaluation_table
-from app.strategy.ob_hybrid import Candle, Swing, Trade, TARGET_RR, calculate_cycle_stop, confirmation_body_percent
+from app.strategy.ob_hybrid import Candle, Swing, Trade, TARGET_RR, calculate_cycle_stop
 from app.trading import cyclic_exits, v093_service as strategy
 from app.trading.paper_risk import FEE_RATE, slot_allocation
 
@@ -34,15 +34,9 @@ def test_fresh_account_and_hourly_marker(fresh):
     history = v093_equity_history()
     assert [point["timestamp_ms"] for point in history["snapshots"]] == [hour, hour + 3_600_000]
     assert [row["strategy_revision"] for row in history["activations"]] == [
-        "v0.971", "v0.971-direction60-ob60-cyclic-exits",
+        "v0.971", strategy.STRATEGY_REVISION,
     ]
     assert overview["setup_score_minimums"] == {"raw_ob": 60, "direction": 60, "combined": 100}
-
-
-def test_original_candle_entry_thresholds():
-    candle = Candle(0, 98, 103, 97, 102, 1)
-    assert confirmation_body_percent(candle, "LONG", 100) == 50
-    assert strategy.retest_body_fraction("LONG", candle, 100) == 0.5
 
 
 @pytest.mark.parametrize("raw_ob,direction,reason", [
@@ -69,7 +63,7 @@ def test_score_boundaries_at_admission_and_entry(fresh, monkeypatch, raw_ob, dir
     assert strategy.process_new_5m_bos(["X"], close) == int(reason is None)
     with database.get_db() as db:
         setup = dict(db.execute("SELECT * FROM ob_setups").fetchone())
-        assert setup["status"] == ("WAITING_5M_CONFIRMATION" if reason is None else "REJECTED_SCORE")
+        assert setup["status"] == ("WAITING_1M_RETEST" if reason is None else "REJECTED_SCORE")
         # Model a legacy setup already waiting for the activation check.
         db.execute("UPDATE ob_setups SET status='WAITING_1M_RETEST'")
         db.execute("DELETE FROM trading_meta WHERE key=?", (f"activated_at_ms:{strategy.STRATEGY_REVISION}",))
@@ -88,7 +82,7 @@ def test_score_boundaries_at_admission_and_entry(fresh, monkeypatch, raw_ob, dir
         setup = dict(db.execute("SELECT * FROM ob_setups").fetchone())
         assert setup["status"] == "WAITING_1M_RETEST"
         setup["touch_count"] = 2
-        assert strategy._activate_setup(setup, Candle(close, 98, 103, 97, 102, 1)) == (reason is None)
+        assert strategy._activate_setup(setup, close + 60_000) == (reason is None)
         if reason is None:
             assert db.execute("SELECT entry_ob_score FROM v093_trades").fetchone()[0] == 40
         else:
@@ -243,11 +237,10 @@ def test_persisted_admission_fees_tp1_release_and_reserved_margin(fresh):
                    score,score_json,created_at_ms,bos_swing_price,status,direction_score)
                    VALUES('setup','X','LONG',101,98,100,60,'{}',?,105,'WAITING_1M_RETEST',60)""",
                    (fresh - 300_000,))
-    candle = Candle(fresh - 60_000, 98, 103, 97, 102, 1)
     with strategy.get_db() as db:
         db.execute("BEGIN IMMEDIATE")
         setup = dict(db.execute("SELECT * FROM ob_setups WHERE ob_id='setup'").fetchone())
-        assert strategy._activate_setup(setup, candle)
+        assert strategy._activate_setup(setup, fresh)
     row = strategy.list_v093_trades()[0]
     assert row["margin_usd"] == 50
     assert row["entry_fee"] == pytest.approx(0.40)
@@ -269,7 +262,7 @@ def test_persisted_admission_fees_tp1_release_and_reserved_margin(fresh):
                        opened_at_ms,capacity_released)
                        VALUES(?,?,?,'SHORT',100,50,10,5,1,?,'ACTIVE',?,1)""",
                        (f"old{index}", f"old{index}", f"symbol{index}", json.dumps([]), fresh))
-        assert not strategy._activate_setup(dict(setup, symbol="NEW"), candle)
+        assert not strategy._activate_setup(dict(setup, symbol="NEW"), fresh)
     trade = next(t for t in strategy.list_v093_trades() if t["trade_id"] == row["trade_id"])
     assert trade["capacity_released"] == 1
     assert trade["exit_fees"] == pytest.approx(tp1 * 2.5 * FEE_RATE)
@@ -426,3 +419,127 @@ def test_gap_repair_leaves_the_newest_closed_minute_for_live_runner(fresh, monke
             await engine.close()
 
     asyncio.run(execute())
+
+
+def _waiting_setup(bos, direction):
+    edge = 100 if direction == "LONG" else 98
+    with database.get_db() as db:
+        db.execute("""INSERT INTO ob_setups(ob_id,symbol,direction,ob_high,ob_low,entry,
+                   score,score_json,created_at_ms,expires_at_ms,bos_swing_price,status,
+                   five_min_confirmed_at_ms,direction_score,touch_count)
+                   VALUES('setup','X',?,100,98,?,60,'{}',?,?,105,'WAITING_1M_RETEST',?,60,0)""",
+                   (direction, edge, bos, bos + strategy.SETUP_TTL_MS, bos))
+    strategy._save_cursor("X", "1m", bos - 120_000)
+    return edge
+
+
+def _minute(open_time, close):
+    with database.get_db() as db:
+        db.execute("INSERT INTO candles VALUES('X','1m',?,99,103,95,?,1,1,1)", (open_time, close))
+    strategy.process_new_1m_candles(["X"], open_time + 60_000)
+
+
+def _tick(before, after, previous, current, now=None):
+    strategy.process_entry_ticks([("X", (before, previous, previous),
+                                  (after, current, current))], now_ms=current if now is None else now)
+
+
+@pytest.mark.parametrize("direction,sign", [("LONG", 1), ("SHORT", -1)])
+def test_live_entry_sequence_exact_edges_and_restart(fresh, direction, sign):
+    bos = fresh // 300_000 * 300_000
+    edge = _waiting_setup(bos, direction)
+    _minute(bos - 60_000, edge)
+    assert strategy.list_v093_setups()[0]["retest_confirmed_at_ms"] is None
+    _tick(edge - sign, edge, bos + 1, bos + 2)
+    assert not strategy.list_v093_trades()
+    _minute(bos, edge)
+    armed = bos + 60_000
+    assert strategy.list_v093_setups()[0]["retest_confirmed_at_ms"] == armed
+    _tick(edge - sign, edge, armed - 2, armed - 1)
+    _tick(edge - sign, edge, armed - 1, armed + 1)
+    _tick(edge, edge + sign, armed + 1, armed + 2)
+    _tick(edge - sign, edge, armed + 1, armed + 2, armed + 32_000)
+    assert not strategy.list_v093_trades()
+    strategy.init_v093_schema()
+    _tick(edge - sign, edge, armed + 3, armed + 4)
+    _tick(edge - sign, edge + sign, armed + 3, armed + 4)
+    trade, = strategy.list_v093_trades()
+    assert trade["entry_price"] == edge
+    assert trade["opened_at_ms"] == armed + 4
+    assert trade["margin_usd"] == 50
+
+
+@pytest.mark.parametrize("direction,bad_close", [("LONG", 97), ("SHORT", 101)])
+def test_invalidation_after_inside_close(fresh, direction, bad_close):
+    bos = fresh // 300_000 * 300_000
+    edge = _waiting_setup(bos, direction)
+    _minute(bos - 60_000, edge)
+    _minute(bos, 99)
+    _minute(bos + 60_000, bad_close)
+    sign = 1 if direction == "LONG" else -1
+    _tick(edge - sign, edge, bos + 120_001, bos + 120_002)
+    assert not strategy.list_v093_trades()
+    assert strategy.list_v093_setup_history()[0]["status"] == "INVALIDATED"
+
+
+@pytest.mark.parametrize("direction,sign", [("LONG", 1), ("SHORT", -1)])
+def test_hard_loss_executable_book_with_partials_and_fees(fresh, direction, sign):
+    edge = _waiting_setup(fresh - 120_000, direction)
+    with strategy.get_db() as db:
+        db.execute("BEGIN IMMEDIATE")
+        setup = dict(db.execute("SELECT * FROM ob_setups").fetchone())
+        assert strategy._activate_setup(setup, fresh)
+        trade = strategy._load_trade(db.execute("SELECT trade_id FROM v093_trades").fetchone()[0])
+        partial_price = edge + sign
+        trade._close_fraction(0.5, partial_price)
+        strategy._save_trade(trade, fresh + 1, [])
+    remaining = trade.remaining_quantity
+    limit_price = (sign * edge + (-12.5 - trade.realized_pnl) / remaining) / (sign - FEE_RATE)
+
+    def book(price, t, now=None):
+        bid, ask = (price, price + 1) if sign == 1 else (price - 1, price)
+        strategy.process_hard_loss_quotes({"X": (bid, ask, t, t)}, now_ms=t if now is None else now)
+
+    book(limit_price - sign, fresh + 2, fresh + 40_000)
+    book(limit_price + sign * 0.0001, fresh + 3)
+    assert strategy.list_v093_trades()[0]["status"] == "ACTIVE"
+    fill = limit_price - sign * 0.0001
+    book(fill, fresh + 4)
+    strategy.init_v093_schema()
+    book(fill, fresh + 4)
+    row = strategy.list_v093_trades()[0]
+    assert row["status"] == "STOPPED OUT"
+    assert row["net_realized_pnl"] == pytest.approx(trade.realized_pnl + remaining * ((fill - edge) * sign - fill * FEE_RATE))
+    assert row["net_realized_pnl"] < -12.5
+    with database.get_db() as db:
+        assert tuple(db.execute("SELECT event_type,price FROM v093_trade_events").fetchone()) == (
+            "HARD_LOSS_25_PERCENT_MARGIN", fill)
+        assert db.execute("SELECT count(*) FROM v093_trade_events").fetchone()[0] == 1
+
+
+def test_reset_cutoff_skips_historical_bos_and_advances_cursor(fresh, monkeypatch):
+    end = fresh // 300_000 * 300_000
+    strategy._save_cursor("X", "5m", end - 600_000)
+    with database.get_db() as db:
+        db.execute("INSERT INTO trading_meta VALUES('paper_live_since_ms',?)", (str(end),))
+        db.execute("INSERT INTO candles VALUES('X','5m',?,98,103,97,102,1,1,1)", (end - 300_000,))
+    monkeypatch.setattr(strategy, "build_hybrid_ob", lambda *args, **kwargs: pytest.fail("historical BOS replayed"))
+    assert not strategy.process_new_5m_bos(["X"], end)
+    assert strategy._runtime_cursor("X", "5m") == end - 300_000
+
+
+@pytest.mark.parametrize("expire", [False, True])
+def test_tick_cannot_activate_fourth_touch_or_expired_setup(fresh, expire):
+    bos = fresh // 300_000 * 300_000
+    edge = _waiting_setup(bos, "LONG")
+    _minute(bos - 60_000, edge)
+    _minute(bos, 99)
+    current = bos + 300_000
+    strategy._save_cursor("X", "1m", current - 60_000)
+    with database.get_db() as db:
+        db.execute("UPDATE ob_setups SET touch_count=3,last_touch_at_ms=?,expires_at_ms=?",
+                   (bos + 60_000, current + 2 if expire else bos + strategy.SETUP_TTL_MS))
+    _tick(edge - 1, edge, current + 1, current + 2)
+    assert not strategy.list_v093_trades()
+    strategy.expire_unactivated_setups(current + 2)
+    assert strategy.list_v093_setup_history()[0]["status"] == ("EXPIRED" if expire else "INVALIDATED")

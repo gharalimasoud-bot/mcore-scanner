@@ -127,9 +127,15 @@ class DataEngine:
         self.live_prices = LivePrices()
         self.pending_prices = {}
         self.pending_books = {}
+        self.book_event_times = {}
         self.pending_klines = {}
         self.flush_task = None
         self.price_flush_ms = None
+
+    def _on_ws_connection(self, connected):
+        self.live_prices.set_connected(connected)
+        if not connected:
+            self.book_event_times.clear()
 
     async def _on_ws_message(self, payload):
         topic = payload.get("topic")
@@ -137,12 +143,28 @@ class DataEngine:
         now_ms = (self.ws_client.last_message_ms if self.ws_client else None) or time.time_ns() // 1_000_000
         items = data if isinstance(data, list) else ([data] if isinstance(data, dict) else [])
         if topic == "wholeBookTicker":
+            from app.trading.v093_service import fresh_quote, process_hard_loss_quotes
+
+            books = {}
             for item in items:
-                symbol = item.get("s")
-                if symbol:
-                    self.pending_books[symbol] = (symbol, float(item.get("b") or 0), float(item.get("a") or 0), now_ms)
+                try:
+                    symbol = item.get("s")
+                    bid, ask = float(item.get("b") or 0), float(item.get("a") or 0)
+                    event_ms = int(item.get("E") or payload.get("sendTime") or now_ms)
+                except (AttributeError, TypeError, ValueError):
+                    continue
+                if (not isinstance(symbol, str) or not isfinite(bid) or not isfinite(ask)
+                        or not 0 < bid <= ask or not fresh_quote(event_ms, now_ms, now_ms)
+                        or event_ms < self.book_event_times.get(symbol, 0)):
+                    continue
+                self.book_event_times[symbol] = event_ms
+                self.pending_books[symbol] = (symbol, bid, ask, now_ms)
+                books[symbol] = (bid, ask, event_ms, now_ms)
+            if books:
+                await asyncio.to_thread(process_hard_loss_quotes, books)
         elif topic == "wholeRealTime":
             quotes = {}
+            ticks = []
             for item in items:
                 try:
                     symbol = item.get("s")
@@ -156,11 +178,14 @@ class DataEngine:
                 if old and event_ms is not None and old[1] is not None and event_ms < old[1]:
                     continue
                 quotes[symbol] = (price, event_ms, now_ms)
+                if old and old[0] != price:
+                    ticks.append((symbol, old, quotes[symbol]))
                 self.pending_prices[symbol] = (symbol, price, event_ms or now_ms, now_ms, now_ms)
             self.live_prices.update(quotes)
             if quotes:
-                from app.trading.v093_service import process_fallback_quotes
+                from app.trading.v093_service import process_entry_ticks, process_fallback_quotes
                 await asyncio.to_thread(process_fallback_quotes, quotes)
+                await asyncio.to_thread(process_entry_ticks, ticks)
         elif isinstance(topic, str) and (topic == "kline" or topic.startswith("kline_")):
             interval = (payload.get("params") or {}).get("klineType") or topic.removeprefix("kline_")
             for item in items:
@@ -724,7 +749,7 @@ class DataEngine:
         ):
             await self.fetch_market(server_time)
             if self.ws_task is None or self.ws_task.done():
-                self.ws_client = ToobitMarketWebSocket(lambda: [x["symbol"] for x in self.contracts], self._on_ws_message, self.live_prices.set_connected)
+                self.ws_client = ToobitMarketWebSocket(lambda: [x["symbol"] for x in self.contracts], self._on_ws_message, self._on_ws_connection)
                 self.ws_task = asyncio.create_task(self.ws_client.run_forever())
 
         await self.prepare_live_rollover(server_time)

@@ -52,7 +52,7 @@ def get_db():
 from app.trading import cyclic_exits
 from app.strategy.ob_hybrid import (
     Candle, OrderBlock, Trade, Swing, build_hybrid_ob, atr, confirmed_pivots,
-    confirmation_body_percent, ob_invalidated, calculate_cycle_stop,
+    ob_invalidated, calculate_cycle_stop,
     LEVERAGE, MAX_STOP_DISTANCE_ATR, calculate_initial_stop,
 )
 
@@ -63,7 +63,9 @@ from app.trading.paper_risk import (
 MAX_OPEN_TRADES = 10
 SETUP_TTL_MS = 60 * 60 * 1000
 BASE_STRATEGY_REVISION = "v0.971"
-STRATEGY_REVISION = "v0.971-direction60-ob60-cyclic-exits"
+STRATEGY_REVISION = "v0.971-bos-retest-live-entry-hard-loss"
+HARD_LOSS_MARGIN_FRACTION = 0.25
+QUOTE_MAX_AGE_MS = 30_000
 SIGNAL_MIN_OB_SCORE = 60.0
 SIGNAL_MIN_TOTAL_SCORE = 100.0
 SIGNAL_MIN_DIRECTION_SCORE = 60.0
@@ -126,6 +128,7 @@ def init_v093_schema() -> None:
             was_inside_ob INTEGER NOT NULL DEFAULT 0,
             last_5m_processed_ms INTEGER,
             five_min_confirmed_at_ms INTEGER,
+            retest_confirmed_at_ms INTEGER,
             entry_activated_at_ms INTEGER,
             initial_stop REAL,
             stop_pending_since_ms INTEGER,
@@ -195,6 +198,8 @@ def init_v093_schema() -> None:
             if name not in trade_columns:
                 db.execute(f"ALTER TABLE v093_trades ADD COLUMN {name} {declaration}")
         columns = {r["name"] for r in db.execute("PRAGMA table_info(ob_setups)").fetchall()}
+        if "retest_confirmed_at_ms" not in columns:
+            db.execute("ALTER TABLE ob_setups ADD COLUMN retest_confirmed_at_ms INTEGER")
         if "expires_at_ms" not in columns:
             db.execute("ALTER TABLE ob_setups ADD COLUMN expires_at_ms INTEGER")
         if "direction_score" not in columns:
@@ -398,6 +403,9 @@ def _process_new_5m_bos_impl(symbols: Iterable[str], server_time: int) -> int:
             _save_cursor(symbol, "5m", ts)
             cursors[symbol] = ts
 
+    with get_db() as db:
+        cutoff = db.execute("SELECT value FROM trading_meta WHERE key='paper_live_since_ms'").fetchone()
+    live_since = int(cutoff[0]) if cutoff else 0
     created = 0
     for symbol in symbols:
         cursor = cursors.get(symbol)
@@ -412,6 +420,10 @@ def _process_new_5m_bos_impl(symbols: Iterable[str], server_time: int) -> int:
             if candle.timestamp != expected:
                 break
             close_time = candle.timestamp + duration_5m
+            _save_cursor(symbol, "5m", candle.timestamp)
+            expected += duration_5m
+            if close_time <= live_since:
+                continue
             m5_prefix = [c for c in candles_5m if c.timestamp <= candle.timestamp]
             expected_15m_timestamp = (
                 (close_time // duration_15m) * duration_15m
@@ -424,8 +436,6 @@ def _process_new_5m_bos_impl(symbols: Iterable[str], server_time: int) -> int:
                 symbol, candles_5m=m5_prefix,
                 candles_15m=m15_prefix, candles_1h=h1_prefix,
             )
-            _save_cursor(symbol, "5m", candle.timestamp)
-            expected += duration_5m
             if ob is None:
                 continue
             direction_source_timestamp = (
@@ -451,7 +461,7 @@ def _process_new_5m_bos_impl(symbols: Iterable[str], server_time: int) -> int:
                 ob.score, direction_score
             )
             setup_status = (
-                "WAITING_5M_CONFIRMATION" if score_qualified else "REJECTED_SCORE"
+                "WAITING_1M_RETEST" if score_qualified else "REJECTED_SCORE"
             )
             with get_db() as db:
                 existing = db.execute(
@@ -462,12 +472,12 @@ def _process_new_5m_bos_impl(symbols: Iterable[str], server_time: int) -> int:
                 db.execute(
                     """INSERT INTO ob_setups(
                         ob_id,symbol,direction,ob_high,ob_low,entry,score,score_json,
-                        created_at_ms,expires_at_ms,bos_swing_price,status,leverage,last_5m_processed_ms,direction_score,direction_score_json)
-                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        created_at_ms,expires_at_ms,bos_swing_price,status,leverage,last_5m_processed_ms,five_min_confirmed_at_ms,direction_score,direction_score_json)
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (ob.ob_id, ob.symbol, ob.direction, ob.high, ob.low, ob.entry,
                      ob.score, json.dumps(ob.score_parts), ob.created_at,
                      ob.created_at + SETUP_TTL_MS, ob.bos_swing_price,
-                     setup_status, LEVERAGE, candle.timestamp, direction_score, json.dumps(direction_score_breakdown)),
+                     setup_status, LEVERAGE, candle.timestamp, close_time, direction_score, json.dumps(direction_score_breakdown)),
                 )
             if not score_qualified:
                 _record_setup_event(
@@ -495,10 +505,10 @@ def _process_new_5m_bos_impl(symbols: Iterable[str], server_time: int) -> int:
                            )
                            OR EXISTS (
                                SELECT 1 FROM ob_setups
-                               WHERE symbol=? AND status='WAITING_1M_RETEST'
+                               WHERE symbol=? AND status='WAITING_1M_RETEST' AND ob_id<>?
                            )
                            LIMIT 1""",
-                        (symbol, symbol),
+                        (symbol, symbol, ob.ob_id),
                     ).fetchone()
 
                 if has_1m_consumer:
@@ -507,13 +517,7 @@ def _process_new_5m_bos_impl(symbols: Iterable[str], server_time: int) -> int:
                         symbol,
                     )
                 else:
-                    lower_1m = _candles(symbol, "1m", server_time, 1)
-                    if lower_1m:
-                        _save_cursor(symbol, "1m", lower_1m[-1].timestamp)
-                    else:
-                        _save_cursor(
-                            symbol, "1m", max(0, ob.created_at - 60_000)
-                        )
+                    _save_cursor(symbol, "1m", close_time - 60_000)
             _record_setup_event(
                 ob.ob_id, "OB_CREATED", ob.created_at,
                 {"primary_timeframe": "5m", "score": ob.score,
@@ -564,7 +568,6 @@ def _process_new_5m_candles_impl(
     blocked_symbols: Iterable[str] | None = None,
 ) -> int:
     expire_unactivated_setups(server_time)
-    confirmed = 0
     statuses = ("WAITING_5M_CONFIRMATION", "WAITING_1M_RETEST")
     all_setups = _load_waiting_setups(statuses)
     blocked = set(blocked_symbols or ())
@@ -600,24 +603,11 @@ def _process_new_5m_candles_impl(
                     )
                 setup["last_5m_processed_ms"] = c.timestamp
 
-                if setup["status"] == "WAITING_5M_CONFIRMATION":
-                    boundary = setup["ob_high"] if setup["direction"] == "LONG" else setup["ob_low"]
-                    percent = confirmation_body_percent(c, setup["direction"], boundary)
-                    if percent > 50.0:
-                        with get_db() as db:
-                            confirmation_close_ms = c.timestamp + 300_000
-                            db.execute("UPDATE ob_setups SET status='WAITING_1M_RETEST', five_min_confirmed_at_ms=? WHERE ob_id=?",
-                                       (confirmation_close_ms, setup["ob_id"]))
-                        setup["status"] = "WAITING_1M_RETEST"
-                        setup["five_min_confirmed_at_ms"] = confirmation_close_ms
-                        _record_setup_event(setup["ob_id"], "5M_CONFIRMED", confirmation_close_ms,
-                                            {"body_outside_percent": percent})
-                        confirmed += 1
             if stopped_on_gap:
                 break
             if len(batch) < 500:
                 break
-    return confirmed
+    return 0
 
 
 def _ob_from_row(row: dict) -> OrderBlock:
@@ -679,19 +669,7 @@ def _candles_since(symbol: str, start_timestamp: int, end_timestamp: int, limit:
     return [Candle(r["timestamp"],r["open"],r["high"],r["low"],r["close"],r["volume"]) for r in rows]
 
 
-def retest_body_fraction(direction: str, candle: Candle, entry: float) -> float:
-    """Fraction of the 1m candle body on the qualifying side of fixed entry."""
-    body = abs(candle.close - candle.open)
-    if body <= 0:
-        return 0.0
-    body_low, body_high = min(candle.open, candle.close), max(candle.open, candle.close)
-    if direction == "LONG":
-        return max(0.0, body_high - max(float(entry), body_low)) / body
-    return max(0.0, min(float(entry), body_high) - body_low) / body
-
-
-def _activate_setup(setup: dict, candle: Candle) -> bool:
-    activation_at_ms = candle.timestamp + 60_000
+def _activate_setup(setup: dict, activation_at_ms: int) -> bool:
     score_qualified, score_rejection_reason = signal_score_gate(
         setup.get("score"), setup.get("direction_score")
     )
@@ -709,8 +687,6 @@ def _activate_setup(setup: dict, candle: Candle) -> bool:
              "required_ob_score": SIGNAL_MIN_OB_SCORE},
         )
         setup["_rejected"] = True
-        return False
-    if retest_body_fraction(setup["direction"], candle, float(setup["entry"])) < 0.5:
         return False
     entry_ob_score = max(
         0.0,
@@ -735,7 +711,7 @@ def _activate_setup(setup: dict, candle: Candle) -> bool:
     trade_id = uuid.uuid4().hex
     trade = Trade(trade_id, setup["symbol"], setup["direction"], setup["entry"], margin, LEVERAGE)
     trade.stop_pending_since = activation_at_ms
-    candles_1m = _candles_since(setup["symbol"], setup["created_at_ms"], candle.timestamp)
+    candles_1m = _candles_since(setup["symbol"], setup["created_at_ms"], (activation_at_ms // 60_000 - 1) * 60_000)
     # Use a 1m swing confirmed at/before entry, formed after the OB break.
     pivots = [p for p in confirmed_pivots(candles_1m, "1m")
               if p.pivot_timestamp > setup["created_at_ms"] and p.confirmed_timestamp <= activation_at_ms]
@@ -862,6 +838,109 @@ def process_fallback_quotes(quotes):
                 _save_trade(trade, timestamp, events)
 
 
+def _record_retest_touch(setup: dict, minute_open: int, timestamp: int) -> bool:
+    touch_count = int(setup["touch_count"])
+    last_touch = setup["last_touch_at_ms"]
+    bucket_open = minute_open // 300_000 * 300_000
+    if touch_count and (last_touch is None or last_touch >= bucket_open):
+        return True
+    touch_count += 1
+    quality = max(0.0, float(setup["score"]) - (touch_count - 1) * 20.0)
+    with get_db() as db:
+        db.execute("""UPDATE ob_setups SET touch_count=?,last_touch_at_ms=?,was_inside_ob=1
+                      WHERE ob_id=?""", (touch_count, timestamp, setup["ob_id"]))
+    setup.update(touch_count=touch_count, last_touch_at_ms=timestamp)
+    _record_setup_event(setup["ob_id"], "OB_RETEST", timestamp,
+                        {"touch_count": touch_count, "quality_score": quality})
+    if touch_count < 4:
+        return True
+    _set_setup_status(setup["ob_id"], "INVALIDATED")
+    _record_setup_event(setup["ob_id"], "OB_QUALITY_REJECTED", timestamp,
+                        {"quality_score": quality})
+    return False
+
+
+def fresh_quote(event_ms: int, received_ms: int, now_ms: int) -> bool:
+    return 0 <= now_ms - received_ms <= QUOTE_MAX_AGE_MS and 0 <= received_ms - event_ms <= QUOTE_MAX_AGE_MS
+
+
+def process_entry_ticks(ticks, now_ms: int | None = None) -> None:
+    if not ticks:
+        return
+    symbols = json.dumps(list({symbol for symbol, _, _ in ticks}))
+    query = """SELECT * FROM ob_setups WHERE status='WAITING_1M_RETEST'
+        AND retest_confirmed_at_ms IS NOT NULL AND symbol IN (SELECT value FROM json_each(?))"""
+    with get_db() as db:
+        if not db.execute(query + " LIMIT 1", (symbols,)).fetchone():
+            return
+        db.execute("BEGIN IMMEDIATE")
+        rows = db.execute(query + " ORDER BY created_at_ms, ob_id", (symbols,)).fetchall()
+        setups = {}
+        for row in rows:
+            setups.setdefault(row["symbol"], []).append(dict(row))
+        now_ms = now_ms if now_ms is not None else time.time_ns() // 1_000_000
+        for symbol, previous, current in ticks:
+            if not previous:
+                continue
+            before, previous_event, previous_received = previous
+            price, event, received = current
+            if previous_event is None or event is None or event < previous_event:
+                continue
+            if not fresh_quote(event, received, now_ms) or not fresh_quote(previous_event, previous_received, now_ms):
+                continue
+            interval_open = event // 60_000 * 60_000
+            cursor = _runtime_cursor(symbol, "1m")
+            if cursor is None or cursor != interval_open - 60_000:
+                continue
+            for setup in list(setups.get(symbol, ())):
+                armed = setup["retest_confirmed_at_ms"]
+                if not (armed <= previous_event <= event < setup["expires_at_ms"]):
+                    continue
+                edge = setup["entry"]
+                crossed = before < edge <= price if setup["direction"] == "LONG" else before > edge >= price
+                if not crossed:
+                    continue
+                if (not _record_retest_touch(setup, interval_open, event)
+                        or _activate_setup(setup, event) or setup.get("_rejected")):
+                    setups[symbol].remove(setup)
+
+
+def process_hard_loss_quotes(books, now_ms: int | None = None) -> None:
+    if not books:
+        return
+    symbols = json.dumps(list(books))
+    query = """SELECT trade_id,symbol,direction,opened_at_ms,margin_usd FROM v093_trades
+        WHERE status='ACTIVE' AND symbol IN (SELECT value FROM json_each(?))"""
+    with get_db() as db:
+        if not db.execute(query + " LIMIT 1", (symbols,)).fetchone():
+            return
+        db.execute("BEGIN IMMEDIATE")
+        rows = db.execute(query, (symbols,)).fetchall()
+        now_ms = now_ms if now_ms is not None else time.time_ns() // 1_000_000
+        for row in rows:
+            bid, ask, event, received = books[row["symbol"]]
+            if (event < row["opened_at_ms"] or not fresh_quote(event, received, now_ms)
+                    or not (isfinite(bid) and isfinite(ask) and 0 < bid <= ask)):
+                continue
+            cursor = _runtime_cursor(row["symbol"], "1m")
+            if cursor is not None and event < cursor + 60_000:
+                continue
+            trade = _load_trade(row["trade_id"])
+            price = bid if trade.direction == "LONG" else ask
+            sign = 1 if trade.direction == "LONG" else -1
+            quantity = trade.remaining_quantity
+            limit = -HARD_LOSS_MARGIN_FRACTION * row["margin_usd"]
+            # Stored realized PNL already includes entry and all paid exit fees.
+            exit_pnl = (price - trade.entry) * sign * quantity - price * quantity * FEE_RATE
+            if trade.realized_pnl + exit_pnl > limit:
+                continue
+            pnl = trade._close_fraction(1.0, price)
+            trade.status = "STOPPED OUT"
+            _save_trade(trade, event, [{"type": "HARD_LOSS_25_PERCENT_MARGIN", "timestamp": event,
+                                        "price": price, "pnl": pnl, "net_pnl": trade.realized_pnl,
+                                        "threshold_pnl": limit}])
+
+
 def _process_new_1m_candles_impl(
     symbols: Iterable[str], server_time: int,
     blocked_symbols: Iterable[str] | None = None,
@@ -892,15 +971,6 @@ def _process_new_1m_candles_impl(
             batch = [Candle(c.timestamp, c.open, c.high, c.low, c.close, c.volume) for c in raw_batch]
             if not batch:
                 break
-            # Include the preceding candles for ATR/pivot context, but process
-            # only this chronological fresh batch.
-            with get_db() as db:
-                prior_rows = db.execute("""SELECT timestamp,open,high,low,close,volume FROM candles
-                    WHERE symbol=? AND interval='1m' AND timestamp<=? ORDER BY timestamp DESC LIMIT 30""",
-                    (symbol, cursor)).fetchall()
-            prior_rows.reverse()
-            context = [Candle(r["timestamp"],r["open"],r["high"],r["low"],r["close"],r["volume"]) for r in prior_rows]
-            analysis_candles = context + batch
             stopped_on_gap = False
             for candle in batch:
                 if candle.timestamp != cursor + 60_000:
@@ -908,7 +978,8 @@ def _process_new_1m_candles_impl(
                     break
                 candle_close_ms = candle.timestamp + 60_000
                 for setup in list(setups):
-                    if candle.timestamp < int(setup["five_min_confirmed_at_ms"] or 0):
+                    bos_close = setup["five_min_confirmed_at_ms"]
+                    if bos_close is None or candle.timestamp < bos_close:
                         continue
                     ob = _ob_from_row(setup)
                     if ob_invalidated(ob, candle):
@@ -917,32 +988,18 @@ def _process_new_1m_candles_impl(
                                             {"close": candle.close})
                         setups.remove(setup)
                         continue
-                    if candle.high >= setup["entry"] and candle.low <= setup["entry"]:
-                        touch_count = int(setup.get("touch_count") or 0)
-                        last_touch = setup.get("last_touch_at_ms")
-                        current_5m_open = (candle.timestamp // 300_000) * 300_000
-                        is_new_visit = touch_count == 0 or (last_touch is not None and int(last_touch) < current_5m_open)
-                        if is_new_visit:
-                            touch_count += 1
-                            quality = max(0.0, float(setup["score"]) - max(0, touch_count - 1) * 20.0)
-                            with get_db() as db:
-                                db.execute("UPDATE ob_setups SET touch_count=?,last_touch_at_ms=?,was_inside_ob=1 WHERE ob_id=?",
-                                           (touch_count, candle_close_ms, setup["ob_id"]))
-                            setup["touch_count"] = touch_count
-                            setup["last_touch_at_ms"] = candle_close_ms
-                            _record_setup_event(setup["ob_id"], "OB_RETEST", candle_close_ms,
-                                                {"touch_count": touch_count, "quality_score": quality})
-                            if touch_count >= 4:
-                                _set_setup_status(setup["ob_id"], "INVALIDATED")
-                                _record_setup_event(setup["ob_id"], "OB_QUALITY_REJECTED", candle.timestamp,
-                                                    {"quality_score": quality})
-                                setups.remove(setup)
-                                continue
-                        if _activate_setup(setup, candle):
-                            _set_setup_status(setup["ob_id"], "ACTIVE")
+                    if candle.low <= setup["entry"] <= candle.high:
+                        if not _record_retest_touch(setup, candle.timestamp, candle_close_ms):
                             setups.remove(setup)
-                        elif setup.get("_rejected"):
-                            setups.remove(setup)
+                            continue
+                    if (setup["retest_confirmed_at_ms"] is None
+                            and setup["ob_low"] <= candle.close <= setup["ob_high"]):
+                        with get_db() as db:
+                            db.execute("UPDATE ob_setups SET retest_confirmed_at_ms=? WHERE ob_id=?",
+                                       (candle_close_ms, ob.ob_id))
+                        setup["retest_confirmed_at_ms"] = candle_close_ms
+                        _record_setup_event(ob.ob_id, "1M_CLOSED_INSIDE_OB", candle_close_ms,
+                                            {"close": candle.close})
 
                 with get_db() as db:
                     active_ids = [r[0] for r in db.execute("SELECT trade_id FROM v093_trades WHERE symbol=? AND status='ACTIVE' AND opened_at_ms<=?",
