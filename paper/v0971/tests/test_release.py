@@ -212,3 +212,53 @@ def test_incremental_candle_update_reports_receipt_of_new_close(fresh):
     assert result["last_timestamp"] == stamp
     assert result["inserted"] == 1
     assert fresh <= result["latest_receipt_ms"] <= time.time_ns() // 1_000_000
+
+
+def test_rollover_prioritizes_existing_setups_only_after_scanner_catches_up(fresh, monkeypatch):
+    from app.trading.paper_risk import BTC_SYMBOL, INTERVALS
+
+    duration = 300_000
+    boundary = fresh // duration * duration
+    previous = boundary - 2 * duration
+
+    async def execute():
+        engine = DataEngine()
+        engine.contracts = [{"symbol": "X"}]
+        engine.ready_5m_bucket = boundary // duration - 1
+        calls = []
+
+        async def fetch(symbol, interval, server_time):
+            calls.append((symbol, interval))
+            interval_ms = {"5m": duration, **INTERVALS}[interval]
+            closed_open = server_time // interval_ms * interval_ms - interval_ms
+            with database.get_db() as db:
+                db.execute("INSERT INTO candles VALUES(?,?,?,100,102,99,101,2,2,1)",
+                           (symbol, interval, closed_open))
+
+        async def advance(server_time):
+            calls.append(("minute", server_time))
+
+        monkeypatch.setattr(engine, "update_one", fetch)
+        monkeypatch.setattr(engine, "advance_minutes", advance)
+        monkeypatch.setattr(strategy, "process_new_5m_candles",
+                            lambda symbols, stamp: calls.append(("five_minute", stamp)))
+        try:
+            strategy._save_cursor("X", "5m", previous - duration)
+            await engine.prepare_live_rollover(boundary)
+            assert calls == []
+
+            strategy._save_cursor("X", "5m", previous)
+            with database.get_db() as db:
+                db.execute("""INSERT INTO ob_setups(ob_id,symbol,direction,ob_high,ob_low,entry,
+                             score,score_json,created_at_ms,bos_swing_price,status,last_5m_processed_ms)
+                             VALUES('waiting','X','LONG',101,98,100,50,'{}',?,105,'WAITING_1M_RETEST',?)""",
+                           (previous, previous))
+            await engine.prepare_live_rollover(boundary)
+
+            assert set(calls[:-2]) == {(BTC_SYMBOL, interval) for interval in INTERVALS} | {("X", "5m")}
+            assert calls[-2:] == [("five_minute", boundary), ("minute", boundary)]
+            assert engine.ready_5m_bucket == boundary // duration
+        finally:
+            await engine.close()
+
+    asyncio.run(execute())

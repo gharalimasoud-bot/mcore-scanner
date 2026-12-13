@@ -588,7 +588,17 @@ class DataEngine:
                     )
                     return False
 
-        items = list(tasks.items())
+        items = []
+        with get_db() as db:
+            for (symbol, interval), (start, end) in tasks.items():
+                duration = duration_by_interval[interval]
+                have = db.execute("""
+                    SELECT COUNT(*) FROM candles
+                    WHERE symbol=? AND interval=? AND timestamp>=? AND timestamp<?
+                        AND (timestamp - ?) % ? = 0
+                """, (symbol, interval, start, end, start, duration)).fetchone()[0]
+                if have != (end - start) // duration:
+                    items.append(((symbol, interval), (start, end)))
         results = await asyncio.gather(*[
             repair(item) for item in items
         ])
@@ -636,6 +646,68 @@ class DataEngine:
             expected += int(duration)
         return None
 
+    async def prepare_live_rollover(self, server_time):
+        """Advance existing setups before the full-universe scan on a clean rollover."""
+        from app.trading.paper_risk import BTC_SYMBOL, INTERVALS
+        from app.trading.v093_service import process_new_5m_candles
+
+        duration = INTERVAL_MS["5m"]
+        bucket = server_time // duration
+        if self.ready_5m_bucket != bucket - 1:
+            return
+
+        all_symbols = [item["symbol"] for item in self.contracts]
+        closed_open = (bucket - 1) * duration
+        with get_db() as db:
+            catching_up = db.execute("""
+                SELECT 1 FROM json_each(?) symbols
+                LEFT JOIN v093_runtime_cursor cursor
+                  ON cursor.symbol=symbols.value AND cursor.interval='5m'
+                WHERE cursor.last_timestamp IS NULL OR cursor.last_timestamp < ?
+                LIMIT 1
+            """, (json.dumps(all_symbols), closed_open - duration)).fetchone()
+            waiting = db.execute("""
+                SELECT symbol, MIN(COALESCE(last_5m_processed_ms, created_at_ms - ?)) AS cursor
+                FROM ob_setups
+                WHERE status IN ('WAITING_5M_CONFIRMATION', 'WAITING_1M_RETEST')
+                GROUP BY symbol
+            """, (duration,)).fetchall()
+
+        # An older scanner candle can create a setup that also confirms in
+        # this batch. Keep the original scanner-first order on catch-up.
+        if catching_up:
+            return
+
+        required = {interval: [BTC_SYMBOL] for interval in INTERVALS}
+        required["5m"].extend(row["symbol"] for row in waiting if row["symbol"] != BTC_SYMBOL)
+        requests = [(symbol, interval) for interval, symbols in required.items()
+                    for symbol in get_stale_symbols(interval, symbols, server_time, {}, 0)]
+        await asyncio.gather(*(self.update_one(symbol, interval, server_time)
+                               for symbol, interval in requests))
+        if any(get_stale_symbols(interval, symbols, server_time, {}, 0)
+               for interval, symbols in required.items()):
+            return
+
+        # A newly scanned setup starts with its cursor on the newly closed
+        # 5m bar and cannot confirm on that bar. Existing setups still need
+        # all their predecessor candles, and BTC admission data must be ready.
+        with get_db() as db:
+            for row in waiting:
+                start = int(row["cursor"]) + duration
+                if start > closed_open:
+                    continue
+                have = db.execute("""
+                    SELECT COUNT(*) FROM candles
+                    WHERE symbol=? AND interval='5m' AND timestamp BETWEEN ? AND ?
+                        AND (timestamp - ?) % ? = 0
+                """, (row["symbol"], start, closed_open, start, duration)).fetchone()[0]
+                if have != (closed_open - start) // duration + 1:
+                    return
+
+        await asyncio.to_thread(process_new_5m_candles, all_symbols, server_time)
+        self.ready_5m_bucket = bucket
+        await self.advance_minutes(server_time)
+
     async def run_cycle(self):
         server = await self.api.server_time()
         server_time = int(server["serverTime"])
@@ -650,6 +722,7 @@ class DataEngine:
                 self.ws_client = ToobitMarketWebSocket(lambda: [x["symbol"] for x in self.contracts], self._on_ws_message, self.live_prices.set_connected)
                 self.ws_task = asyncio.create_task(self.ws_client.run_forever())
 
+        await self.prepare_live_rollover(server_time)
         await self.update_bulk_data(server_time)
 
         # Strategy work runs on a short cadence rather than every data-engine
