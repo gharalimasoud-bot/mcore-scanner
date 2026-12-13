@@ -262,3 +262,33 @@ def test_rollover_prioritizes_existing_setups_only_after_scanner_catches_up(fres
             await engine.close()
 
     asyncio.run(execute())
+
+
+def test_gap_repair_leaves_the_newest_closed_minute_for_live_runner(fresh, monkeypatch):
+    from app.market import data_engine
+
+    minute = 60_000
+    boundary = fresh // minute * minute
+    calls = []
+
+    async def backfill(symbol, interval, start, end, api, server_time):
+        calls.append((symbol, interval, start, end, server_time))
+        return True
+
+    async def execute():
+        engine = DataEngine()
+        try:
+            with database.get_db() as db:
+                db.execute("""INSERT INTO ob_setups(ob_id,symbol,direction,ob_high,ob_low,entry,
+                             score,score_json,created_at_ms,bos_swing_price,status,last_5m_processed_ms)
+                             VALUES('waiting','X','LONG',101,98,100,50,'{}',?,105,'WAITING_1M_RETEST',?)""",
+                           (boundary, boundary))
+            strategy._save_cursor("X", "1m", boundary - 3 * minute)
+            monkeypatch.setattr(data_engine, "backfill_candle_range", backfill)
+            result = await engine.repair_v093_gaps(boundary)
+            assert result["failed_1m_symbols"] == set()
+            assert calls == [("X", "1m", boundary - 2 * minute, boundary - minute, boundary)]
+        finally:
+            await engine.close()
+
+    asyncio.run(execute())

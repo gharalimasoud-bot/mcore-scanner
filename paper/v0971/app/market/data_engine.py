@@ -531,7 +531,9 @@ class DataEngine:
             ) - duration
 
             start = int(cursor) + duration
-            end_exclusive = latest_closed + duration
+            # The live minute runner owns the newest authoritative close.
+            # Repair fills earlier holes so both paths do not race to save it.
+            end_exclusive = latest_closed if interval == "1m" else latest_closed + duration
 
             if start >= end_exclusive:
                 return
