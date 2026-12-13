@@ -1,0 +1,177 @@
+--- a/app/strategy/ob_hybrid.py
++++ b/app/strategy/ob_hybrid.py
+@@ -6,6 +6,7 @@
+ """
+ from __future__ import annotations
+ 
++from collections.abc import Callable
+ from dataclasses import dataclass, field
+ from typing import Literal, Optional
+ 
+@@ -240,9 +241,12 @@
+ 
+ 
+ def atr(candles: list[Candle], period: int = ATR_PERIOD) -> Optional[float]:
+-    values = true_range(candles)
+-    if len(values) < period:
++    if len(candles) < period:
+         return None
++    if period > 0:
++        # One preceding close is enough to seed the first included range.
++        candles = candles[-(period + 1):]
++    values = true_range(candles)
+     return sum(values[-period:]) / period
+ 
+ 
+@@ -256,12 +260,14 @@
+         left = candles[i-PIVOT_LEFT:i]
+         right = candles[i+1:i+1+PIVOT_RIGHT]
+         c = candles[i]
++        high_pivot = c.high > max(x.high for x in left) and c.high >= max(x.high for x in right)
++        low_pivot = c.low < min(x.low for x in left) and c.low <= min(x.low for x in right)
++        if not (high_pivot or low_pivot):
++            continue
+         local_atr_values = tr[max(0, i-ATR_PERIOD+1):i+1]
+         if not local_atr_values:
+             continue
+         atr_value = sum(local_atr_values) / len(local_atr_values)
+-        high_pivot = c.high > max(x.high for x in left) and c.high >= max(x.high for x in right)
+-        low_pivot = c.low < min(x.low for x in left) and c.low <= min(x.low for x in right)
+         # Swing size is measured against the opposite extreme in the 2+2 window.
+         window = left + [c] + right
+         amplitude = max(x.high for x in window) - min(x.low for x in window)
+@@ -334,16 +340,28 @@
+     ob_candle: Candle
+     has_fvg: bool
+     has_sweep: bool
++
++
++BOS_MIN_CANDLES = ATR_PERIOD + PIVOT_LEFT + PIVOT_RIGHT + 1
++
++
++def _displacement_atr(candles: list[Candle]) -> Optional[float]:
++    if len(candles) < BOS_MIN_CANDLES:
++        return None
++    last = candles[-1]
++    average = atr(candles[-(ATR_PERIOD + 2):-1], ATR_PERIOD)
++    if (average and average > 0 and (last.bullish or last.bearish)
++            and last.body_size >= MIN_DISPLACEMENT_ATR * average):
++        return average
++    return None
+ 
+ 
+ def detect_latest_bos(candles: list[Candle], timeframe: str) -> Optional[BOSResult]:
+     """Detect a close-through of the latest confirmed external swing with displacement."""
+-    if len(candles) < ATR_PERIOD + PIVOT_LEFT + PIVOT_RIGHT + 1:
++    average = _displacement_atr(candles)
++    if average is None:
+         return None
+     last = candles[-1]
+-    average = atr(candles[:-1], ATR_PERIOD)
+-    if not average or average <= 0:
+-        return None
+     pivots = [p for p in confirmed_pivots(candles[:-1], timeframe)
+               if p.external and p.confirmed_timestamp <= last.timestamp]
+     highs = [p for p in pivots if p.kind == "HIGH"]
+@@ -352,9 +370,9 @@
+     bearish = [p for p in lows if last.close < p.price]
+     direction: Optional[Direction] = None
+     swing: Optional[Swing] = None
+-    if bullish and last.bullish and last.body_size >= MIN_DISPLACEMENT_ATR * average:
++    if bullish and last.bullish:
+         direction, swing = "LONG", max(bullish, key=lambda p: p.pivot_timestamp)
+-    elif bearish and last.bearish and last.body_size >= MIN_DISPLACEMENT_ATR * average:
++    elif bearish and last.bearish:
+         direction, swing = "SHORT", max(bearish, key=lambda p: p.pivot_timestamp)
+     if direction is None or swing is None:
+         return None
+@@ -424,12 +442,20 @@
+ 
+ 
+ def build_hybrid_ob(symbol: str, *, candles_5m: list[Candle],
+-                    candles_15m: list[Candle], candles_1h: list[Candle]) -> Optional[OrderBlock]:
++                    candles_15m: list[Candle],
++                    candles_1h: list[Candle] | Callable[[], list[Candle]],
++                    load_5m_history: Callable[[], list[Candle]] | None = None) -> Optional[OrderBlock]:
+     """Build setups from 5m BOS/OB; only 1h adds optional confluence."""
++    if load_5m_history is not None:
++        if _displacement_atr(candles_5m) is None:
++            return None
++        candles_5m = load_5m_history()
+     primary = detect_latest_bos(candles_5m, "5m")
+     if primary is None:
+         return None
+ 
++    if callable(candles_1h):
++        candles_1h = candles_1h()
+     context_1h = detect_recent_bos(candles_1h, "1h", max_age_candles=24)
+     h1_confluence = _has_overlapping_confluence(primary, context_1h)
+ 
+--- a/app/trading/v093_service.py
++++ b/app/trading/v093_service.py
+@@ -184,7 +184,7 @@
+ 
+ 
+ from app.strategy.ob_hybrid import (
+-    Candle, OrderBlock, Trade, Swing, build_hybrid_ob, atr, confirmed_pivots,
++    BOS_MIN_CANDLES, Candle, OrderBlock, Trade, Swing, build_hybrid_ob, atr, confirmed_pivots,
+     confirmation_body_percent, ob_invalidated, TARGET_RR,
+     LEVERAGE, MAX_STOP_DISTANCE_ATR, calculate_initial_stop,
+ )
+@@ -637,9 +637,26 @@
+         cursor = cursors.get(symbol)
+         if cursor is None or latest.get(symbol, cursor) <= cursor:
+             continue
+-        candles_5m = _candles(symbol, "5m", server_time, 1000)
+-        candles_15m_all = _candles(symbol, "15m", server_time, 1000)
+-        candles_1h_all = _candles(symbol, "1h", server_time, 1000)
++        load_5m_history = None
++        if latest[symbol] == cursor + duration_5m:
++            tail = _candles(symbol, "5m", server_time, BOS_MIN_CANDLES)
++            # If an off-grid candle follows the cursor, preserve the normal
++            # catch-up path and its stop-at-gap behavior.
++            if tail and tail[-1].timestamp == latest[symbol] and (
++                    len(tail) == 1 or tail[-2].timestamp <= cursor):
++                load_5m_history = lambda: _candles(symbol, "5m", server_time, 1000)
++                candles_5m = tail
++        if load_5m_history is None:
++            candles_5m = _candles(symbol, "5m", server_time, 1000)
++
++        candles_15m_all = None
++        candles_1h_all = None
++
++        def closed_hourly_context():
++            nonlocal candles_1h_all
++            if candles_1h_all is None:
++                candles_1h_all = _candles(symbol, "1h", server_time, 1000)
++            return [c for c in candles_1h_all if c.timestamp + duration_1h <= close_time]
+         new_candles = [c for c in candles_5m if cursor < c.timestamp <= latest[symbol]]
+         expected = cursor + duration_5m
+         for candle in new_candles:
+@@ -650,21 +667,19 @@
+             expected_15m_timestamp = (
+                 (close_time // duration_15m) * duration_15m
+             ) - duration_15m
+-            m15_prefix = [c for c in candles_15m_all
+-                          if c.timestamp + duration_15m <= close_time]
+-            h1_prefix = [c for c in candles_1h_all
+-                         if c.timestamp + duration_1h <= close_time]
+             ob = build_hybrid_ob(
+-                symbol, candles_5m=m5_prefix,
+-                candles_15m=m15_prefix, candles_1h=h1_prefix,
++                symbol, candles_5m=m5_prefix, candles_15m=[],
++                candles_1h=closed_hourly_context, load_5m_history=load_5m_history,
+             )
+             _save_cursor(symbol, "5m", candle.timestamp)
+             expected += duration_5m
+             if ob is None:
+                 continue
++            if candles_15m_all is None:
++                candles_15m_all = _candles(symbol, "15m", server_time, 1000)
+             direction_source_timestamp = (
+                 expected_15m_timestamp
+-                if any(c.timestamp == expected_15m_timestamp for c in m15_prefix)
++                if any(c.timestamp == expected_15m_timestamp for c in candles_15m_all)
+                 else None
+             )
+             active_revision = get_active_strategy_revision()

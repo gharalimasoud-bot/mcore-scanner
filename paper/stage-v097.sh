@@ -42,4 +42,5 @@ sed 's/"paper-b.sqlite3"/"mcore-v0962.db"/' "$lab/app/core/database.py" > "$lab/
 mv "$lab/database.py" "$lab/app/core/database.py"
 (cd "$main" && GIT_CEILING_DIRECTORIES="$temp" git apply "$paper/v097-swap-main.patch")
 (cd "$main" && GIT_CEILING_DIRECTORIES="$temp" git apply "$paper/v097-main-latency.patch")
+(cd "$main" && GIT_CEILING_DIRECTORIES="$temp" git apply "$paper/v097-main-rollover.patch")
 mv "$temp" "$destination"
