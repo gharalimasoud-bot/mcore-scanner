@@ -171,7 +171,8 @@ async def run(variant, root):
                     strategy.process_new_1m_candles(symbols, now, tick_cutoffs=cutoffs)
                 else:
                     strategy.process_new_1m_candles(symbols, now)
-                strategy.record_equity_snapshot(now)
+                if variant != "main" or os.environ.get("MCORE_HOURLY_EQUITY") != "1":
+                    strategy.record_equity_snapshot(now)
                 clock_done = time.monotonic_ns()
                 if variant == "main" and clock_done - clock_start >= 50_000_000:
                     print("Main slow clock", envelope["sequence"],

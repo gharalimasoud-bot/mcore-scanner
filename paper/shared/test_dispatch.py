@@ -278,8 +278,15 @@ def test_stalled_lab_load_crash_restore_and_synchronized_rollback(tmp_path, comp
             assert journal_archive.compact(journal, accounts, 1, online=True) == 0
             staging = tmp_path / "restore"
             staging.mkdir()
+            equity = Path("accounts/main/data/overview-equity.sqlite3")
+            with sqlite3.connect(tmp_path / equity) as db:
+                db.execute("CREATE TABLE hourly_snapshots(timestamp_ms)")
+                db.execute("INSERT INTO hourly_snapshots VALUES(?)", (NOW,))
             tail, files = backup.copy_databases(tmp_path, staging)
+            assert equity in files
             backup.verify_restore(staging, files, tail)
+            with sqlite3.connect(staging / equity) as db:
+                assert db.execute("SELECT timestamp_ms FROM hourly_snapshots").fetchone() == (NOW,)
             lab.kill()
             await asyncio.wait_for(feed.drain(), 30)
             assert feed.sequence == index + 1

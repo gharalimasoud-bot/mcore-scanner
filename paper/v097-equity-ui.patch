@@ -1,0 +1,134 @@
+diff --git a/app/web/index.html b/app/web/index.html
+--- a/app/web/index.html
++++ b/app/web/index.html
+@@ -260,6 +260,7 @@
+ 
+   </div>
+   <div class="chart-wrap"><canvas id="equityChart" height="260"></canvas><div id="equityRevisionTooltip" role="tooltip" hidden></div></div>
++  <details id="equityRevisionList" class="footer" hidden><summary>Strategy revisions</summary><ul></ul></details>
+ </div>
+ <div id="equityMeta" class="muted small">Waiting for first snapshot…</div>
+ </div>
+@@ -335,24 +336,19 @@
+   "New setups expire after 180 minutes. Direction drops daily SMA50, gives 7.5 points each to 4h and 1h SMA50, and 5 points each to 1h and 15m structure."
+ };
+ const equityCanvas=$("equityChart"),equityTooltip=$("equityRevisionTooltip");
+-let equityMarkerHits=[],equityPointer=null;
++let equityMarkerHits=[],equityPointer=null,equityView=null;
+ function updateEquityTooltip(){
+  equityTooltip.hidden=true;
+  if(!equityPointer)return;
+  const {clientX,clientY}=equityPointer,rect=equityCanvas.getBoundingClientRect();
+  const x=clientX-rect.left,y=clientY-rect.top;
+- let hit=null,distance=4;
+- for(const marker of equityMarkerHits){
+-  const gap=Math.abs(marker.x-x);
+-  if(y>=marker.top && y<=marker.bottom && gap<=distance){
+-   hit=marker;distance=gap;
+-  }
+- }
+- if(!hit)return;
+- const summary=revisionSummaries[hit.previous_revision+"|"+hit.strategy_revision];
+- const timestamp=new Date(hit.activated_at_ms??hit.observedAt).toISOString();
+- const dateLabel=hit.activated_at_ms==null?"First observed":"Activated";
+- equityTooltip.textContent=dateLabel+" · "+timestamp+"\n"+(summary||"Verified change summary unavailable.");
++ const hits=equityMarkerHits.filter(marker=>y>=marker.top && y<=marker.bottom && Math.abs(marker.x-x)<=4);
++ if(!hits.length)return;
++ equityTooltip.textContent=hits.map(hit=>{
++  const timestamp=new Date(hit.activated_at_ms).toISOString();
++  const summary=revisionSummaries[hit.previous_revision+"|"+hit.strategy_revision];
++  return hit.strategy_revision+" · "+timestamp+(summary?"\n"+summary:"");
++ }).join("\n\n");
+  equityTooltip.hidden=false;
+  const left=Math.max(8,Math.min(clientX+12,window.innerWidth-equityTooltip.offsetWidth-8));
+  const top=Math.max(8,Math.min(clientY+12,window.innerHeight-equityTooltip.offsetHeight-8));
+@@ -372,10 +368,10 @@
+  const left=58,right=16,top=16,bottom=32,pw=w-left-right,ph=h-top-bottom;
+  ctx.font="11px -apple-system,BlinkMacSystemFont,Segoe UI,sans-serif";
+  ctx.fillStyle="#9aabba";ctx.strokeStyle="#293747";ctx.lineWidth=1;
+- if(!points.length){ctx.fillText("Equity snapshots will appear here after the first engine update.",left,Math.max(40,h/2));return;}
+-
+- const hourMs=3600000,first=points[0],last=points[points.length-1];
+- const start=first.hour_start_ms,end=last.hour_start_ms+hourMs;
++ if(!points.length&&!activations.length){ctx.fillText("No hourly equity snapshots yet.",left,Math.max(40,h/2));return;}
++ const hourMs=3600000,last=points[points.length-1];
++ const times=[...activations.map(marker=>marker.activated_at_ms),...points.map(point=>point.timestamp_ms)];
++ const start=Math.min(...times),end=Math.max(...times)+Math.max(hourMs,(Math.max(...times)-start)*.01);
+  let min=0,max=0;
+  for(const point of points){
+   min=Math.min(min,point.change_percent);max=Math.max(max,point.change_percent);
+@@ -392,13 +388,13 @@
+  const zero=y(0);ctx.save();ctx.strokeStyle="#7e8b99";ctx.setLineDash([5,4]);ctx.beginPath();ctx.moveTo(left,zero);ctx.lineTo(w-right,zero);ctx.stroke();ctx.restore();
+  ctx.beginPath();
+  points.forEach((point,i)=>{
+-  const xx=x(point.hour_start_ms),yy=y(point.change_percent);
++  const xx=x(point.timestamp_ms),yy=y(point.change_percent);
+   if(i===0 || point.hour_start_ms-points[i-1].hour_start_ms!==hourMs)ctx.moveTo(xx,yy);
+   else ctx.lineTo(xx,yy);
+  });
+  ctx.strokeStyle="#7eb6ff";ctx.lineWidth=2.2;ctx.stroke();
+  for(const marker of activations){
+-  const timestamp=marker.activated_at_ms??marker.observedAt;
++  const timestamp=marker.activated_at_ms;
+   if(timestamp<start || timestamp>=end)continue;
+   const markerX=x(timestamp);
+   ctx.save();ctx.strokeStyle="#d6b36a";ctx.setLineDash([4,4]);
+@@ -409,25 +405,35 @@
+  ctx.fillStyle="#7eb6ff";
+  for(const point of points){
+   ctx.beginPath();
+-  ctx.arc(x(point.hour_start_ms),y(point.change_percent),point===last?4:2,0,Math.PI*2);
++  ctx.arc(x(point.timestamp_ms),y(point.change_percent),point===last?4:2,0,Math.PI*2);
+   ctx.fill();
+  }
+- const firstDate=new Date(first.timestamp_ms),lastDate=new Date(last.timestamp_ms);
++ const firstDate=new Date(start),lastDate=new Date(Math.max(...times));
+  ctx.fillStyle="#9aabba";ctx.fillText(firstDate.toLocaleString(),left,h-8);
+  const endLabel=lastDate.toLocaleString(),tw=ctx.measureText(endLabel).width;
+  ctx.fillText(endLabel,Math.max(left,w-right-tw),h-8);
+ }
+-let equityResizeHandler=null;
++window.addEventListener("resize",()=>{if(equityView)drawEquityChart(...equityView)});
++let lastEquityRefresh=0;
+ async function loadEquityHistory(){
+  const d=await api("/api/v093/equity-history?hourly=true"),points=d.snapshots||[];
+- drawEquityChart(points,d.activations||[]);
++ const activations=d.activations||[];
++ equityView=[points,activations];
++ drawEquityChart(...equityView);
++ const markers=$("equityRevisionList");
++ markers.hidden=!activations.length;
++ markers.querySelector("ul").replaceChildren(...activations.map(marker=>{
++  const item=document.createElement("li");
++  item.textContent=marker.strategy_revision+" · "+new Date(marker.activated_at_ms).toLocaleString();
++  return item;
++ }));
+  if(points.length){
+   const last=points[points.length-1],v=Number(last.change_percent)||0;
+   $("equityCurrent").textContent=(v>0?"+":"")+v.toFixed(2)+"%";
+   $("equityCurrent").className="equity-current "+(v>=0?"positive":"negative");
+   $("equityMeta").textContent=`${points.length.toLocaleString()} hourly snapshots · First: ${new Date(points[0].timestamp_ms).toLocaleString()} · Latest: ${new Date(last.timestamp_ms).toLocaleString()}${d.ledger_first_ms==null?"":" · v0.962 from "+new Date(d.ledger_first_ms).toLocaleString()}`;
+  }else{
+-  $("equityCurrent").textContent="—";$("equityMeta").textContent="No snapshots yet. The engine will save the first point on its next strategy cycle.";
++  $("equityCurrent").textContent="—";$("equityMeta").textContent="No hourly equity snapshots yet.";
+  }
+ }
+ function updateUtcClock(){
+@@ -477,7 +483,6 @@
+  $("bestDetails").innerHTML=tradeDetails(best);$("worstDetails").innerHTML=tradeDetails(worst);
+  const improvement=d.strategy_improvement_at_ms?new Date(Number(d.strategy_improvement_at_ms)).toLocaleString():"—";
+  $("strategyStatus").textContent=`${strategyLabel(d.strategy_revision)} · Automatic OB Hybrid · ${d.waiting_setups} setups waiting · ${d.active_positions} active positions · ${d.active_trades} capacity slots used · Last strategy improvement: ${improvement}`;
+- await loadEquityHistory();
+ }
+ const directionHighlight = direction => direction==="LONG" ? "stage-long" : direction==="SHORT" ? "stage-short" : "";
+ let signalRequest=0, renderedSignalRequest=0;
+@@ -559,6 +564,9 @@
+   if(force||now-lastOverviewRefresh>=15000){
+    jobs.push(loadOverview().then(()=>{lastOverviewRefresh=Date.now();}));
+   }
++  if(force||now-lastEquityRefresh>=15000){
++   jobs.push(loadEquityHistory().then(()=>{lastEquityRefresh=Date.now();}));
++  }
+   const signalsVisible=$("signals").classList.contains("active");
+   if(force||(signalsVisible&&now-lastSignalsRefresh>=signalPriceRefreshMs)){
+    jobs.push(loadSignals().then(()=>{lastSignalsRefresh=Date.now();}));

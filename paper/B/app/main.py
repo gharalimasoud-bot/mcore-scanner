@@ -9,12 +9,14 @@ from fastapi import FastAPI, HTTPException, Query, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse
 
+from app.core import database
 from app.core.database import init_db, get_db
+from app.web import equity_history
 from app.market.data_engine import DataEngine
 from app.signals.evaluation_repository import init_evaluation_table, get_recent_evaluations
 from app.trading.v093_service import (
     init_v093_schema, list_v093_setups, list_v093_setup_history, list_v093_trades,
-    close_v093_trade, list_equity_snapshots,
+    close_v093_trade,
 )
 from app.watchlist.service import get_watchlist, search_watchlist
 from app.trading.paper_risk import BTC_SYMBOL, FEE_RATE, btc_intervals, slot_allocation
@@ -290,11 +292,10 @@ def v093_overview():
 
 
 @app.get("/api/v093/equity-history")
-def v093_equity_history(hourly: bool = False):
-    snapshots = list_equity_snapshots()
-    if hourly:
-        snapshots = list({point["timestamp_ms"] // 3_600_000: point for point in snapshots}.values())
-    return {"snapshots": snapshots}
+def v093_equity_history(response: Response, hourly: bool = False):
+    response.headers["Cache-Control"] = "no-store"
+    account = database.DB_PATH
+    return equity_history.history(account, account.with_name(equity_history.FILENAME), hourly=hourly)
 
 
 @app.post("/api/v093/trades/{trade_id}/close")

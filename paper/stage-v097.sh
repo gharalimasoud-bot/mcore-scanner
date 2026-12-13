@@ -26,5 +26,5 @@ printf '%s\n' "$base" > "$lab/SOURCE_COMMIT"
 main="$temp/main"
 cp "$lab"/app/web/{index.html,chart.py,chart.html,chart.js} "$main/app/web/"
 cp -R "$lab/app/web/vendor" "$main/app/web/"
-(cd "$main" && GIT_CEILING_DIRECTORIES="$temp" git apply "$paper/v097-main-ui.patch")
+(cd "$main" && GIT_CEILING_DIRECTORIES="$temp" git apply "$paper/v097-main-ui.patch" "$paper/v097-equity-ui.patch")
 mv "$temp" "$destination"

@@ -1,0 +1,9 @@
+# Main Overview equity history
+
+Main's Overview carries its existing account snapshots forward. The hourly API returns one point per UTC hour with the actual observation timestamp, the hour used for grouping, and the verified strategy activation dates. The chart draws the vertical markers at their activation timestamps and shows each revision and date in the tooltip and an accessible list. The chart refreshes independently on the dashboard's visible-page refresh cycle.
+
+The systemd timer starts a low-priority recorder at each UTC hour. It reads a single committed SQLite view of Main and writes to the separate overview-equity.sqlite3 reporting store. The snapshot time is when the read view was acquired. The value is opening equity plus realized P&L plus fee-adjusted unrealized P&L. Active positions use a committed ticker up to 30 seconds old and fall back to the last observed closed one-minute candle. A position without a recorded mark prevents an invented snapshot. Missed hours remain gaps.
+
+The recorder enforces a unique UTC hour and is safe to invoke again after a restart. Persistent timer catch-up records only the equity actually observed in the current hour. The feed's MCORE_HOURLY_EQUITY setting suppresses Main's legacy minute collector while the dedicated timer is installed. Other profiles are unaffected. The account snapshot and strategy tables are not migrated or rewritten. Verified paper backups include the reporting store when present.
+
+Bundled historical markers come from the retained Main strategy activation ledger and production cutover logs. Dates without a retained activation record are omitted. Infrastructure-only releases are not strategy activations. For future strategy releases, run the recorder with --revision, --activated-at-ms and --source using the observed activation time and deployment record. The optional --previous links the prior strategy identifier. Registering a revision does not insert an equity point.

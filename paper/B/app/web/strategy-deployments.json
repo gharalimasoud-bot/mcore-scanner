@@ -1,0 +1,44 @@
+[
+  {
+    "previous_revision": "v0963",
+    "strategy_revision": "v0963-direction65",
+    "activated_at_ms": 1796689383313,
+    "source": "Archived Main strategy activation ledger"
+  },
+  {
+    "previous_revision": "v0963-direction65",
+    "strategy_revision": "v0963-direction65-rsi5m",
+    "activated_at_ms": 1796724768094,
+    "source": "Archived Main strategy activation ledger"
+  },
+  {
+    "previous_revision": "v0963-direction65-rsi5m",
+    "strategy_revision": "v0963-direction65-rsi5m-ob65",
+    "activated_at_ms": 1796740355284,
+    "source": "Archived Main strategy activation ledger"
+  },
+  {
+    "previous_revision": "v0963-direction65-rsi5m-ob65",
+    "strategy_revision": "v0963-direction65-rsi5m-ob65-structural-stop",
+    "activated_at_ms": 1796810159816,
+    "source": "Archived Main strategy activation ledger"
+  },
+  {
+    "previous_revision": null,
+    "strategy_revision": "v0.97",
+    "activated_at_ms": 1797100277000,
+    "source": "mcore-v097-feed production cutover journal"
+  },
+  {
+    "previous_revision": "v0.97",
+    "strategy_revision": "v0.97 · v0.965 entry (c58a103)",
+    "activated_at_ms": 1797106422000,
+    "source": "mcore-v097-feed production cutover journal"
+  },
+  {
+    "previous_revision": "v0.97 · v0.965 entry (c58a103)",
+    "strategy_revision": "v0.97 · entry revision 2 (0e5e0e1)",
+    "activated_at_ms": 1797118372000,
+    "source": "mcore-v097-feed production cutover journal"
+  }
+]

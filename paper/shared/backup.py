@@ -97,6 +97,12 @@ def copy_databases(root, staging):
                     if usable:
                         for path, db in sources.items():
                             copy_database(db, staging, path)
+                        equity = Path("accounts/main/data/overview-equity.sqlite3")
+                        if (root / equity).is_file():
+                            # This independent reporting store needs no market writer reservation.
+                            with closing(connect(root / equity, False)) as db:
+                                copy_database(db, staging, equity)
+                            paths[equity] = root / equity
                         return tail[:2], list(paths)
             except sqlite3.OperationalError as error:
                 if error.sqlite_errorcode & 255 not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
