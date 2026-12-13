@@ -714,7 +714,7 @@ function updateLiveTable(container, headers, groups, classes) {
 }
 
 let signalRequest=0, renderedSignalRequest=0;
-async function loadSignals(){const request=++signalRequest;const d=await api("/api/v093/setups");if(request<renderedSignalRequest)return;renderedSignalRequest=request;const rows=d.setups||[];const openSignalIds=[...document.querySelectorAll("#signalTable details[open]")].map(el=>el.dataset.obId);expandedSignalDetails.clear();openSignalIds.forEach(id=>expandedSignalDetails.add(id));updateLiveTable($("signalTable"),["SYMBOL","SIDE","STATUS","OB RANGE","FIXED ENTRY","LIVE PRICE","DISTANCE","OB SCORE","DIRECTION SCORE","TOTAL SCORE","SCORE DETAILS","RETESTS","CREATED UTC","5M CONFIRM","STOP","MARGIN"],rows.map(x=>{
+async function loadSignals(){const request=++signalRequest;const d=await api("/api/v093/setups");if(request<renderedSignalRequest)return;renderedSignalRequest=request;if(!Array.isArray(d?.setups))return;const rows=d.setups;const openSignalIds=[...document.querySelectorAll("#signalTable details[open]")].map(el=>el.dataset.obId);expandedSignalDetails.clear();openSignalIds.forEach(id=>expandedSignalDetails.add(id));updateLiveTable($("signalTable"),["SYMBOL","SIDE","STATUS","OB RANGE","FIXED ENTRY","LIVE PRICE","DISTANCE","OB SCORE","DIRECTION SCORE","TOTAL SCORE","SCORE DETAILS","RETESTS","CREATED UTC","5M CONFIRM","STOP","MARGIN"],rows.map(x=>{
  const awaitingEntry=x.status==="WAITING_1M_RETEST" && x.retest_confirmed_at_ms!=null;
  const rowClass=awaitingEntry ? directionHighlight(x.direction) : "";
  return [x.ob_id, `<tr class="${rowClass}" data-live-symbol="${esc(x.symbol)}" data-live-entry="${esc(x.entry)}"><td><b>${esc(String(x.symbol||"").replace(/-SWAP-USDT$/i,""))}</b></td><td class="${x.direction==="LONG"?"long":"short"}">${esc(x.direction)}</td><td>${awaitingEntry ? '<span class="tag">1m Retest Confirmed · Awaiting Entry</span>' : status(x.status)}</td><td>${n(x.ob_low)} – ${n(x.ob_high)}</td><td class="entry">${n(x.entry)}</td><td>${livePriceCell}</td><td data-live-distance>—</td><td>${n(x.score)}</td><td>${n(x.direction_score)}</td><td>${n(x.total_score)}</td><td><details data-ob-id="${esc(x.ob_id)}"><summary>${n(x.quality_score)} / 100 · full breakdown</summary><div class="performance-details">${Object.entries(x.score_parts||{}).map(([k,v])=>`<div>OB · ${esc(k.replaceAll('_',' '))}: <b>${(v==null?'—':typeof v==='object'?(v.earned_points??v.score)==null?'—':n(v.earned_points??v.score):typeof v==='number'?n(v):esc(String(v)))}</b></div>`).join('')}${usesExecutionLedger(x.strategy_revision)?`<div>Direction audit · ${esc(x.direction_score_breakdown?.direction||x.direction||"")}: <b>${n(x.direction_score_breakdown?.score??x.direction_score)}</b> / 100 · ${x.direction_score_breakdown?.qualified?"QUALIFIED":"REJECTED"}</div><pre style="white-space:pre-wrap;overflow-wrap:anywhere;font:10px/1.45 monospace;color:var(--muted)">${esc(JSON.stringify(x.direction_score_breakdown||{},null,2))}</pre>`:Object.entries(x.direction_score_breakdown||{}).map(([k,v])=>`<div>Direction · ${esc(k.replaceAll('_',' '))}: <b>${(v==null?'—':typeof v==='object'?(v.earned_points??v.score)==null?'—':n(v.earned_points??v.score):typeof v==='number'?n(v):esc(String(v)))}</b></div>`).join('')}</div></details></td><td>${n(x.touch_count)}</td><td>${x.created_at_ms?new Date(x.created_at_ms).toISOString().replace("T"," ").slice(0,16):"—"}</td><td>${x.five_min_confirmed_at_ms?new Date(x.five_min_confirmed_at_ms).toISOString().replace("T"," ").slice(0,16):"—"}</td><td>${n(x.initial_stop)}</td><td>${usd(x.margin_usd)}${chartLink("setup",x.ob_id)}</td></tr>`];
@@ -722,9 +722,11 @@ async function loadSignals(){const request=++signalRequest;const d=await api("/a
 let activeTradeRequest = 0, renderedActiveTradeRequest = 0;
 async function loadTrades(){
 const request = ++activeTradeRequest;
-const a=await api("/api/v093/trades/active?display=true"),active=a.trades||[];
+const a=await api("/api/v093/trades/active?display=true");
 if(request < renderedActiveTradeRequest)return;
 renderedActiveTradeRequest = request;
+if(!Array.isArray(a?.trades))return;
+const active=a.trades;
 const activeRows=active.map(t=>{
 const tradeId=String(t.trade_id),isExpanded=expandedTradeEvents.has(tradeId),events=t.events||[];
 const secured=Number(t.capacity_released||0)===1;
