@@ -1,0 +1,314 @@
+import asyncio
+import json
+import logging
+import time
+
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, StreamingResponse
+import csv
+import io
+
+from app.core.database import init_db, get_db
+from app.market.data_engine import DataEngine
+from app.market.candle_repository import load_closed_candles
+from app.signals.evaluation_repository import init_evaluation_table, get_recent_evaluations
+from app.trading.v093_service import (
+    init_v093_schema, list_v093_setups, list_v093_setup_history, list_v093_trades,
+    close_v093_trade, list_equity_snapshots, record_equity_snapshot, btc_snapshot, STRATEGY_REVISION,
+)
+
+from app.web.chart import chart_data, chart_library, chart_page, chart_script
+
+logger = logging.getLogger("mcore.engine.lifecycle")
+app = FastAPI(title="M-CORE v0.971", version="0.971")
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+app.add_api_route("/chart", chart_page, methods=["GET"])
+app.add_api_route("/chart/chart.js", chart_script, methods=["GET"])
+app.add_api_route("/chart/lightweight-charts-5.2.0.js", chart_library, methods=["GET"])
+app.add_api_route("/api/chart/{kind}/{key}", chart_data, methods=["GET"])
+ENGINE_RUNTIME = {"engine": None, "task": None, "shutting_down": False}
+
+
+async def engine_supervisor():
+    while not ENGINE_RUNTIME["shutting_down"]:
+        engine = DataEngine()
+        ENGINE_RUNTIME["engine"] = engine
+        try:
+            logger.info("Starting M-CORE v0.971 data engine")
+            await engine.run_forever()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Engine terminated unexpectedly")
+        finally:
+            if ENGINE_RUNTIME["engine"] is engine:
+                ENGINE_RUNTIME["engine"] = None
+        if not ENGINE_RUNTIME["shutting_down"]:
+            await asyncio.sleep(5)
+
+
+@app.on_event("startup")
+async def startup():
+    init_db()
+    init_evaluation_table()
+    init_v093_schema()
+    record_equity_snapshot(time.time_ns() // 1_000_000)
+    ENGINE_RUNTIME["shutting_down"] = False
+    ENGINE_RUNTIME["task"] = asyncio.create_task(engine_supervisor())
+    logger.info("M-CORE v0.971 startup complete; fresh strategy database initialized")
+
+
+@app.on_event("shutdown")
+async def shutdown():
+    ENGINE_RUNTIME["shutting_down"] = True
+    engine, task = ENGINE_RUNTIME["engine"], ENGINE_RUNTIME["task"]
+    if engine:
+        engine.running = False
+    if task and not task.done():
+        await task
+    ENGINE_RUNTIME["engine"] = None
+    ENGINE_RUNTIME["task"] = None
+
+
+@app.get("/api/health")
+def health():
+    with get_db() as db:
+        db.execute("SELECT 1").fetchone()
+    return {"status": "OK", "service": "M-CORE v0.971"}
+
+
+@app.get("/api/engine/status")
+def engine_status():
+    engine, task = ENGINE_RUNTIME["engine"], ENGINE_RUNTIME["task"]
+    ws = engine.ws_client if engine else None
+    return {"running": bool(task and not task.done() and engine and engine.running),
+            "paper_only": True,
+            "price_flush_ms": engine.price_flush_ms if engine else None,
+            "contracts": len(engine.contracts) if engine else 0,
+            "websocket_connected": bool(ws and ws.connected),
+            "websocket_stale": bool(not ws or not ws.last_message_ms or int(time.time()*1000)-ws.last_message_ms>30_000),
+            "websocket_last_message_ms": ws.last_message_ms if ws else None}
+
+
+@app.get("/api/stats")
+def stats():
+    with get_db() as db:
+        eval_count = db.execute("SELECT COUNT(*) FROM signal_evaluations").fetchone()[0]
+        symbols_count = db.execute("SELECT COUNT(DISTINCT symbol) FROM signal_evaluations").fetchone()[0]
+        candles_count = db.execute("SELECT COUNT(*) FROM candles").fetchone()[0]
+    return {"evaluations": eval_count, "evaluated_symbols": symbols_count, "candles": candles_count}
+
+
+@app.get("/api/evaluations")
+def evaluations(symbol: str | None = None, limit: int = Query(default=100, ge=1, le=1000)):
+    rows = get_recent_evaluations(symbol=symbol, limit=limit)
+    result = []
+    for row in rows:
+        item = dict(row)
+        for field in ("evidence_json", "long_breakdown_json", "short_breakdown_json"):
+            try:
+                item[field.removesuffix("_json")] = json.loads(item.pop(field))
+            except (TypeError, ValueError):
+                item[field.removesuffix("_json")] = {}
+        result.append(item)
+    return {"count": len(result), "evaluations": result}
+
+
+
+
+@app.get("/api/market/candles")
+def market_candles(symbol: str, interval: str = "1m", limit: int = Query(default=500, ge=1, le=1000)):
+    if interval not in ("1m", "5m", "15m", "1h", "4h", "1d"):
+        raise HTTPException(status_code=400, detail="Unsupported interval")
+    candles = load_closed_candles(symbol, interval, int(time.time() * 1000), limit)
+    with get_db() as db:
+        quote = db.execute("SELECT last_price,bid,ask,event_time_ms FROM market_tickers WHERE symbol=?", (symbol,)).fetchone()
+        live = db.execute("SELECT timestamp,open,high,low,close,volume,updated_at_ms FROM live_klines WHERE symbol=? AND interval=?", (symbol,interval)).fetchone()
+    return {"symbol": symbol, "interval": interval,
+        "ticker": dict(quote) if quote else None,
+        "live_candle": dict(live) if live else None, "candles": [
+        {"timestamp": c.timestamp, "open": c.open, "high": c.high, "low": c.low, "close": c.close, "volume": c.volume}
+        for c in candles
+    ]}
+
+@app.get("/api/v093/setups")
+def v093_setups():
+    items = list_v093_setups()
+    return {"count": len(items), "setups": items}
+
+
+@app.get("/api/v093/setups/history")
+def v093_setup_history(page: int | None = Query(default=None, ge=1)):
+    return history_page("setups", list_v093_setup_history(), page)
+
+
+@app.get("/api/v093/trades/active")
+def v093_active_trades():
+    return {"trades": list_v093_trades("ACTIVE")}
+
+
+@app.get("/api/v093/trades/history")
+def v093_trade_history(page: int | None = Query(default=None, ge=1)):
+    return history_page("trades", [t for t in list_v093_trades() if t["status"] != "ACTIVE"], page)
+
+
+def history_page(key, rows, page):
+    size = 25
+    return {key: rows if page is None else rows[(page - 1) * size:page * size],
+            "total": len(rows), "page_size": size}
+
+
+@app.get("/api/v961/history/export")
+def history_export(start_ms: int = 0, end_ms: int = 2**63 - 1):
+    output = io.StringIO()
+    columns = ["trade_id", "symbol", "direction", "opened_at_ms", "closed_at_ms", "status",
+               "entry_price", "gross_realized_pnl", "entry_fee", "exit_fees", "net_realized_pnl"]
+    writer = csv.DictWriter(output, columns, extrasaction="ignore")
+    writer.writeheader()
+    for trade in list_v093_trades():
+        stamp = trade.get("closed_at_ms")
+        if stamp is not None and start_ms <= stamp <= end_ms:
+            writer.writerow(trade)
+    return StreamingResponse(iter((output.getvalue(),)), media_type="text/csv",
+                             headers={"Content-Disposition": 'attachment; filename="mcore-v0971-history.csv"'})
+
+
+
+def _overview_trade_summary(trade):
+    events = trade.get("events") or []
+    closed_at = trade.get("closed_at_ms")
+    final_event = next(
+        (e for e in reversed(events)
+         if e.get("event_type") in ("STOP_LOSS", "MANUAL_CLOSE", "TRADE_CLOSED")),
+        None,
+    )
+    exit_price = None
+    if final_event and final_event.get("price") is not None:
+        exit_price = float(final_event["price"])
+    elif final_event and final_event.get("event_type") == "TRADE_CLOSED":
+        # TP-only closures record the actual final fill on the last TP event.
+        tp_events = [
+            e for e in events
+            if str(e.get("event_type") or "").startswith("TP")
+            and e.get("price") is not None
+            and (closed_at is None or int(e.get("timestamp_ms") or 0) <= int(closed_at))
+        ]
+        if tp_events:
+            exit_price = float(tp_events[-1]["price"])
+
+    pnl = float(trade.get("realized_pnl") or 0)
+    margin = float(trade.get("margin_usd") or 0)
+    opened = trade.get("opened_at_ms")
+    duration = max(0, int(closed_at) - int(opened)) if closed_at and opened else None
+    return {
+        "trade_id": trade.get("trade_id"),
+        "symbol": trade.get("symbol"),
+        "direction": trade.get("direction"),
+        "entry_price": trade.get("entry_price"),
+        "exit_price": exit_price,
+        "realized_pnl_usd": pnl,
+        "return_on_margin_percent": (pnl / margin * 100.0) if margin > 0 else None,
+        "margin_usd": margin,
+        "opened_at_ms": opened,
+        "closed_at_ms": closed_at,
+        "duration_ms": duration,
+        "status": trade.get("status"),
+    }
+
+
+@app.get("/api/v093/overview")
+def v093_overview():
+    trades = list_v093_trades()
+    active = [t for t in trades if t["status"] == "ACTIVE"]
+    closed = [t for t in trades if t["status"] != "ACTIVE"]
+    realized = sum(float(t["realized_pnl"] or 0) for t in trades)
+    unrealized = sum(float(t.get("unrealized_pnl") or 0) for t in active)
+    margin = sum(float(t["margin_usd"] or 0) for t in active)
+    open_long = sum(1 for t in active if t.get("direction") == "LONG")
+    open_short = sum(1 for t in active if t.get("direction") == "SHORT")
+
+    summaries = [_overview_trade_summary(t) for t in closed]
+    tp1_trade_ids = {
+        str(t["trade_id"])
+        for t in trades
+        if any(e.get("event_type") == "TP1" for e in (t.get("events") or []))
+    }
+    wins = sum(
+        1 for t in trades
+        if str(t["trade_id"]) in tp1_trade_ids
+        or (t["status"] != "ACTIVE" and float(t.get("realized_pnl") or 0) > 0)
+    )
+    losses = sum(
+        1 for t in closed
+        if str(t["trade_id"]) not in tp1_trade_ids
+        and float(t.get("realized_pnl") or 0) < 0
+    )
+    performance_total = wins + losses
+    best = max(summaries, key=lambda t: t["realized_pnl_usd"]) if summaries else None
+    worst = min(summaries, key=lambda t: t["realized_pnl_usd"]) if summaries else None
+
+    now_ms = time.time_ns() // 1_000_000
+    with get_db() as db:
+        slots = btc_snapshot(db, now_ms)
+        activated = db.execute("SELECT value FROM trading_meta WHERE key='activated_at_ms'").fetchone()[0]
+        waiting = db.execute(
+            "SELECT COUNT(*) FROM ob_setups WHERE status IN ('WAITING_5M_CONFIRMATION','WAITING_1M_RETEST')"
+        ).fetchone()[0]
+        initial_row = db.execute(
+            "SELECT value FROM trading_meta WHERE key='initial_equity'"
+        ).fetchone()
+        btc_row = db.execute(
+            "SELECT COALESCE((SELECT last_price FROM market_tickers WHERE symbol='BTC-SWAP-USDT' AND price_received_at_ms>=? ORDER BY updated_at_ms DESC LIMIT 1), (SELECT close FROM candles WHERE symbol LIKE 'BTC%' AND interval='1m' ORDER BY timestamp DESC LIMIT 1))",
+            (int(time.time()*1000)-30_000,)
+        ).fetchone()
+
+    initial = float(initial_row[0]) if initial_row else 1000.0
+    return {
+        "strategy_revision": STRATEGY_REVISION,
+        "strategy_improvement_at_ms": int(activated),
+        "btc_sma_snapshot": slots,
+        "slot_limits": {"LONG": slots["long_slots"], "SHORT": slots["short_slots"]},
+        "active_long_trades": sum(t["direction"] == "LONG" and not t["capacity_released"] for t in active),
+        "active_short_trades": sum(t["direction"] == "SHORT" and not t["capacity_released"] for t in active),
+        "initial_equity_usd": initial,
+        "equity_usd": initial + realized + unrealized,
+        "realized_pnl_usd": realized,
+        "unrealized_pnl_usd": unrealized,
+        "active_trades": sum(1 for t in active if not t.get("capacity_released")),
+        "active_positions": len(active),
+        "open_long": open_long,
+        "open_short": open_short,
+        "btc_price": float(btc_row[0]) if btc_row and btc_row[0] is not None else None,
+        "active_margin_usd": margin,
+        "waiting_setups": waiting,
+        "closed_trades": len(closed),
+        "win_rate_percent": (wins / performance_total * 100.0) if performance_total else 0.0,
+        "winning_trades": wins,
+        "losing_trades": losses,
+        "best_trade": best,
+        "worst_trade": worst,
+    }
+
+
+@app.get("/api/v093/equity-history")
+def v093_equity_history():
+    with get_db() as db:
+        activated = db.execute("SELECT value FROM trading_meta WHERE key='activated_at_ms'").fetchone()[0]
+    return {"snapshots": [dict(row, hour_start_ms=row["timestamp_ms"]) for row in list_equity_snapshots()],
+            "activations": [{"strategy_revision": STRATEGY_REVISION, "activated_at_ms": int(activated)}]}
+
+
+@app.post("/api/v093/trades/{trade_id}/close")
+def v093_manual_close(trade_id: str, payload: dict):
+    try:
+        return close_v093_trade(trade_id, float(payload.get("exit_price")), int(time.time() * 1000))
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/")
+def dashboard():
+    return FileResponse("app/web/index.html")
+
+

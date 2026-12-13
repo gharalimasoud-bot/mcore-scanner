@@ -1,0 +1,145 @@
+import asyncio
+import time
+
+import pytest
+
+from app.core import database
+from app.main import v093_overview, v093_equity_history
+from app.market.data_engine import DataEngine
+from app.signals.evaluation_repository import init_evaluation_table
+from app.strategy.ob_hybrid import Candle, Trade, TARGET_RR, confirmation_body_percent
+from app.trading import v093_service as strategy
+from app.trading.paper_risk import FEE_RATE, slot_allocation
+
+
+@pytest.fixture
+def fresh(tmp_path, monkeypatch):
+    monkeypatch.setattr(database, "DB_PATH", tmp_path / "paper.db")
+    database.init_db()
+    init_evaluation_table()
+    strategy.init_v093_schema()
+    return time.time_ns() // 1_000_000
+
+
+def test_fresh_account_and_hourly_marker(fresh):
+    overview = v093_overview()
+    assert overview["equity_usd"] == 1000
+    assert overview["waiting_setups"] == overview["active_positions"] == overview["closed_trades"] == 0
+    hour = fresh // 3_600_000 * 3_600_000
+    assert strategy.record_equity_snapshot(hour)
+    assert not strategy.record_equity_snapshot(hour + 3_599_999)
+    assert strategy.record_equity_snapshot(hour + 3_600_000)
+    history = v093_equity_history()
+    assert [point["timestamp_ms"] for point in history["snapshots"]] == [hour, hour + 3_600_000]
+    assert history["activations"][0]["strategy_revision"] == "v0.971"
+
+
+def test_original_entry_thresholds():
+    assert strategy.signal_score_gate(50, 50) == (True, None)
+    assert not strategy.signal_score_gate(49.99, 90)[0]
+    assert not strategy.signal_score_gate(90, 49.99)[0]
+    candle = Candle(0, 98, 103, 97, 102, 1)
+    assert confirmation_body_percent(candle, "LONG", 100) == 50
+    assert strategy.retest_body_fraction("LONG", candle, 100) == 0.5
+
+
+@pytest.mark.parametrize("direction,sign", [("LONG", 1), ("SHORT", -1)])
+def test_fixed_ladder_and_actual_fill_fees(direction, sign):
+    trade = Trade("one", "X", direction, 100, 50, 10)
+    trade.set_initial_stop(99 if sign == 1 else 101, 0, "test")
+    assert trade.targets == [100 + sign * r for r in TARGET_RR]
+    assert list(TARGET_RR) == [2, 4, 8, 12, 16, 20, 25, 40]
+    expected_stops = [100, 100, trade.targets[0], trade.targets[0],
+                      trade.targets[2], trade.targets[2], trade.targets[4]]
+    total_fees = 0
+    for i, target in enumerate(trade.targets):
+        remaining = trade.remaining_quantity
+        candle = Candle(i * 60_000, 100, max(100, target), min(100, target), target, 1)
+        events = trade.process_candle(candle)
+        assert events[0]["type"] == f"TP{i+1}"
+        qty = remaining if i == 7 else remaining / 2
+        total_fees += qty * target * FEE_RATE
+        assert trade.exit_fees == pytest.approx(total_fees)
+        if i < 7:
+            assert trade.stop == expected_stops[i]
+    assert trade.status == "CLOSED"
+
+
+def test_stop_exits_at_close_and_wins_same_candle():
+    trade = Trade("one", "X", "LONG", 100, 50, 10)
+    trade.set_initial_stop(99, 0, "test")
+    assert not trade.process_candle(Candle(0, 100, 101, 96, 100, 1))
+    events = trade.process_candle(Candle(60_000, 100, 105, 96, 98, 1))
+    assert [(event["type"], event["price"]) for event in events] == [("STOP_LOSS", 98)]
+    assert trade.realized_pnl == pytest.approx(-10 - 98 * 5 * FEE_RATE)
+
+
+@pytest.mark.parametrize("five,fifteen,hour,distance,expected", [
+    ("BULLISH", "BULLISH", "BULLISH", 4, (8, 2)),
+    ("BEARISH", "BEARISH", "BEARISH", -4, (2, 8)),
+    ("BULLISH", "BULLISH", "BULLISH", 4.1, (7, 3)),
+    ("BULLISH", "BEARISH", "BULLISH", 1, (6, 4)),
+    ("BULLISH", "BEARISH", "BEARISH", 1, (5, 5)),
+])
+def test_dynamic_slot_allocation(five, fifteen, hour, distance, expected):
+    intervals = {
+        interval: {"status": "VALID", "direction": direction, "distance_percent": distance}
+        for interval, direction in zip(("5m", "15m", "1h"), (five, fifteen, hour))
+    }
+    result = slot_allocation(intervals)
+    assert (result["long_slots"], result["short_slots"]) == expected
+
+
+def test_price_batch_does_not_replace_new_price_with_book_or_older_trade(fresh):
+    async def execute():
+        engine = DataEngine()
+        await engine._on_ws_message({"topic": "wholeRealTime", "data": [{"s": "BTC", "c": 100, "E": 2}]})
+        await engine._on_ws_message({"topic": "wholeRealTime", "data": {"s": "BTC", "c": 99, "E": 1}})
+        await engine._on_ws_message({"topic": "wholeBookTicker", "data": {"s": "BTC", "b": 99, "a": 101}})
+        engine._persist_quotes(engine.pending_prices, engine.pending_books, engine.pending_klines)
+        await engine.close()
+    asyncio.run(execute())
+    with database.get_db() as db:
+        assert tuple(db.execute("SELECT last_price,bid,ask,event_time_ms FROM market_tickers").fetchone()) == (100, 99, 101, 2)
+
+
+def test_persisted_admission_fees_tp1_release_and_reserved_margin(fresh):
+    import json
+
+    with database.get_db() as db:
+        db.execute("""INSERT INTO ob_setups(ob_id,symbol,direction,ob_high,ob_low,entry,
+                   score,score_json,created_at_ms,bos_swing_price,status,direction_score)
+                   VALUES('setup','X','LONG',101,98,100,50,'{}',?,105,'WAITING_1M_RETEST',50)""",
+                   (fresh - 300_000,))
+    candle = Candle(fresh - 60_000, 98, 103, 97, 102, 1)
+    with strategy.get_db() as db:
+        db.execute("BEGIN IMMEDIATE")
+        setup = dict(db.execute("SELECT * FROM ob_setups WHERE ob_id='setup'").fetchone())
+        assert strategy._activate_setup(setup, candle)
+    row = strategy.list_v093_trades()[0]
+    assert row["margin_usd"] == 50
+    assert row["entry_fee"] == pytest.approx(0.40)
+    assert row["net_realized_pnl"] == pytest.approx(-0.40)
+    assert sum(strategy.account_values()) == pytest.approx(999.60)
+    with strategy.get_db() as db:
+        trade = strategy._load_trade(row["trade_id"])
+        trade.set_initial_stop(99, fresh, "test")
+        events = trade.process_candle(Candle(fresh, 100, 103, 100, 102, 1))
+        strategy._save_trade(trade, fresh + 60_000, events)
+        for index in range(9):
+            db.execute("""INSERT INTO ob_setups(ob_id,symbol,direction,ob_high,ob_low,entry,score,
+                       score_json,created_at_ms,bos_swing_price,status)
+                       VALUES(?,?,'SHORT',102,99,100,50,'{}',?,95,'ACTIVE')""",
+                       (f"old{index}", f"symbol{index}", fresh))
+            db.execute("""INSERT INTO v093_trades(trade_id,ob_id,symbol,direction,entry_price,
+                       margin_usd,leverage,initial_quantity,remaining_quantity,targets_json,status,
+                       opened_at_ms,capacity_released)
+                       VALUES(?,?,?,'SHORT',100,50,10,5,1,?,'ACTIVE',?,1)""",
+                       (f"old{index}", f"old{index}", f"symbol{index}", json.dumps([]), fresh))
+        assert not strategy._activate_setup(dict(setup, symbol="NEW"), candle)
+    trade = next(t for t in strategy.list_v093_trades() if t["trade_id"] == row["trade_id"])
+    assert trade["capacity_released"] == 1
+    assert trade["exit_fees"] == pytest.approx(102 * 2.5 * FEE_RATE)
+    assert trade["net_realized_pnl"] == pytest.approx(5 - trade["entry_fee"] - trade["exit_fees"])
+    closed = strategy.close_v093_trade(trade["trade_id"], 100, fresh + 120_000)
+    assert closed["realized_pnl"] == pytest.approx(5 - (500 + 255 + 250) * FEE_RATE)

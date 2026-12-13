@@ -1,0 +1,197 @@
+"""On-demand, read-only views of recorded market and trading state."""
+from contextlib import closing
+import hashlib
+import json
+import os
+import sqlite3
+import time
+from pathlib import Path
+from typing import Literal
+
+from anyio import CapacityLimiter, to_thread
+from fastapi import HTTPException, Query
+from fastapi.responses import FileResponse
+
+from app.core import database
+from app.strategy.ob_hybrid import TIMEFRAME_MS
+
+workers = CapacityLimiter(2)
+assets = Path(__file__).parent
+PAGE_SIZE = 299
+DELTA_SIZE = 60
+pending = {"WAITING_5M_CONFIRMATION", "WAITING_1M_RETEST"}
+setup_fields = ("symbol", "direction", "status", "entry", "ob_low", "ob_high",
+                "created_at_ms", "five_min_confirmed_at_ms", "retest_confirmed_at_ms",
+                "initial_stop", "targets_json")
+trade_fields = ("direction", "status", "entry_price", "initial_stop", "stop_loss",
+                "targets_json", "target_index", "initial_quantity", "remaining_quantity",
+                "opened_at_ms", "closed_at_ms", "structural_r", "execution_r",
+                "stop_updates_json", "target_fee_rate", "realized_pnl")
+
+
+def chart_enabled():
+    return os.environ.get("MCORE_CHART_ENABLED", "1") == "1"
+
+
+def require_enabled():
+    if not chart_enabled():
+        raise HTTPException(404, "Chart is disabled")
+
+
+def chart_page():
+    require_enabled()
+    return FileResponse(assets / "chart.html")
+
+
+def chart_library():
+    require_enabled()
+    return FileResponse(assets / "vendor/lightweight-charts-5.2.0.js", media_type="text/javascript",
+                        headers={"Cache-Control": "public, max-age=31536000, immutable"})
+
+
+def chart_script():
+    require_enabled()
+    return FileResponse(assets / "chart.js", media_type="text/javascript")
+
+
+def chart_state(db, kind, key):
+    trade = None
+    if kind == "trade":
+        trade = db.execute("SELECT * FROM v093_trades WHERE trade_id=?", (key,)).fetchone()
+        if trade is None:
+            raise HTTPException(404, "Trade not found")
+        key = trade["ob_id"]
+    setup = db.execute("SELECT * FROM ob_setups WHERE ob_id=?", (key,)).fetchone()
+    if trade is None and setup is None:
+        raise HTTPException(404, "Signal not found")
+    setup_record = dict(setup) if setup else {}
+    state = {field: setup_record[field] for field in setup_fields if field in setup_record}
+    if trade is not None:
+        trade_record = dict(trade)
+        state.update({field: trade_record.get(field) for field in trade_fields})
+        state["symbol"] = trade["symbol"]
+        state["events"] = [dict(row) for row in db.execute(
+            """SELECT event_type, timestamp_ms, price, pnl, details_json FROM v093_trade_events
+               WHERE trade_id=? AND (pnl IS NOT NULL OR event_type IN ('EMERGENCY_STOP','STOP_LOSS','MANUAL_CLOSE'))
+               ORDER BY id DESC LIMIT 32""", (trade["trade_id"],),
+        )][::-1]
+    elif setup["trade_id"]:
+        state["trade_id"] = setup["trade_id"]
+    state["targets"] = json.loads(state.pop("targets_json", None) or "[]")
+    state["stop_updates"] = json.loads(state.pop("stop_updates_json", None) or "[]")
+    active = state["status"] == "ACTIVE" if trade else state["status"] in pending
+    state["active"] = active
+    cutoff = state.get("closed_at_ms")
+    if not active and not cutoff:
+        if trade:
+            cutoff = max((item["timestamp_ms"] for item in state["events"]), default=state["opened_at_ms"])
+        else:
+            cutoff = db.execute(
+                "SELECT MAX(timestamp_ms) FROM v093_setup_events WHERE ob_id=?", (key,)
+            ).fetchone()[0] or state["created_at_ms"]
+    return state, cutoff
+
+
+def get_live_candle(symbol, interval):
+    with database.get_db() as db:
+        row = db.execute(
+            "SELECT timestamp,open,high,low,close FROM live_klines WHERE symbol=? AND interval=?",
+            (symbol, interval),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def live_candle(symbol, interval, bucket, minute_rows):
+    live = get_live_candle(symbol, interval)
+    if live and live["timestamp"] == bucket:
+        return live
+    if interval == "1m":
+        return None
+
+    # Toobit streams 1m and 5m. Build only the current higher-timeframe
+    # candle from the existing 1m feed and persisted closed minutes.
+    minute = get_live_candle(symbol, "1m")
+    if minute and bucket <= minute["timestamp"] < bucket + TIMEFRAME_MS[interval]:
+        if not minute_rows or minute["timestamp"] > minute_rows[-1]["timestamp"]:
+            minute_rows.append(minute)
+    if not minute_rows:
+        return None
+    return {"timestamp": bucket, "open": minute_rows[0]["open"],
+            "high": max(row["high"] for row in minute_rows),
+            "low": min(row["low"] for row in minute_rows), "close": minute_rows[-1]["close"]}
+
+
+def read_chart(kind, key, after, version, live_version, interval, before):
+    with closing(sqlite3.connect(database.DB_PATH.as_uri() + "?mode=ro", uri=True, timeout=0.15)) as db:
+        db.row_factory = sqlite3.Row
+        deadline = time.monotonic() + 0.18
+        db.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
+        db.execute("BEGIN")
+        state, cutoff = chart_state(db, kind, key)
+        now = int(time.time() * 1000)
+        length = TIMEFRAME_MS[interval]
+        bucket = now // length * length
+        start = 0
+        upper = now
+        if interval == "1m":
+            announced = state.get("created_at_ms")
+            start = (announced + length - 1) // length * length if announced is not None else now + length
+            upper = min(now, cutoff) if cutoff is not None else now
+        last_closed = upper // length * length - length
+        if before is not None:
+            last_closed = min(last_closed, before - 1)
+        low = max(start, after + 1) if after is not None else start
+        order = "ASC" if after is not None else "DESC"
+        limit = PAGE_SIZE if after is None else DELTA_SIZE
+        rows = [dict(row) for row in db.execute(
+            f"""SELECT timestamp, open, high, low, close FROM candles
+                WHERE symbol=? AND interval=? AND timestamp BETWEEN ? AND ?
+                ORDER BY timestamp {order} LIMIT ?""",
+            (state["symbol"], interval, low, last_closed, limit + 1),
+        )]
+        more = len(rows) > limit
+        candles = rows[:limit]
+        if after is None:
+            candles.reverse()
+        cursor = candles[-1]["timestamp"] if candles else after
+        live = None
+        if state["active"] and before is None and not (after is not None and more) and bucket >= start:
+            minutes = []
+            if interval != "1m":
+                minutes = [dict(row) for row in db.execute(
+                    """SELECT timestamp, open, high, low, close FROM candles
+                       WHERE symbol=? AND interval='1m' AND timestamp BETWEEN ? AND ?
+                       ORDER BY timestamp""",
+                    (state["symbol"], bucket, now // 60_000 * 60_000 - 60_000),
+                )]
+            live = live_candle(state["symbol"], interval, bucket, minutes)
+    live_key = digest(live) if live else None
+    state_key = digest(state)
+    return {"state": state if version != state_key else None, "version": state_key,
+            "candles": candles, "cursor": cursor,
+            "before": candles[0]["timestamp"] if more and after is None else None,
+            "more_after": more and after is not None,
+            "live": live if live_key != live_version else None, "live_version": live_key}
+
+
+def digest(value):
+    return hashlib.blake2s(json.dumps(value, sort_keys=True).encode(), digest_size=12).hexdigest()
+
+
+async def chart_data(kind: Literal["setup", "trade"], key: str,
+                     after: int | None = Query(None, ge=0),
+                     version: str | None = Query(None, max_length=24),
+                     live_version: str | None = Query(None, max_length=24),
+                     interval: Literal["1m", "5m", "15m", "1h"] = "1m",
+                     before: int | None = Query(None, ge=0)):
+    if before is not None and after is not None:
+        raise HTTPException(422, "Choose one candle cursor")
+    require_enabled()
+    if len(key) > 160:
+        raise HTTPException(404, "Chart record not found")
+    if workers.borrowed_tokens >= workers.total_tokens:
+        raise HTTPException(503, "Chart is busy")
+    try:
+        return await to_thread.run_sync(read_chart, kind, key, after, version, live_version, interval, before, limiter=workers)
+    except sqlite3.Error as exc:
+        raise HTTPException(503, "Chart data temporarily unavailable") from exc
