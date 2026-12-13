@@ -1,0 +1,82 @@
+--- a/app/trading/v093_service.py
++++ b/app/trading/v093_service.py
+@@ -569,20 +569,21 @@
+             )
+         return
+     marks = ",".join("?" for _ in symbols)
+-    with get_db() as db:
+-        rows = db.execute(
+-            f"SELECT symbol,MAX(timestamp) AS ts FROM candles "
+-            f"WHERE interval='5m' AND timestamp<=? AND symbol IN ({marks}) GROUP BY symbol",
+-            [latest_closed, *symbols],
+-        ).fetchall()
+-        existing = {r[0] for r in db.execute(
+-            "SELECT symbol FROM v093_runtime_cursor WHERE interval='5m'"
+-        ).fetchall()}
+-        db.executemany(
+-            "INSERT OR IGNORE INTO v093_runtime_cursor(symbol,interval,last_timestamp) VALUES(?,'5m',?)",
+-            [(r["symbol"], int(r["ts"])) for r in rows
+-             if r["symbol"] not in existing and r["ts"] is not None],
+-        )
++    values = ",".join("(?)" for _ in symbols)
++    with get_db() as db:
++        db.execute(f"""
++            WITH requested(symbol) AS (VALUES {values}),
++            missing AS MATERIALIZED (
++                SELECT q.symbol, (SELECT timestamp FROM candles c
++                    WHERE c.symbol=q.symbol AND c.interval='5m' AND c.timestamp<=?
++                    ORDER BY c.timestamp DESC LIMIT 1) AS ts
++                FROM requested q
++                WHERE NOT EXISTS (SELECT 1 FROM v093_runtime_cursor r
++                    WHERE r.symbol=q.symbol AND r.interval='5m')
++            )
++            INSERT OR IGNORE INTO v093_runtime_cursor(symbol,interval,last_timestamp)
++            SELECT symbol,'5m',ts FROM missing WHERE ts IS NOT NULL
++        """, [*symbols, latest_closed])
+         # Advance scanner cursors for symbols no longer in Watchlist so a later
+         # re-entry cannot replay candles from the period they were excluded.
+         if symbols:
+--- a/app/trading/v0962_ledger.py
++++ b/app/trading/v0962_ledger.py
+@@ -239,25 +239,24 @@
+     attempted = attempted or {}
+     duration = 900_000
+     latest_closed = (server_time // duration) * duration - duration
+-    marks = ",".join("?" for _ in symbols)
+-    with get_db() as db:
++    values = ",".join("(?)" for _ in symbols)
++    with get_db() as db:
++        # Seek the newest closed candle once per symbol, then probe its audit.
+         rows = db.execute(f"""
+-            SELECT c.symbol,MAX(c.timestamp) AS source_timestamp
+-            FROM candles c
+-            WHERE c.interval='15m' AND c.timestamp<=?
+-              AND c.symbol IN ({marks})
+-              AND NOT EXISTS (
++            WITH requested(symbol) AS (VALUES {values}),
++            latest AS MATERIALIZED (
++                SELECT q.symbol, (SELECT timestamp FROM candles c
++                    WHERE c.symbol=q.symbol AND c.interval='15m' AND c.timestamp<=?
++                    ORDER BY c.timestamp DESC LIMIT 1) AS source_timestamp
++                FROM (SELECT DISTINCT symbol FROM requested) q
++            )
++            SELECT l.symbol,l.source_timestamp FROM latest l
++            WHERE l.source_timestamp IS NOT NULL AND NOT EXISTS (
+                 SELECT 1 FROM v0962_signal_audits a
+-                WHERE a.symbol=c.symbol
+-                  AND a.source_timestamp=(
+-                    SELECT MAX(c2.timestamp) FROM candles c2
+-                    WHERE c2.symbol=c.symbol AND c2.interval='15m'
+-                      AND c2.timestamp<=?
+-                  )
+-              )
+-            GROUP BY c.symbol
+-            ORDER BY source_timestamp ASC,c.symbol ASC
+-        """, [latest_closed, *symbols, latest_closed]).fetchall()
++                WHERE a.symbol=l.symbol AND a.source_timestamp=l.source_timestamp
++            )
++            ORDER BY l.source_timestamp ASC,l.symbol ASC
++        """, [*symbols, latest_closed]).fetchall()
+     return [
+         (row["symbol"], int(row["source_timestamp"]))
+         for row in rows
