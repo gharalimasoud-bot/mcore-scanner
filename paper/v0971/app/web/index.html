@@ -572,6 +572,13 @@ function reconnectLiveRows() {
     liveConnected = false;
     liveQuotes.clear();
     for(const symbol of liveRows.keys()) paintLive(symbol);
+    if(stream.readyState === EventSource.CLOSED) {
+     setTimeout(() => {
+      if(liveStream !== stream) return;
+      liveSubscription = "";
+      reconnectLiveRows();
+     }, 1000);
+    }
    };
   } else {
    liveStream = null;
