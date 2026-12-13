@@ -15,7 +15,9 @@ from app.market.candle_repository import load_closed_candles
 from app.signals.evaluation_repository import init_evaluation_table, get_recent_evaluations
 from app.trading.v093_service import (
     init_v093_schema, list_v093_setups, list_v093_setup_history, list_v093_trades,
-    close_v093_trade, list_equity_snapshots, record_equity_snapshot, btc_snapshot, STRATEGY_REVISION,
+    close_v093_trade, list_equity_snapshots, record_equity_snapshot, btc_snapshot,
+    BASE_STRATEGY_REVISION, STRATEGY_REVISION, SIGNAL_MIN_OB_SCORE,
+    SIGNAL_MIN_DIRECTION_SCORE, SIGNAL_MIN_TOTAL_SCORE,
 )
 
 from app.web.chart import chart_data, chart_library, chart_page, chart_script
@@ -274,7 +276,9 @@ def v093_overview():
     now_ms = time.time_ns() // 1_000_000
     with get_db() as db:
         slots = btc_snapshot(db, now_ms)
-        activated = db.execute("SELECT value FROM trading_meta WHERE key='activated_at_ms'").fetchone()[0]
+        activated = db.execute(
+            "SELECT value FROM trading_meta WHERE key=?", (f"activated_at_ms:{STRATEGY_REVISION}",)
+        ).fetchone()[0]
         waiting = db.execute(
             "SELECT COUNT(*) FROM ob_setups WHERE status IN ('WAITING_5M_CONFIRMATION','WAITING_1M_RETEST')"
         ).fetchone()[0]
@@ -290,6 +294,11 @@ def v093_overview():
     return {
         "strategy_revision": STRATEGY_REVISION,
         "strategy_improvement_at_ms": int(activated),
+        "setup_score_minimums": {
+            "raw_ob": SIGNAL_MIN_OB_SCORE,
+            "direction": SIGNAL_MIN_DIRECTION_SCORE,
+            "combined": SIGNAL_MIN_TOTAL_SCORE,
+        },
         "btc_sma_snapshot": slots,
         "slot_limits": {"LONG": slots["long_slots"], "SHORT": slots["short_slots"]},
         "active_long_trades": sum(t["direction"] == "LONG" and not t["capacity_released"] for t in active),
@@ -317,9 +326,19 @@ def v093_overview():
 @app.get("/api/v093/equity-history")
 def v093_equity_history():
     with get_db() as db:
-        activated = db.execute("SELECT value FROM trading_meta WHERE key='activated_at_ms'").fetchone()[0]
-    return {"snapshots": [dict(row, hour_start_ms=row["timestamp_ms"]) for row in list_equity_snapshots()],
-            "activations": [{"strategy_revision": STRATEGY_REVISION, "activated_at_ms": int(activated)}]}
+        rows = db.execute(
+            """SELECT key,value FROM trading_meta
+               WHERE key='activated_at_ms' OR key LIKE 'activated_at_ms:%'
+               ORDER BY CAST(value AS INTEGER), key"""
+        ).fetchall()
+    return {
+        "snapshots": [dict(row, hour_start_ms=row["timestamp_ms"]) for row in list_equity_snapshots()],
+        "activations": [
+            {"strategy_revision": row["key"].partition(":")[2] or BASE_STRATEGY_REVISION,
+             "activated_at_ms": int(row["value"])}
+            for row in rows
+        ],
+    }
 
 
 @app.post("/api/v093/trades/{trade_id}/close")

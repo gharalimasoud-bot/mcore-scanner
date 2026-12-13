@@ -1,5 +1,5 @@
 [Unit]
-Description=M-CORE v0.971 Direction-50 paper dashboard and market engine
+Description=M-CORE v0.971 Direction-60 / OB-60 paper dashboard and market engine
 Wants=network-online.target
 After=network-online.target
 

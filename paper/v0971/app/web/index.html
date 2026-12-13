@@ -320,6 +320,7 @@ const usesExecutionLedger = revision => ["v0.971", "v0962", "v0963", "v0963-dire
  "v0963-direction65-rsi5m-ob65-structural-stop-ttl180-mtf-tp1-margin80-close60-live-retest"].includes(revision);
 const strategyLabel = revision => ({
   "v0.971": "M-CORE v0.971",
+  "v0.971-direction60-ob60": "M-CORE v0.971",
   "v0.97": "v0.97",
  "v0963": "v0963 · Experimental 55",
  "v0963-direction65": "v0963 · Direction 65",
@@ -483,7 +484,9 @@ async function loadOverview(){
  $("worstSummary").textContent=worst?`${String(worst.symbol||"").replace(/-SWAP-USDT$/i,"")} · ${usd(worst.realized_pnl_usd)}`:"No closed trades yet";
  $("bestDetails").innerHTML=tradeDetails(best);$("worstDetails").innerHTML=tradeDetails(worst);
  const improvement=d.strategy_improvement_at_ms?new Date(Number(d.strategy_improvement_at_ms)).toLocaleString():"—";
- $("strategyStatus").textContent=`${strategyLabel(d.strategy_revision)} · Automatic OB Hybrid · ${d.waiting_setups} setups waiting · ${d.active_positions} active positions · ${d.active_trades} capacity slots used · Last strategy improvement: ${improvement}`;
+ const floors=d.setup_score_minimums;
+ const scoreGates=floors?` · Direction ≥${floors.direction} · Raw OB ≥${floors.raw_ob} · Combined ≥${floors.combined}`:"";
+ $("strategyStatus").textContent=`${strategyLabel(d.strategy_revision)} · Automatic OB Hybrid${scoreGates} · ${d.waiting_setups} setups waiting · ${d.active_positions} active positions · ${d.active_trades} capacity slots used · Last strategy improvement: ${improvement}`;
 }
 const directionHighlight = direction => direction==="LONG" ? "stage-long" : direction==="SHORT" ? "stage-short" : "";
 const liveQuotes = new Map();

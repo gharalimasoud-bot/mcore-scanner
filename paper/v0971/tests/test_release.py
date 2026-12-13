@@ -1,5 +1,7 @@
 import asyncio
+import json
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -31,16 +33,72 @@ def test_fresh_account_and_hourly_marker(fresh):
     assert strategy.record_equity_snapshot(hour + 3_600_000)
     history = v093_equity_history()
     assert [point["timestamp_ms"] for point in history["snapshots"]] == [hour, hour + 3_600_000]
-    assert history["activations"][0]["strategy_revision"] == "v0.971"
+    assert [row["strategy_revision"] for row in history["activations"]] == [
+        "v0.971", "v0.971-direction60-ob60",
+    ]
+    assert overview["setup_score_minimums"] == {"raw_ob": 60, "direction": 60, "combined": 100}
 
 
-def test_original_entry_thresholds():
-    assert strategy.signal_score_gate(50, 50) == (True, None)
-    assert not strategy.signal_score_gate(49.99, 90)[0]
-    assert not strategy.signal_score_gate(90, 49.99)[0]
+def test_original_candle_entry_thresholds():
     candle = Candle(0, 98, 103, 97, 102, 1)
     assert confirmation_body_percent(candle, "LONG", 100) == 50
     assert strategy.retest_body_fraction("LONG", candle, 100) == 0.5
+
+
+@pytest.mark.parametrize("raw_ob,direction,reason", [
+    (60, 60, None),
+    (59.99, 100, "OB_SCORE_BELOW_60"),
+    (100, 59.99, "DIRECTION_SCORE_BELOW_60"),
+    (60, None, "SCORE_MISSING"),
+])
+def test_score_boundaries_at_admission_and_entry(fresh, monkeypatch, raw_ob, direction, reason):
+    close = fresh // 900_000 * 900_000
+    bar = Candle(close - 300_000, 98, 103, 97, 102, 1)
+    prior_15m = Candle(close - 900_000, 98, 103, 97, 102, 1)
+    strategy._save_cursor("X", "5m", bar.timestamp - 300_000)
+    with database.get_db() as db:
+        db.execute("INSERT INTO candles VALUES('X','5m',?,98,103,97,102,1,1,1)", (bar.timestamp,))
+    monkeypatch.setattr(strategy, "_candles", lambda symbol, interval, *args:
+                        {"5m": [bar], "15m": [prior_15m]}.get(interval, []))
+    monkeypatch.setattr(strategy, "build_hybrid_ob", lambda *args, **kwargs: SimpleNamespace(
+        ob_id="setup", symbol="X", direction="LONG", high=101, low=98, entry=100,
+        score=raw_ob, score_parts={}, created_at=close, bos_swing_price=105,
+    ))
+    monkeypatch.setattr(strategy, "get_evaluation_for_source",
+                        lambda *args: {"long_score": direction})
+    assert strategy.process_new_5m_bos(["X"], close) == int(reason is None)
+    with database.get_db() as db:
+        setup = dict(db.execute("SELECT * FROM ob_setups").fetchone())
+        assert setup["status"] == ("WAITING_5M_CONFIRMATION" if reason is None else "REJECTED_SCORE")
+        # Model a legacy setup already waiting for the activation check.
+        db.execute("UPDATE ob_setups SET status='WAITING_1M_RETEST'")
+        db.execute("DELETE FROM trading_meta WHERE key=?", (f"activated_at_ms:{strategy.STRATEGY_REVISION}",))
+    original = v093_equity_history()["activations"][0]
+    assert strategy.record_equity_snapshot(close)
+    snapshots = v093_equity_history()["snapshots"]
+    strategy.init_v093_schema()
+    history = v093_equity_history()
+    assert history["snapshots"] == snapshots
+    assert history["activations"][0] == original
+    assert history["activations"][1]["strategy_revision"] == strategy.STRATEGY_REVISION
+    strategy.init_v093_schema()
+    assert v093_equity_history()["activations"] == history["activations"]
+    with strategy.get_db() as db:
+        db.execute("BEGIN IMMEDIATE")
+        setup = dict(db.execute("SELECT * FROM ob_setups").fetchone())
+        assert setup["status"] == "WAITING_1M_RETEST"
+        setup["touch_count"] = 2
+        assert strategy._activate_setup(setup, Candle(close, 98, 103, 97, 102, 1)) == (reason is None)
+        if reason is None:
+            assert db.execute("SELECT entry_ob_score FROM v093_trades").fetchone()[0] == 40
+        else:
+            assert db.execute("SELECT status FROM ob_setups").fetchone()[0] == "REJECTED_SCORE"
+            assert not db.execute("SELECT 1 FROM v093_trades").fetchone()
+            for event in db.execute("SELECT details_json FROM v093_setup_events"):
+                details = json.loads(event[0])
+                assert details["reason"] == reason
+                assert details["required_ob_score"] == details["required_direction_score"] == 60
+                assert details["required_total_score"] == 100
 
 
 @pytest.mark.parametrize("direction,sign", [("LONG", 1), ("SHORT", -1)])
@@ -104,12 +162,10 @@ def test_price_batch_does_not_replace_new_price_with_book_or_older_trade(fresh):
 
 
 def test_persisted_admission_fees_tp1_release_and_reserved_margin(fresh):
-    import json
-
     with database.get_db() as db:
         db.execute("""INSERT INTO ob_setups(ob_id,symbol,direction,ob_high,ob_low,entry,
                    score,score_json,created_at_ms,bos_swing_price,status,direction_score)
-                   VALUES('setup','X','LONG',101,98,100,50,'{}',?,105,'WAITING_1M_RETEST',50)""",
+                   VALUES('setup','X','LONG',101,98,100,60,'{}',?,105,'WAITING_1M_RETEST',60)""",
                    (fresh - 300_000,))
     candle = Candle(fresh - 60_000, 98, 103, 97, 102, 1)
     with strategy.get_db() as db:

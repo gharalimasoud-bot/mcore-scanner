@@ -61,13 +61,15 @@ from app.trading.paper_risk import (
 )
 MAX_OPEN_TRADES = 10
 SETUP_TTL_MS = 60 * 60 * 1000
-STRATEGY_REVISION = "v0.971"
+BASE_STRATEGY_REVISION = "v0.971"
+STRATEGY_REVISION = "v0.971-direction60-ob60"
+SIGNAL_MIN_OB_SCORE = 60.0
 SIGNAL_MIN_TOTAL_SCORE = 100.0
-SIGNAL_MIN_DIRECTION_SCORE = 50.0
+SIGNAL_MIN_DIRECTION_SCORE = 60.0
 
 
 def signal_score_gate(ob_score: float | None, direction_score: float | None) -> tuple[bool, str | None]:
-    """Require raw OB+direction total >=100 and direction >=50."""
+    """Apply the inclusive raw OB, direction, and combined score floors."""
     if ob_score is None or direction_score is None:
         return False, "SCORE_MISSING"
     try:
@@ -77,10 +79,10 @@ def signal_score_gate(ob_score: float | None, direction_score: float | None) -> 
         return False, "SCORE_INVALID"
     if not (0.0 <= ob_value <= 100.0 and 0.0 <= direction_value <= 100.0):
         return False, "SCORE_INVALID"
-    if ob_value < 50.0:
-        return False, "OB_SCORE_BELOW_50"
+    if ob_value < SIGNAL_MIN_OB_SCORE:
+        return False, f"OB_SCORE_BELOW_{SIGNAL_MIN_OB_SCORE:g}"
     if direction_value < SIGNAL_MIN_DIRECTION_SCORE:
-        return False, "DIRECTION_SCORE_BELOW_50"
+        return False, f"DIRECTION_SCORE_BELOW_{SIGNAL_MIN_DIRECTION_SCORE:g}"
     if ob_value + direction_value < SIGNAL_MIN_TOTAL_SCORE:
         return False, "TOTAL_SCORE_BELOW_100"
     return True, None
@@ -202,7 +204,7 @@ def init_v093_schema() -> None:
         revision_row = db.execute(
             "SELECT value FROM trading_meta WHERE key='strategy_revision'"
         ).fetchone()
-        if revision_row is None or revision_row["value"] != STRATEGY_REVISION:
+        if revision_row is None or revision_row["value"] != BASE_STRATEGY_REVISION:
             # Retire pending setups from the previous 1H-primary strategy.
             # Existing ACTIVE trades are deliberately left untouched.
             legacy_pending = db.execute(
@@ -223,8 +225,14 @@ def init_v093_schema() -> None:
                 )
             db.execute(
                 "INSERT OR REPLACE INTO trading_meta(key,value) VALUES('strategy_revision',?)",
-                (STRATEGY_REVISION,),
+                (BASE_STRATEGY_REVISION,),
             )
+        # Score-only revisions keep pending setups for the normal entry recheck.
+        # Keep the original account activation and the legacy migration flag intact.
+        db.execute(
+            "INSERT OR IGNORE INTO trading_meta(key,value) VALUES(?,?)",
+            (f"activated_at_ms:{STRATEGY_REVISION}", str(time.time_ns() // 1_000_000)),
+        )
         # v0.93 is fixed at 10x. Old UI leverage controls are not authoritative.
         db.execute("INSERT OR REPLACE INTO system_state(key,value) VALUES('leverage','10')")
         db.execute("INSERT OR REPLACE INTO trading_meta(key,value) VALUES('leverage','10')")
@@ -466,7 +474,8 @@ def _process_new_5m_bos_impl(symbols: Iterable[str], server_time: int) -> int:
                      "total_score": (float(ob.score) + float(direction_score))
                          if direction_score is not None else None,
                      "required_total_score": SIGNAL_MIN_TOTAL_SCORE,
-                     "required_direction_score": SIGNAL_MIN_DIRECTION_SCORE},
+                     "required_direction_score": SIGNAL_MIN_DIRECTION_SCORE,
+                     "required_ob_score": SIGNAL_MIN_OB_SCORE},
                 )
                 continue
             # Preserve an existing shared 1m cursor. A new setup must never
@@ -692,7 +701,8 @@ def _activate_setup(setup: dict, candle: Candle) -> bool:
              "total_score": (float(setup["score"]) + float(setup["direction_score"]))
                  if setup.get("direction_score") is not None else None,
              "required_total_score": SIGNAL_MIN_TOTAL_SCORE,
-             "required_direction_score": SIGNAL_MIN_DIRECTION_SCORE},
+             "required_direction_score": SIGNAL_MIN_DIRECTION_SCORE,
+             "required_ob_score": SIGNAL_MIN_OB_SCORE},
         )
         setup["_rejected"] = True
         return False
@@ -949,7 +959,7 @@ def _serialize_setup_rows(rows) -> list[dict]:
     result = []
     for r in rows:
         d = dict(r)
-        d["strategy_revision"] = STRATEGY_REVISION
+        d["strategy_revision"] = BASE_STRATEGY_REVISION
         d.pop("leverage", None)
         d["score_parts"] = json.loads(d.pop("score_json") or "{}")
         try: d["direction_score_breakdown"] = json.loads(d.pop("direction_score_json", "{}") or "{}")
@@ -1016,7 +1026,7 @@ def list_v093_trades(status: str | None = None) -> list[dict]:
     result = []
     for r in rows:
         d = dict(r)
-        d["strategy_revision"] = STRATEGY_REVISION
+        d["strategy_revision"] = BASE_STRATEGY_REVISION
         d["entry_fee"] = d["entry_price"] * d["initial_quantity"] * FEE_RATE
         d["total_fees"] = d["entry_fee"] + d["exit_fees"]
         d["net_realized_pnl"] = d["realized_pnl"]
