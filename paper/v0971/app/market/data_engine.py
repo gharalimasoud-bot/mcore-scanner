@@ -18,6 +18,7 @@ from app.signals.evaluation_repository import (
 
 
 logger = logging.getLogger("mcore.data_engine")
+execution_log = logging.getLogger("uvicorn.error.mcore.execution")
 
 BULK_INTERVALS = ("5m", "15m", "1h", "4h", "1d")
 
@@ -415,21 +416,17 @@ class DataEngine:
                        | self.v093_gap_repair_status["missing_1m_cursor_symbols"])
             receipts = {key: receipt for key, receipt in self.minute_receipts.items()
                         if key[0] not in blocked and key[1] + INTERVAL_MS["1m"] <= server_time}
-            started_ms = time.time_ns() // 1_000_000
-            await asyncio.to_thread(process_new_1m_candles, (), server_time, blocked_symbols=blocked)
+            decisions = dict.fromkeys(receipts)
+            await asyncio.to_thread(process_new_1m_candles, (), server_time,
+                                    blocked_symbols=blocked, decision_times=decisions)
             committed_ms = time.time_ns() // 1_000_000
-            if receipts:
-                with get_db() as db:
-                    cursors = dict(db.execute(
-                        "SELECT symbol,last_timestamp FROM v093_runtime_cursor WHERE interval='1m'"
-                    ).fetchall())
-                for (symbol, stamp), receipt in receipts.items():
-                    if cursors.get(symbol, -1) < stamp:
-                        continue
-                    self.minute_receipts.pop((symbol, stamp), None)
-                    logger.info("minute_latency symbol=%s close_ms=%d receipt_ms=%d "
-                                "dispatch_ms=%d commit_ms=%d", symbol,
-                                stamp + INTERVAL_MS["1m"], receipt, started_ms, committed_ms)
+            for (symbol, stamp), decision_ms in decisions.items():
+                if decision_ms is None:
+                    continue
+                receipt = self.minute_receipts.pop((symbol, stamp))
+                execution_log.info("minute_latency symbol=%s close_ms=%d receipt_ms=%d "
+                                   "decision_ms=%d commit_ms=%d", symbol,
+                                   stamp + INTERVAL_MS["1m"], receipt, decision_ms, committed_ms)
 
     async def live_minute_loop(self):
         """Fetch required authoritative 1m closes independently of bulk analysis."""
@@ -655,7 +652,8 @@ class DataEngine:
         # Strategy work runs on a short cadence rather than every data-engine
         # loop; market refresh remains unchanged. Startup history is context,
         # never a strategy replay.
-        if time.monotonic() - self.last_v093_strategy_cycle >= 5.0:
+        if (self.ready_5m_bucket != server_time // INTERVAL_MS["5m"]
+                or time.monotonic() - self.last_v093_strategy_cycle >= 5.0):
             self.last_v093_strategy_cycle = time.monotonic()
             from app.trading.v093_service import (
                 initialize_live_cursors, process_new_5m_bos,

@@ -818,6 +818,7 @@ def _save_trade(trade: Trade, timestamp: int, events: list[dict]) -> None:
 def _process_new_1m_candles_impl(
     symbols: Iterable[str], server_time: int,
     blocked_symbols: Iterable[str] | None = None,
+    decision_times: dict | None = None,
 ) -> int:
     expire_unactivated_setups(server_time)
     processed = 0
@@ -935,6 +936,8 @@ def _process_new_1m_candles_impl(
                     processed += 1
                 cursor = candle.timestamp
                 _save_cursor(symbol, "1m", cursor)
+                if decision_times is not None and (symbol, cursor) in decision_times:
+                    decision_times[symbol, cursor] = time.time_ns() // 1_000_000
             if stopped_on_gap:
                 break
             if len(batch) < 500:
@@ -1080,7 +1083,8 @@ def process_new_5m_candles(
 def process_new_1m_candles(
     symbols: Iterable[str], server_time: int,
     blocked_symbols: Iterable[str] | None = None,
+    decision_times: dict | None = None,
 ) -> int:
     with get_db() as db:
         db.execute("BEGIN IMMEDIATE")
-        return _process_new_1m_candles_impl(symbols, server_time, blocked_symbols)
+        return _process_new_1m_candles_impl(symbols, server_time, blocked_symbols, decision_times)

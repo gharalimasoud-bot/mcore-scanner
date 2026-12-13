@@ -488,11 +488,13 @@ async function loadOverview(){
 const directionHighlight = direction => direction==="LONG" ? "stage-long" : direction==="SHORT" ? "stage-short" : "";
 const liveQuotes = new Map();
 let liveStream, liveSubscription = "", liveConnected = false, liveHeartbeat = 0;
+let liveClockOffset = Infinity;
 const liveRows = new Map();
 const livePriceCell = '<span data-live-value>—</span><span class="tag" data-live-status>Waiting</span>';
 
 function paintLive(symbol) {
- const quote = liveConnected ? liveQuotes.get(symbol) : null;
+ const cached = liveConnected ? liveQuotes.get(symbol) : null;
+ const quote = cached && performance.now() < cached[3] ? cached : null;
  const price = quote?.[0] ?? null;
  for(const row of liveRows.get(symbol) || []) {
   const value = row.querySelector("[data-live-value]");
@@ -536,10 +538,11 @@ function reconnectLiveRows() {
   if(!liveRows.has(symbol)) liveRows.set(symbol, []);
   liveRows.get(symbol).push(row);
  }
- const subscription = [...liveRows.keys()].sort().join(",");
+ const subscription = navigator.onLine ? [...liveRows.keys()].sort().join(",") : "";
  if(subscription !== liveSubscription) {
   liveStream?.close();
   liveStream = null;
+  liveClockOffset = Infinity;
   liveSubscription = subscription;
   for(const symbol of liveQuotes.keys()) if(!liveRows.has(symbol)) liveQuotes.delete(symbol);
   if(subscription) {
@@ -550,10 +553,16 @@ function reconnectLiveRows() {
     const frame = JSON.parse(event.data), oldConnected = liveConnected;
     liveConnected = frame.connected;
     liveHeartbeat = performance.now();
+    const offsetSample = Date.now() - frame.sent_ms;
+    if(Number.isFinite(offsetSample)) liveClockOffset = Math.min(liveClockOffset, offsetSample);
+    const transportLag = Number.isFinite(offsetSample) ? offsetSample - liveClockOffset : 0;
     if(!liveConnected || !oldConnected) liveQuotes.clear();
     for(const [symbol, quote] of Object.entries(frame.quotes)) {
-     if(quote) liveQuotes.set(symbol, quote);
-     else liveQuotes.delete(symbol);
+     if(quote) {
+      const oldestStamp = Math.min(quote[1] ?? quote[2], quote[2]);
+      const age = Math.max(0, frame.sent_ms - oldestStamp + transportLag);
+      liveQuotes.set(symbol, [...quote, liveHeartbeat + Math.max(0, 10000 - age)]);
+     } else liveQuotes.delete(symbol);
     }
     const symbols = liveConnected === oldConnected ? Object.keys(frame.quotes) : liveRows.keys();
     for(const symbol of symbols) paintLive(symbol);
@@ -571,15 +580,29 @@ function reconnectLiveRows() {
  for(const symbol of liveRows.keys()) paintLive(symbol);
 }
 
+function disconnectLive() {
+ liveConnected = false;
+ liveQuotes.clear();
+ liveStream?.close();
+ liveStream = null;
+ liveSubscription = "";
+ reconnectLiveRows();
+}
+
+window.addEventListener("offline", disconnectLive);
+window.addEventListener("online", reconnectLiveRows);
 setInterval(() => {
  if(liveConnected && performance.now() - liveHeartbeat > 3500) {
-  liveConnected = false;
-  liveQuotes.clear();
-  liveStream?.close();
-  liveSubscription = "";
-  reconnectLiveRows();
+  disconnectLive();
+  return;
  }
-}, 1000);
+ for(const [symbol, quote] of liveQuotes) {
+  if(performance.now() >= quote[3]) {
+   liveQuotes.delete(symbol);
+   paintLive(symbol);
+  }
+ }
+}, 500);
 
 let signalRequest=0, renderedSignalRequest=0;
 async function loadSignals(){const request=++signalRequest;const oldWrap=$("signalTable").querySelector(".table-wrap"),savedSignalScroll=oldWrap?oldWrap.scrollLeft:0;const d=await api("/api/v093/setups");if(request<renderedSignalRequest)return;renderedSignalRequest=request;const rows=d.setups||[];const openSignalIds=[...document.querySelectorAll("#signalTable details[open]")].map(el=>el.dataset.obId);expandedSignalDetails.clear();openSignalIds.forEach(id=>expandedSignalDetails.add(id));$("signalTable").innerHTML=table(["SYMBOL","SIDE","STATUS","OB RANGE","FIXED ENTRY","LIVE PRICE","DISTANCE","OB SCORE","DIRECTION SCORE","TOTAL SCORE","SCORE DETAILS","RETESTS","CREATED UTC","5M CONFIRM","STOP","MARGIN"],rows.map(x=>{
