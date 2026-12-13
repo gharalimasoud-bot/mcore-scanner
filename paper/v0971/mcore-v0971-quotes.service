@@ -1,0 +1,17 @@
+[Unit]
+Description=M-CORE v0.971 dashboard quote feed
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=mcore
+Group=mcore
+WorkingDirectory=/opt/mcore-v0971
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/home/mcore/M-CORE/.venv/bin/python -m uvicorn app.market.quote_display:app --host 127.0.0.1 --port 8011 --no-access-log --timeout-graceful-shutdown 5
+Restart=always
+RestartSec=2
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

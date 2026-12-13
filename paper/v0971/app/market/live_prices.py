@@ -7,7 +7,8 @@ COALESCE_SECONDS = 0.025
 
 
 class LivePrices:
-    def __init__(self):
+    def __init__(self, coalesce_seconds=COALESCE_SECONDS):
+        self.coalesce_seconds = coalesce_seconds
         self.quotes = {}
         self.connected = False
         self.changed = asyncio.Event()
@@ -57,7 +58,7 @@ class LivePrices:
                 yield {"connected": connected, "sent_ms": now, "quotes": updates}
                 # Rate-limit bursts, but don't add delay after an idle period.
                 # A blocked transport resumes with the latest snapshot.
-                remaining = COALESCE_SECONDS - (time.monotonic() - sent)
+                remaining = self.coalesce_seconds - (time.monotonic() - sent)
                 if remaining > 0:
                     await asyncio.sleep(remaining)
             try:
