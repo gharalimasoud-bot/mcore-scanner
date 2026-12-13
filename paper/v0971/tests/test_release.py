@@ -161,3 +161,32 @@ def test_unfilled_setups_can_be_serialized_and_charted(fresh):
     assert pending["ob_id"] == "pending" and pending["total_score"] == 115
     page = v093_setup_history(1)
     assert page["total"] == 1 and page["setups"][0]["ob_id"] == "expired"
+
+
+def test_stream_keeps_latest_quote_and_invalidates_on_disconnect():
+    from time import time_ns
+
+    from app.market.live_prices import LivePrices
+
+    async def execute():
+        prices = LivePrices()
+        now = time_ns() // 1_000_000
+        prices.set_connected(True)
+        prices.update({"BTC": (100, now, now), "ETH": (5, now, now)})
+        frames = prices.frames({"BTC"})
+        assert (await anext(frames))["quotes"] == {"BTC": (100, now, now)}
+        for quote in range(101, 1001):
+            prices.update({"BTC": (quote, now, now)})
+        prices.update({"BTC": (99, now - 1, now)})
+        assert (await anext(frames))["quotes"] == {"BTC": (1000, now, now)}
+        prices.set_connected(False)
+        frame = await anext(frames)
+        assert not frame["connected"] and frame["quotes"] == {"BTC": None}
+        prices.set_connected(True)
+        prices.update({"BTC": (2, now - 20_000, now)})
+        assert (await anext(frames))["quotes"] == {}
+        prices.update({"BTC": (1001, now, now)})
+        assert (await anext(frames))["quotes"] == {"BTC": (1001, now, now)}
+        await frames.aclose()
+
+    asyncio.run(execute())

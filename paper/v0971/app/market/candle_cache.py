@@ -1,4 +1,6 @@
+import asyncio
 import logging
+import time
 
 from app.core.database import get_db
 from app.market.candles import INTERVAL_MS, parse_candle
@@ -75,6 +77,7 @@ async def update_candle_cache(
     total_received = 0
     total_inserted = 0
     pages = 0
+    latest_receipt_ms = None
 
     try:
         if server_time is None:
@@ -102,9 +105,8 @@ async def update_candle_cache(
                 closed = closed[-initial_limit:]
 
                 total_received += len(closed)
-                total_inserted += save_candles(
-                    symbol, interval, closed
-                )
+                latest_receipt_ms = time.time_ns() // 1_000_000
+                total_inserted += await asyncio.to_thread(save_candles, symbol, interval, closed)
 
             else:
                 # Backfill from the predecessor candle needed by replay.
@@ -140,9 +142,8 @@ async def update_candle_cache(
                         break
 
                     total_received += len(closed)
-                    total_inserted += save_candles(
-                        symbol, interval, closed
-                    )
+                    latest_receipt_ms = time.time_ns() // 1_000_000
+                    total_inserted += await asyncio.to_thread(save_candles, symbol, interval, closed)
 
                     last_closed_timestamp = max(
                         candle.timestamp for candle in closed
@@ -226,6 +227,7 @@ async def update_candle_cache(
             "received": total_received,
             "inserted": total_inserted,
             "last_timestamp": get_last_timestamp(symbol, interval),
+            "latest_receipt_ms": latest_receipt_ms,
         }
 
     finally:

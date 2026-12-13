@@ -3,7 +3,7 @@ import json
 import logging
 import time
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 import csv
@@ -89,6 +89,29 @@ def engine_status():
             "websocket_connected": bool(ws and ws.connected),
             "websocket_stale": bool(not ws or not ws.last_message_ms or int(time.time()*1000)-ws.last_message_ms>30_000),
             "websocket_last_message_ms": ws.last_message_ms if ws else None}
+
+
+@app.get("/api/market/prices/stream")
+async def market_prices(request: Request, symbols: str = Query(max_length=16_384)):
+    requested = frozenset(symbols.split(","))
+    if len(requested) > 600:
+        raise HTTPException(400, "Too many symbols")
+
+    async def events():
+        while not await request.is_disconnected():
+            engine = ENGINE_RUNTIME["engine"]
+            if engine is None:
+                yield 'data: {"connected":false,"quotes":{}}\n\n'
+                await asyncio.sleep(1)
+                continue
+            async for frame in engine.live_prices.frames(requested):
+                if ENGINE_RUNTIME["engine"] is not engine:
+                    yield 'data: {"connected":false,"quotes":{}}\n\n'
+                    break
+                yield f"data: {json.dumps(frame, separators=(',', ':'))}\n\n"
+
+    return StreamingResponse(events(), media_type="text/event-stream",
+                             headers={"X-Accel-Buffering": "no", "Cache-Control": "no-store"})
 
 
 @app.get("/api/stats")

@@ -9,6 +9,7 @@ from app.exchange.toobit import ToobitClient, market_snapshot
 from app.exchange.toobit_ws import ToobitMarketWebSocket
 from app.market.candle_cache import update_candle_cache, backfill_candle_range
 from app.market.candles import INTERVAL_MS
+from app.market.live_prices import LivePrices
 from app.market.candle_repository import load_closed_candles_after
 from app.signals.market_analyzer import analyze_symbol
 from app.signals.evaluation_repository import (
@@ -104,7 +105,11 @@ class DataEngine:
 
         self.contracts = []
         self.last_market_refresh = 0
-        self.last_1m_bucket = None
+        self.minute_semaphore = asyncio.Semaphore(CONCURRENCY)
+        self.minute_lock = asyncio.Lock()
+        self.minute_task = None
+        self.ready_5m_bucket = None
+        self.minute_receipts = {}
         self.last_v093_gap_repair = 0.0
         self.v093_gap_repair_status = {
             'failed_5m_symbols': set(),
@@ -118,6 +123,7 @@ class DataEngine:
         self.running = False
         self.ws_client = None
         self.ws_task = None
+        self.live_prices = LivePrices()
         self.pending_prices = {}
         self.pending_books = {}
         self.pending_klines = {}
@@ -127,7 +133,7 @@ class DataEngine:
     async def _on_ws_message(self, payload):
         topic = payload.get("topic")
         data = payload.get("data")
-        now_ms = int(time.time() * 1000)
+        now_ms = (self.ws_client.last_message_ms if self.ws_client else None) or time.time_ns() // 1_000_000
         items = data if isinstance(data, list) else ([data] if isinstance(data, dict) else [])
         if topic == "wholeBookTicker":
             for item in items:
@@ -135,14 +141,22 @@ class DataEngine:
                 if symbol:
                     self.pending_books[symbol] = (symbol, float(item.get("b") or 0), float(item.get("a") or 0), now_ms)
         elif topic == "wholeRealTime":
+            quotes = {}
             for item in items:
-                symbol = item.get("s")
-                price = float(item.get("c") or 0)
-                if symbol and isfinite(price) and price > 0:
-                    event_ms = int(item.get("E") or now_ms)
-                    old = self.pending_prices.get(symbol)
-                    if old is None or event_ms >= old[2]:
-                        self.pending_prices[symbol] = (symbol, price, event_ms, now_ms, now_ms)
+                try:
+                    symbol = item.get("s")
+                    price = float(item.get("c") or 0)
+                    event_ms = int(item.get("E") or payload.get("sendTime") or 0) or None
+                except (AttributeError, TypeError, ValueError):
+                    continue
+                if not isinstance(symbol, str) or not isfinite(price) or price <= 0:
+                    continue
+                old = quotes.get(symbol) or self.live_prices.quotes.get(symbol)
+                if old and event_ms is not None and old[1] is not None and event_ms < old[1]:
+                    continue
+                quotes[symbol] = (price, event_ms, now_ms)
+                self.pending_prices[symbol] = (symbol, price, event_ms or now_ms, now_ms, now_ms)
+            self.live_prices.update(quotes)
         elif isinstance(topic, str) and (topic == "kline" or topic.startswith("kline_")):
             interval = (payload.get("params") or {}).get("klineType") or topic.removeprefix("kline_")
             for item in items:
@@ -197,6 +211,9 @@ class DataEngine:
             self.ws_client.stop()
             self.ws_task.cancel()
             await asyncio.gather(self.ws_task, return_exceptions=True)
+        if self.minute_task:
+            self.minute_task.cancel()
+            await asyncio.gather(self.minute_task, return_exceptions=True)
         if self.flush_task:
             await self.flush_task
         await self.api.close()
@@ -222,7 +239,8 @@ class DataEngine:
         if self.retry_after.get(key, 0) > time.monotonic():
             return None
 
-        async with self.semaphore:
+        semaphore = self.minute_semaphore if interval == "1m" else self.semaphore
+        async with semaphore:
             try:
                 initial_start_time = None
                 if interval == "1m":
@@ -387,19 +405,82 @@ class DataEngine:
             results.count("ERROR"),
         )
 
-    async def update_v093_1m_data(self, server_time):
-        current_bucket = server_time // INTERVAL_MS["1m"]
-        if self.last_1m_bucket == current_bucket:
+    async def advance_minutes(self, server_time):
+        from app.trading.v093_service import process_new_1m_candles
+
+        if self.ready_5m_bucket != server_time // INTERVAL_MS["5m"]:
             return
-        symbols = get_waiting_symbols()
-        self.last_1m_bucket = current_bucket
-        if not symbols:
-            return
-        results = await asyncio.gather(*[
-            self.update_one(symbol, "1m", server_time) for symbol in symbols
-        ])
-        logger.info("v0.93 1m refresh | symbols=%s | successful=%s",
-                    len(symbols), sum(result is not None for result in results))
+        async with self.minute_lock:
+            blocked = (self.v093_gap_repair_status["failed_1m_symbols"]
+                       | self.v093_gap_repair_status["missing_1m_cursor_symbols"])
+            receipts = {key: receipt for key, receipt in self.minute_receipts.items()
+                        if key[0] not in blocked and key[1] + INTERVAL_MS["1m"] <= server_time}
+            started_ms = time.time_ns() // 1_000_000
+            await asyncio.to_thread(process_new_1m_candles, (), server_time, blocked_symbols=blocked)
+            committed_ms = time.time_ns() // 1_000_000
+            if receipts:
+                with get_db() as db:
+                    cursors = dict(db.execute(
+                        "SELECT symbol,last_timestamp FROM v093_runtime_cursor WHERE interval='1m'"
+                    ).fetchall())
+                for (symbol, stamp), receipt in receipts.items():
+                    if cursors.get(symbol, -1) < stamp:
+                        continue
+                    self.minute_receipts.pop((symbol, stamp), None)
+                    logger.info("minute_latency symbol=%s close_ms=%d receipt_ms=%d "
+                                "dispatch_ms=%d commit_ms=%d", symbol,
+                                stamp + INTERVAL_MS["1m"], receipt, started_ms, committed_ms)
+
+    async def live_minute_loop(self):
+        """Fetch required authoritative 1m closes independently of bulk analysis."""
+        duration = INTERVAL_MS["1m"]
+        finished_bucket = None
+        last_bucket = None
+        completed = set()
+        while self.running:
+            try:
+                local_ms = time.time_ns() // 1_000_000
+                if self.ready_5m_bucket is None or local_ms // duration <= (finished_bucket or 0):
+                    await asyncio.sleep(min(0.5, (duration - local_ms % duration) / 1000))
+                    continue
+                server = await self.api.server_time()
+                server_time = int(server["serverTime"])
+                current_bucket = server_time // duration
+                if current_bucket != last_bucket:
+                    last_bucket = current_bucket
+                    completed.clear()
+                    self.minute_receipts = {
+                        key: value for key, value in self.minute_receipts.items()
+                        if key[1] >= (current_bucket - 2) * duration
+                    }
+                symbols = await asyncio.to_thread(get_waiting_symbols)
+                expected = (current_bucket - 1) * duration
+                pending = set(symbols) - completed
+                async def fetch(symbol):
+                    result = await self.update_one(symbol, "1m", server_time)
+                    if not result or (result["last_timestamp"] or 0) < expected:
+                        return
+                    completed.add(symbol)
+                    if result["inserted"] and result["latest_receipt_ms"] is not None:
+                        self.minute_receipts[symbol, expected] = result["latest_receipt_ms"]
+                        return True
+                    return False
+
+                tasks = [asyncio.create_task(fetch(symbol)) for symbol in pending]
+                try:
+                    for done in asyncio.as_completed(tasks):
+                        if await done:
+                            await self.advance_minutes(server_time)
+                finally:
+                    for task in tasks:
+                        if not task.done():
+                            task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                if set(symbols) <= completed:
+                    finished_bucket = current_bucket
+            except Exception:
+                logger.exception("Closed-minute processing failed")
+            await asyncio.sleep(0.25)
 
     async def repair_v093_gaps(self, server_time):
         """Backfill strategy history and report symbols that must not advance."""
@@ -566,7 +647,7 @@ class DataEngine:
         ):
             await self.fetch_market(server_time)
             if self.ws_task is None or self.ws_task.done():
-                self.ws_client = ToobitMarketWebSocket(lambda: [x["symbol"] for x in self.contracts], self._on_ws_message)
+                self.ws_client = ToobitMarketWebSocket(lambda: [x["symbol"] for x in self.contracts], self._on_ws_message, self.live_prices.set_connected)
                 self.ws_task = asyncio.create_task(self.ws_client.run_forever())
 
         await self.update_bulk_data(server_time)
@@ -578,21 +659,16 @@ class DataEngine:
             self.last_v093_strategy_cycle = time.monotonic()
             from app.trading.v093_service import (
                 initialize_live_cursors, process_new_5m_bos,
-                process_new_5m_candles, process_new_1m_candles,
+                process_new_5m_candles,
                 expire_unactivated_setups, record_equity_snapshot,
             )
             # Scan every eligible Toobit Crypto USDT-SWAP contract. Watchlist is not
             # an eligibility gate for strategy setup creation.
             all_symbols = [item["symbol"] for item in self.contracts]
             await asyncio.to_thread(initialize_live_cursors, all_symbols, server_time)
-            await self.update_v093_1m_data(server_time)
             repair_status = await self.repair_v093_gaps(server_time)
 
             blocked_5m = repair_status["failed_5m_symbols"]
-            blocked_1m = (
-                repair_status["failed_1m_symbols"]
-                | repair_status["missing_1m_cursor_symbols"]
-            )
 
             await asyncio.to_thread(expire_unactivated_setups, server_time)
             await self.evaluate_due_symbols(server_time)
@@ -609,16 +685,15 @@ class DataEngine:
                 all_symbols, server_time, blocked_symbols=blocked_5m
             )
 
-            # Never advance 1m trade/retest processing over an incomplete range.
-            await asyncio.to_thread(
-                process_new_1m_candles,
-                all_symbols, server_time, blocked_symbols=blocked_1m
-            )
+            # Preserve the 5m-before-1m ordering at shared boundaries.
+            self.ready_5m_bucket = server_time // INTERVAL_MS["5m"]
+            await self.advance_minutes(server_time)
             await asyncio.to_thread(record_equity_snapshot, server_time)
 
     async def run_forever(self):
         self.running = True
         self.flush_task = asyncio.create_task(self.flush_quotes())
+        self.minute_task = asyncio.create_task(self.live_minute_loop())
         logger.info("M-CORE DATA ENGINE STARTED")
 
         try:
