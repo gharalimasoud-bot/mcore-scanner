@@ -153,6 +153,7 @@ async def run(variant, root):
                 strategy.process_new_5m_bos(symbols, now)
                 entry.advance_5m(now)
                 transaction.refresh_entry_symbols()
+                transaction.refresh_active_trade_symbols()
                 five_minute_done = time.monotonic_ns()
                 if variant == "lab-c":
                     cutoffs = {symbol: pending[0][1] for symbol, pending in deferred.items()}
@@ -191,6 +192,8 @@ async def run(variant, root):
                                   updated_at_ms=event["observed"])
                 if symbol in transaction.entry_symbols:
                     entry.tick(symbol, price, timestamp)
+                if symbol in transaction.active_trade_symbols:
+                    strategy.process_corrective_price_tick(symbol, price, timestamp)
                 if variant == "lab-c":
                     if strategy.execution_symbol_is_relevant(symbol):
                         if symbol in deferred:

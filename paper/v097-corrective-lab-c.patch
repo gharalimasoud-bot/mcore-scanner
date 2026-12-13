@@ -1,0 +1,72 @@
+--- a/app/trading/v093_service.py
++++ b/app/trading/v093_service.py
+@@ -25,6 +25,7 @@
+     EXPERIMENTAL_V0963, LEDGER_REVISIONS, LIVE_RETEST_REVISION, PRIMARY_V0963, RSI5M_OB65_V0963, RSI5M_REVISIONS, STRUCTURAL_STOP_REVISIONS, TP1_MARGIN_60_REVISION, TP1_MARGIN_REVISION, TTL180_MTF_REVISIONS, V0963_REVISIONS, V0965,
+ )
+ from app.strategy import variant_b
++from app.trading import corrective_v097
+ from app.trading.paper_risk import admission_margin, btc_intervals, slot_allocation as paper_slot_allocation
+ from app.trading.structural_stop import MarginThreshold60Trade, MarginThresholdTrade, StructuralStopTrade, get_price_tick
+ from app.trading.v0962_accounting import (
+@@ -1364,13 +1365,7 @@
+     trade.stop_pending_since = activation_at_ms
+     revised_stop = setup.get("_v097_stop")
+     if revised_stop is not None:
+-        average = setup["_v097_atr"]
+-        if average > 0 and abs(trade.entry - revised_stop) > variant_b.MAX_STOP_DISTANCE_ATR * average:
+-            _set_setup_status(setup["ob_id"], "REJECTED_STOP_TOO_WIDE")
+-            _record_setup_event(setup["ob_id"], "STOP_DISTANCE_REJECTED", activation_at_ms,
+-                                {"distance": abs(trade.entry-revised_stop), "max_atr": variant_b.MAX_STOP_DISTANCE_ATR})
+-            return False
+-        trade.set_initial_stop(revised_stop, activation_at_ms, "confirmed_structural_swing")
++        trade.set_initial_stop(revised_stop, activation_at_ms, corrective_v097.ENTRY_STOP_REASON)
+     else:
+         candles_1m = _candles_since(setup["symbol"], setup["created_at_ms"], activation_at_ms - 60_000)
+         # Use a 1m swing confirmed at/before entry, formed after the OB break.
+@@ -1450,7 +1445,7 @@
+                          "slot_limit_for_direction": direction_slot_limit,
+                          **({"trigger_tick_price": setup["_v097_trigger"], "trigger_tick_ms": activation_at_ms,
+                              "entry_reference": trade.entry, "swing_at_ms": setup["_v097_swing_ms"],
+-                             "entry_rule_version": 2} if revised_stop is not None else {})})
++                             "entry_rule_version": 3} if revised_stop is not None else {})})
+     return True
+
+
+@@ -2030,7 +2025,37 @@
+                        (trade.status, trade.trade_id))
+
+
++def _process_corrective_candle(trade, candle):
++    def swing_stop(trade, candle_open, level, fill):
++        with get_db() as db:
++            setup = db.execute("SELECT created_at_ms FROM ob_setups WHERE trade_id=?", (trade.trade_id,)).fetchone()
++        if setup is None:
++            return None
++        candles = _candles_since(trade.symbol, setup["created_at_ms"], candle_open)
++        return corrective_v097.confirmed_cycle_stop(
++            trade, candles, candle_open + 60_000, level, fill,
++            variant_b.confirmed_pivots, variant_b.atr, variant_b.calculate_cycle_stop,
++        )
++
++    return corrective_v097.process_candle(trade, candle, swing_stop, variant_b.TARGET_RR, variant_b.net_target_prices)
++
++
++def process_corrective_price_tick(symbol, price, timestamp):
++    with get_db() as db:
++        rows = db.execute("""SELECT trade_id FROM v093_trades
++            WHERE symbol=? AND status='ACTIVE' AND opened_at_ms<=?""", (symbol, timestamp)).fetchall()
++        for row in rows:
++            trade = _load_trade(row["trade_id"])
++            if not isinstance(trade, variant_b.Trade):
++                continue
++            events = corrective_v097.close_on_price(trade, price, timestamp, variant_b.net_pnl)
++            if events:
++                _save_trade(trade, timestamp, events)
++
++
+ def _process_cycling_candle(trade, candle):
++    if corrective_v097.uses_corrective_cycles(trade):
++        return _process_corrective_candle(trade, candle)
+     trade_id = trade.trade_id
+     symbol = trade.symbol
+     candle_close_ms = candle.timestamp + 60_000

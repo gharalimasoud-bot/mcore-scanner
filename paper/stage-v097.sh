@@ -19,12 +19,12 @@ done
 lab="$temp/lab-c"
 mkdir "$lab"
 git -C "$checkout" archive "$base" app requirements.txt scripts/init_v0965_paper.py | tar -xf - -C "$lab"
-(cd "$lab" && GIT_CEILING_DIRECTORIES="$temp" git apply "$paper/lab-c-cyclic-exits.patch" "$paper/v097-lab-c.patch" "$paper/v097-entry-lab-c.patch" "$paper/v097-feed-lab-c.patch")
+(cd "$lab" && GIT_CEILING_DIRECTORIES="$temp" git apply "$paper/lab-c-cyclic-exits.patch" "$paper/v097-lab-c.patch" "$paper/v097-entry-lab-c.patch" "$paper/v097-feed-lab-c.patch" && GIT_CEILING_DIRECTORIES="$temp" git apply "$paper/v097-corrective-lab-c.patch")
 git -C "$scanner" show "$old_b:paper/B/app/strategy/ob_hybrid.py" > "$lab/app/strategy/variant_b.py"
-cp "$paper/B/app/trading/paper_risk.py" "$lab/app/trading/"
+cp "$paper/B/app/trading/"{paper_risk,corrective_v097}.py "$lab/app/trading/"
 printf '%s\n' "$base" > "$lab/SOURCE_COMMIT"
 main="$temp/main"
 cp "$lab"/app/web/{index.html,chart.py,chart.html,chart.js} "$main/app/web/"
 cp -R "$lab/app/web/vendor" "$main/app/web/"
-(cd "$main" && GIT_CEILING_DIRECTORIES="$temp" git apply "$paper/v097-main-ui.patch" "$paper/v097-equity-ui.patch")
+(cd "$main" && GIT_CEILING_DIRECTORIES="$temp" git apply "$paper/v097-main-ui.patch" "$paper/v097-equity-ui.patch" && GIT_CEILING_DIRECTORIES="$temp" git apply "$paper/v097-corrective-main-ui.patch")
 mv "$temp" "$destination"

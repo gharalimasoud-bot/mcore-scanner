@@ -76,7 +76,7 @@ def b_fills(row, events, rate):
             details = json.loads(event["details_json"] or "{}")
             total = details.get("closed_quantity")
             quantity = remaining / 2 if total is None else remaining - (row["initial_quantity"] - total)
-        elif kind in ("STOP_LOSS", "EMERGENCY_STOP", "MANUAL_CLOSE"):
+        elif kind in ("STOP_LOSS", "EMERGENCY_STOP", "MANUAL_CLOSE", "HARD_LOSS", "FALLBACK_STOP_TOUCH"):
             quantity = remaining
         else:
             continue

@@ -49,10 +49,18 @@ class ObservationTransaction:
         self.batch_checkpoint = None
         self.db.create_function("execution_mark_ns", 0, time.time_ns)
         self.db.create_function("execution_context_value", 1, lambda index: self.execution_context[index])
+        self.active_trade_symbols = set()
+        self.refresh_active_trade_symbols()
+        self.db.create_function("remember_open_trade", 1, self.active_trade_symbols.add)
         self.entry_symbols = set()
         self.db.create_function("remember_waiting_entry", 1, self.entry_symbols.add)
         if self.db.execute("SELECT 1 FROM sqlite_schema WHERE name='ob_setups'").fetchone():
             self.refresh_entry_symbols()
+            self.db.executescript("""
+                CREATE TEMP TRIGGER remember_active_trade AFTER INSERT ON main.v093_trades
+                WHEN NEW.status='ACTIVE'
+                BEGIN SELECT remember_open_trade(NEW.symbol); END;
+            """)
             self.db.executescript("""
                 CREATE TEMP TRIGGER remember_entry_insert AFTER INSERT ON main.ob_setups
                 WHEN NEW.status='WAITING_1M_RETEST'
@@ -91,7 +99,7 @@ class ObservationTransaction:
             END;
             CREATE TEMP TRIGGER measure_exit AFTER INSERT ON main.v093_trade_events
             WHEN execution_context_value(0) IS NOT NULL AND NEW.pnl IS NOT NULL AND NEW.price IS NOT NULL AND
-                (NEW.event_type IN ('STOP_LOSS','EMERGENCY_STOP') OR
+                (NEW.event_type IN ('STOP_LOSS','EMERGENCY_STOP','HARD_LOSS','FALLBACK_STOP_TOUCH') OR
                  (NEW.event_type GLOB 'TP[1-9]*' AND substr(NEW.event_type,3) NOT GLOB '*[^0-9]*'))
             BEGIN
                 INSERT INTO paper_execution_latency
@@ -118,6 +126,14 @@ class ObservationTransaction:
         self.entry_symbols.clear()
         self.entry_symbols.update(row[0] for row in self.db.execute(
             "SELECT DISTINCT symbol FROM ob_setups WHERE status='WAITING_1M_RETEST'"
+        ))
+
+    def refresh_active_trade_symbols(self):
+        if not {"status", "symbol"} <= {row[1] for row in self.db.execute("PRAGMA table_info(v093_trades)")}:
+            return
+        self.active_trade_symbols.clear()
+        self.active_trade_symbols.update(row[0] for row in self.db.execute(
+            "SELECT DISTINCT symbol FROM v093_trades WHERE status='ACTIVE'"
         ))
 
     @contextmanager

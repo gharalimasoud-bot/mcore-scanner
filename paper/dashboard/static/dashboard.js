@@ -89,7 +89,8 @@ function fieldsFor(item, kind) {
     ["Current mark", fmt(item.mark, price)], ["Stop", fmt(item.stop_loss, price)],
     ["Margin (USDT)", fmt(item.margin_usd)], ["Unrealized", fmt(item.unrealized)],
     ["Gross realized", fmt(item.gross)], ["Net realized", fmt(item.net)],
-    ["Fees", fmt(item.fees)], ["Realized RR", fmt(item.rr)],
+    ["Entry fee", fmt(item.entry_fee)], ["Exit fees", fmt(item.exit_fees)],
+    ["Total fees", fmt(item.fees)], ["Realized RR", fmt(item.rr)],
     ["Targets reached", fmt(item.target_index, integer)], ["Swing cycle", fmt(item.cycle_number, integer)],
     ["Target prices", item.targets?.map(v => fmt(v, price)).join(" · ") || missing],
     ["Accounting", item.accounting_complete ? "Reconciled" : "Incomplete"]

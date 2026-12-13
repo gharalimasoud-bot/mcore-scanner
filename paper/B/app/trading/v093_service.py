@@ -7,7 +7,7 @@ import fcntl
 import json
 import uuid
 import time
-from math import isfinite
+from math import isclose, isfinite
 from typing import Iterable
 
 from app.core import database
@@ -22,6 +22,7 @@ from app.strategy.ob_hybrid import (
 )
 
 from app.trading.paper_profile import DIRECTION_MINIMUM, OB_MINIMUM_EXCLUSIVE
+from app.trading import corrective_v097
 from app.trading.paper_risk import INITIAL_EQUITY, admission_margin, btc_intervals, slot_allocation
 SETUP_TTL_MS = 4 * 60 * 60 * 1000
 MIN_WAITING_OB_SCORE = OB_MINIMUM_EXCLUSIVE
@@ -605,14 +606,7 @@ def _activate_setup(setup: dict, activation_at_ms: int, price: float) -> bool:
         if admission_margin(db, setup["symbol"], setup["direction"], activation_at_ms, _paper_mark) is None:
             return False
     revised_stop = setup.get("_v097_stop")
-    if revised_stop is not None:
-        average = setup["_v097_atr"]
-        if average > 0 and abs(price - revised_stop) > MAX_STOP_DISTANCE_ATR * average:
-            _set_setup_status(setup["ob_id"], "REJECTED_STOP_TOO_WIDE")
-            _record_setup_event(setup["ob_id"], "STOP_DISTANCE_REJECTED", activation_at_ms,
-                                {"distance": abs(price - revised_stop), "max_atr": MAX_STOP_DISTANCE_ATR})
-            return False
-    else:
+    if revised_stop is None:
         candles_1m = _candles_since(setup["symbol"], setup["created_at_ms"], activation_at_ms // 60_000 * 60_000 - 60_000)
         # Use a 1m swing confirmed at/before entry, formed after the OB break.
         pivots = [p for p in confirmed_pivots(candles_1m, "1m")
@@ -642,7 +636,7 @@ def _activate_setup(setup: dict, activation_at_ms: int, price: float) -> bool:
                       margin, LEVERAGE, fee_rate=PAPER_FEE_RATE)
         trade.stop_pending_since = activation_at_ms
         if revised_stop is not None:
-            trade.set_initial_stop(revised_stop, activation_at_ms, "confirmed_structural_swing")
+            trade.set_initial_stop(revised_stop, activation_at_ms, corrective_v097.ENTRY_STOP_REASON)
         elif swing:
             trade.update_stop_after_confirmed_swing(swing, _ob_from_row(setup), average,
                                                     recorded_at_ms=activation_at_ms)
@@ -669,7 +663,7 @@ def _activate_setup(setup: dict, activation_at_ms: int, price: float) -> bool:
                          "stop_pending": trade.stop is None,
                          **({"trigger_tick_price": setup["_v097_trigger"], "trigger_tick_ms": activation_at_ms,
                              "entry_reference": price, "swing_at_ms": setup["_v097_swing_ms"],
-                             "entry_rule_version": 2} if revised_stop is not None else {})})
+                             "entry_rule_version": 3} if revised_stop is not None else {})})
     return True
 
 
@@ -863,13 +857,6 @@ def _load_trade(trade_id: str) -> Trade:
     if trade.initial_stop is not None and trade.cycle_number == 0:
         trade.cycle_number = 1
         trade.cycle_entry_price = trade.entry
-        if trade.target_index < 4:
-            sign = 1.0 if trade.direction == "LONG" else -1.0
-            fresh_cycle_targets = net_target_prices(trade.entry, trade.initial_stop, sign, trade.fee_rate)
-            if len(trade.targets) < 4:
-                trade.targets = fresh_cycle_targets
-            else:
-                trade.targets[:4] = fresh_cycle_targets
     trade.realized_pnl = row["realized_pnl"]
     trade.status = row["status"]
     trade.stop_pending_since = row["stop_pending_since_ms"]
@@ -905,6 +892,32 @@ def _save_trade(trade: Trade, timestamp: int, events: list[dict]) -> None:
         if trade.status != "ACTIVE":
             db.execute("UPDATE ob_setups SET status=? WHERE trade_id=?",
                        (trade.status, trade.trade_id))
+
+
+def _process_corrective_candle(trade, candle):
+    def swing_stop(trade, candle_open, level, fill):
+        with get_db() as db:
+            setup = db.execute("SELECT created_at_ms FROM ob_setups WHERE trade_id=?", (trade.trade_id,)).fetchone()
+        if setup is None:
+            return None
+        candles = _candles_since(trade.symbol, setup["created_at_ms"], candle_open)
+        return corrective_v097.confirmed_cycle_stop(
+            trade, candles, candle_open + 60_000, level, fill,
+            confirmed_pivots, atr, calculate_cycle_stop,
+        )
+
+    return corrective_v097.process_candle(trade, candle, swing_stop, TARGET_RR, net_target_prices)
+
+
+def process_corrective_price_tick(symbol, price, timestamp):
+    with get_db() as db:
+        rows = db.execute("""SELECT trade_id FROM v093_trades
+            WHERE symbol=? AND status='ACTIVE' AND opened_at_ms<=?""", (symbol, timestamp)).fetchall()
+        for row in rows:
+            trade = _load_trade(row["trade_id"])
+            events = corrective_v097.close_on_price(trade, price, timestamp, net_pnl)
+            if events:
+                _save_trade(trade, timestamp, events)
 
 
 @contextmanager
@@ -959,6 +972,12 @@ def _process_new_1m_candles(symbols: Iterable[str], server_time: int) -> int:
                                                            (symbol, candle.timestamp)).fetchall()]
                 for trade_id in active_ids:
                     trade = _load_trade(trade_id)
+                    if corrective_v097.uses_corrective_cycles(trade):
+                        events = _process_corrective_candle(trade, candle)
+                        if events:
+                            _save_trade(trade, candle_close_ms, events)
+                        processed += 1
+                        continue
                     events: list[dict] = []
                     stop_set_on_this_candle = False
                     # After each four-target cycle, wait for a fresh 1m pivot formed
@@ -1091,6 +1110,34 @@ def list_v093_setup_history() -> list[dict]:
     return result
 
 
+def _trade_fee_details(trade):
+    quantity = trade["initial_quantity"]
+    if trade["status"] == "VOIDED_STOP_TOO_WIDE":
+        return dict(gross_realized_pnl=0, entry_fee=0, exit_fees=0, total_fees=0, net_realized_pnl=0)
+    entry_fee = quantity * trade["entry_price"] * PAPER_FEE_RATE
+    remaining, exit_fees = quantity, 0.0
+    for event in trade["events"]:
+        if event["pnl"] is None or event["price"] is None:
+            continue
+        kind = event["event_type"]
+        if kind.startswith("TP") and kind[2:].isdigit():
+            closed = event["details"].get("closed_quantity")
+            fill = remaining / 2 if closed is None else remaining - (quantity - closed)
+        elif kind in {"STOP_LOSS", "EMERGENCY_STOP", "MANUAL_CLOSE", "HARD_LOSS", "FALLBACK_STOP_TOUCH"}:
+            fill = remaining
+        else:
+            continue
+        exit_fees += fill * event["price"] * PAPER_FEE_RATE
+        remaining -= fill
+    if not isclose(remaining, trade["remaining_quantity"], abs_tol=1e-10):
+        return dict(gross_realized_pnl=None, entry_fee=entry_fee, exit_fees=None,
+                    total_fees=None, net_realized_pnl=trade["realized_pnl"])
+    realized = trade["realized_pnl"]
+    gross = realized + exit_fees + (quantity - remaining) * trade["entry_price"] * PAPER_FEE_RATE
+    return dict(gross_realized_pnl=gross, entry_fee=entry_fee, exit_fees=exit_fees,
+                total_fees=entry_fee + exit_fees, net_realized_pnl=realized)
+
+
 def list_v093_trades(status: str | None = None) -> list[dict]:
     with get_db() as db:
         if status:
@@ -1116,6 +1163,7 @@ def list_v093_trades(status: str | None = None) -> list[dict]:
             d["direction_score"] = setup["direction_score"]
             d["total_score"] = setup["score"] + setup["direction_score"] if setup["direction_score"] is not None else None
         d["events"] = [dict(e, details={k:v for k,v in json.loads(e["details_json"] or "{}").items() if k != "leverage"}) for e in ev]
+        d.update(_trade_fee_details(d))
         d["current_price"] = float(latest["close"]) if latest else None
         d["current_price_timestamp"] = int(latest["timestamp"]) if latest else None
         if d["current_price"] is not None and d["status"] == "ACTIVE":

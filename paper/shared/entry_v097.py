@@ -3,7 +3,7 @@ from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 import json
 
 TTL_MS = 4 * 60 * 60 * 1000
-VERSION = 2
+VERSION = 3
 PENDING = ("WAITING_5M_CONFIRMATION", "WAITING_1M_RETEST")
 
 
@@ -100,7 +100,8 @@ class EntryRules:
                     if candle["high"] >= setup["ob_low"] and candle["low"] <= setup["ob_high"]:
                         db.execute("""UPDATE ob_setups SET status='WAITING_1M_RETEST',five_min_confirmed_at_ms=?
                                       WHERE ob_id=?""", (closed, setup["ob_id"]))
-                        self.audit(db, setup, "5M_CONFIRMED", closed, candle_open_ms=opened, contact="WICK_OR_BODY")
+                        self.audit(db, setup, "5M_CONFIRMED", closed, candle_open_ms=opened, contact="WICK_OR_BODY",
+                                   close_inside=setup["ob_low"] <= candle["close"] <= setup["ob_high"])
                         break
 
     def structure(self, setup, as_of):
@@ -113,23 +114,19 @@ class EntryRules:
         if key in values:
             return values[key]
         candles = self.strategy._candles_since(symbol, setup["created_at_ms"], as_of - 60_000)
-        if not candles or candles[-1].timestamp + 60_000 != as_of:
-            return None
-        if any(b.timestamp - a.timestamp != 60_000 for a, b in zip(candles, candles[1:])):
-            return None
         wanted = "LOW" if setup["direction"] == "LONG" else "HIGH"
         sign = 1 if wanted == "LOW" else -1
-        entry = setup["ob_high"] if sign > 0 else setup["ob_low"]
-        for swing in reversed(self.strategy.confirmed_pivots(candles, "1m")):
-            if (swing.kind == wanted and setup["created_at_ms"] < swing.pivot_timestamp
-                    and swing.confirmed_timestamp <= as_of):
-                stop = swing_stop(setup["direction"], swing.price, tick_size)
-                if stop is not None and sign * (entry - stop) > 0:
-                    average = self.strategy.atr(candles, 14) or swing.atr_at_pivot
-                    values[key] = (stop, average, swing.pivot_timestamp)
-                    return values[key]
-        values[key] = None
-        return None
+        boundary = setup["ob_low"] if sign > 0 else setup["ob_high"]
+        anchor, pivot_ms = boundary, None
+        if candles and all(b.timestamp - a.timestamp == 60_000 for a, b in zip(candles, candles[1:])):
+            for swing in reversed(self.strategy.confirmed_pivots(candles, "1m")):
+                if (swing.kind == wanted and setup["created_at_ms"] < swing.pivot_timestamp
+                        and swing.confirmed_timestamp <= as_of and sign * (swing.price - boundary) < 0):
+                    anchor, pivot_ms = swing.price, swing.pivot_timestamp
+                    break
+        stop = swing_stop(setup["direction"], anchor, tick_size)
+        values[key] = (stop, pivot_ms) if stop is not None else None
+        return values[key]
 
     def guard(self, db, setup, observed, timestamp, as_of, source):
         structural = self.structure(setup, as_of)
@@ -170,23 +167,30 @@ class EntryRules:
                 break
             state["cursor"] = opened
             closed = opened + 60_000
-            if (opened >= state.get("stop_known_at", float("inf"))
-                    and self.breached(db, setup, state, candle["low" if long else "high"], closed, "CLOSED_1M")):
-                return False
             if (self.guard(db, setup, candle["high" if long else "low"], closed, opened, "CLOSED_1M_EXTREME")
                     or self.guard(db, setup, candle["close"], closed, closed, "CLOSED_1M_CLOSE")):
                 return False
-            if state.get("confirmed") is not None or not (
-                    candle["close"] > edge if long else candle["close"] < edge):
+            if state.get("confirmed") is not None:
                 continue
-            outside, total = body_lengths(setup["direction"], candle["open"], candle["close"], edge)
-            outside += Decimal(state["outside"])
-            total += Decimal(state["total"])
-            state.update(outside=str(outside), total=str(total))
-            if total > 0 and 2 * outside >= total:
+            close = candle["close"]
+            if not state["inside"]:
+                if setup["ob_low"] <= close <= setup["ob_high"]:
+                    state["inside"] = True
+                    self.audit(db, setup, "1M_INSIDE_OB", closed, close=close)
+                continue
+            if not (close > edge if long else close < edge):
+                state.update(outside="0", total="0")
+                continue
+            outside, total = body_lengths(setup["direction"], candle["open"], close, edge)
+            aggregate_outside = outside + Decimal(state["outside"])
+            aggregate_total = total + Decimal(state["total"])
+            state.update(outside=str(aggregate_outside), total=str(aggregate_total))
+            if ((total > 0 and 2 * outside >= total)
+                    or (aggregate_total > 0 and 2 * aggregate_outside >= aggregate_total)):
                 state["confirmed"] = closed
                 db.execute("UPDATE ob_setups SET breakout_close_ms=? WHERE ob_id=?", (closed, setup["ob_id"]))
-                self.audit(db, setup, "1M_BREAKOUT_CONFIRMED", closed, outside_body=str(outside), total_body=str(total))
+                self.audit(db, setup, "1M_BREAKOUT_CONFIRMED", closed, outside_body=str(outside), total_body=str(total),
+                           aggregate_outside=str(aggregate_outside), aggregate_total=str(aggregate_total))
         return state["cursor"] == last_open
 
     def tick(self, symbol, price, timestamp):
@@ -199,8 +203,17 @@ class EntryRules:
                               (symbol, timestamp, TTL_MS, timestamp)).fetchall()
             for row in rows:
                 setup = dict(row)
-                state = (json.loads(row["entry_state"]) if row["entry_state"] else
-                         {"cursor": row["five_min_confirmed_at_ms"] - 60_000, "outside": "0", "total": "0"})
+                if row["entry_state"]:
+                    state = json.loads(row["entry_state"])
+                else:
+                    five_close = row["five_min_confirmed_at_ms"]
+                    candle = db.execute("""SELECT close FROM candles
+                        WHERE symbol=? AND interval='5m' AND timestamp=?""",
+                                        (symbol, five_close - 300_000)).fetchone()
+                    if candle is None:
+                        continue
+                    state = {"cursor": five_close - 60_000, "outside": "0", "total": "0",
+                             "inside": row["ob_low"] <= candle["close"] <= row["ob_high"]}
                 previous = dict(state)
                 if timestamp <= state.get("tick_ms", -1):
                     continue
@@ -212,33 +225,29 @@ class EntryRules:
 
     def advance_tick(self, db, setup, state, price, now):
         as_of = now // 60_000 * 60_000
-        if self.breached(db, setup, state, price, now, "LIVE_TICK"):
+        if self.guard(db, setup, price, now, as_of, "LIVE_TICK"):
             return
-        if self.guard(db, setup, price, now, as_of, "LIVE_TICK") or state.get("confirmed") is None:
+        if state.get("confirmed") is None or now <= state["confirmed"]:
             return
         long = setup["direction"] == "LONG"
         sign = 1 if long else -1
         edge = setup["ob_high"] if long else setup["ob_low"]
-        structure = self.structure(setup, as_of)
-        if "stop" not in state and structure:
-            state.update(stop=structure[0], average=structure[1], swing_ms=structure[2], stop_known_at=now)
-            if self.breached(db, setup, state, price, now, "LIVE_TICK"):
-                return
         previous = state.get("tick")
         state.update(tick=price, tick_ms=now)
-        if "retest" not in state:
-            if setup["ob_low"] <= price <= setup["ob_high"]:
-                state["retest"] = now
-                setup["touch_count"] = int(setup["touch_count"]) + 1
-                db.execute("""UPDATE ob_setups SET touch_count=?,last_touch_at_ms=?,was_inside_ob=1,
-                              retest_confirmed_at_ms=?,retest_touch_price=? WHERE ob_id=?""",
-                           (setup["touch_count"], now, now, price, setup["ob_id"]))
-                self.audit(db, setup, "OB_RETEST_CONFIRMED", now, price=price, touch_count=setup["touch_count"])
+        structure = self.structure(setup, as_of)
+        if structure is None:
             return
-        if ("stop" in state and previous is not None
-                and sign * (edge - previous) >= 0 and sign * (price - edge) >= 0
-                and sign * (price - previous) > 0):
-            setup.update(_v097_stop=state["stop"], _v097_atr=state["average"],
-                         _v097_swing_ms=state["swing_ms"], _v097_trigger=price,
-                         _activation_price=edge)
-            self.activate(setup, now, edge)
+        stop, pivot_ms = structure
+        if self.breached(db, setup, {"stop": stop}, price, now, "LIVE_TICK"):
+            return
+        if sign * (price - edge) > 0 or (previous is not None and sign * (previous - edge) <= 0):
+            return
+        setup["touch_count"] = int(setup["touch_count"]) + 1
+        db.execute("""UPDATE ob_setups SET touch_count=?,last_touch_at_ms=?,was_inside_ob=?,
+                      retest_confirmed_at_ms=?,retest_touch_price=? WHERE ob_id=?""",
+                   (setup["touch_count"], now, int(setup["ob_low"] <= price <= setup["ob_high"]),
+                    now, price, setup["ob_id"]))
+        self.audit(db, setup, "OB_RETEST_CONFIRMED", now, price=price, touch_count=setup["touch_count"])
+        setup.update(_v097_stop=stop, _v097_swing_ms=pivot_ms, _v097_trigger=price,
+                     _activation_price=edge)
+        self.activate(setup, now, edge)

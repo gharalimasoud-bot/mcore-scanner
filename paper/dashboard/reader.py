@@ -205,6 +205,8 @@ class Reader:
                         "stop_loss", "initial_stop", "margin_usd", "target_index", "cycle_number", "remaining_quantity",
                         "entry_ob_score", "direction_score")}
                 view.update(id=row["trade_id"], gross=gross, net=net, fees=fees, rr=trade.rr(net),
+                            entry_fee=trade.entry_fee,
+                            exit_fees=sum(fill.fee for fill in trade.fills) if trade.complete else None,
                             mark=marks.get(row["symbol"]), targets=json.loads(row["targets_json"] or "[]"),
                             unrealized=trade.unrealized(marks.get(row["symbol"]), remaining) if trade.active else None,
                             events=[{k: e[k] for k in ("event_type", "timestamp_ms", "price", "pnl")} for e in events],

@@ -144,7 +144,7 @@ class V093FreshDatabaseTests(unittest.TestCase):
         self.assertIn('CYCLE_SWING_STOP_SET', events)
         self.assertIn('CYCLE_TARGETS_CREATED', events)
 
-    def test_legacy_active_trade_is_migrated_to_new_first_cycle_rr(self):
+    def test_legacy_active_trade_keeps_stored_targets(self):
         with database.get_db() as db:
             db.execute("""INSERT INTO v093_trades(
                 trade_id,ob_id,symbol,direction,entry_price,margin_usd,leverage,
@@ -155,8 +155,7 @@ class V093FreshDatabaseTests(unittest.TestCase):
         trade = _load_trade('legacy-trade')
         self.assertEqual(trade.cycle_number, 1)
         self.assertEqual(trade.cycle_entry_price, 100)
-        for target, rr in zip(trade.targets, (1.4, 1.8, 2.2, 2.6), strict=True):
-            self.assertAlmostEqual(target - 100 - 0.0008 * (100 + target), rr * (10 + 0.0008 * 190))
+        self.assertEqual(trade.targets, [111, 112, 113, 114])
 
     def test_net_partial_and_final_exit_survive_reload(self):
         for direction, sign in (("LONG", 1), ("SHORT", -1)):

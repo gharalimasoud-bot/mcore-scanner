@@ -374,7 +374,7 @@ def test_entry_revision_archives_pending_once_without_deleting_history(tmp_path)
             ("OB_CREATED", 1000), ("STRATEGY_REPLACED", 2000)]
 
 
-def test_entry_body_math_and_structural_stop_do_not_use_the_ob_edge():
+def test_entry_body_math_and_outward_tick_rounding():
     from decimal import Decimal
     from entry_v097 import body_lengths, swing_stop
 
@@ -387,7 +387,8 @@ def test_entry_body_math_and_structural_stop_do_not_use_the_ob_edge():
 
 @pytest.mark.parametrize("direction", ["LONG", "SHORT"])
 @pytest.mark.parametrize("outcome", ["entry", "stop", "expiry"])
-def test_v097_entry_sequence_in_every_profile(tmp_path, comparison, direction, outcome):
+@pytest.mark.parametrize("five_inside", [False, True])
+def test_v097_entry_sequence_in_every_profile(tmp_path, comparison, direction, outcome, five_inside):
     symbol = "PARITY-SWAP-USDT"
     start = 90_000_000
     confirmation = start + 600_000
@@ -448,7 +449,7 @@ def test_v097_entry_sequence_in_every_profile(tmp_path, comparison, direction, o
                     details = db.execute("""SELECT details_json FROM v093_setup_events
                                            WHERE ob_id='parity' AND event_type='TRADE_ACTIVATED'""").fetchone()
                     audit = json.loads(details[0])
-                    assert audit["trigger_tick_price"] == mirror(100.2), variant
+                    assert audit["trigger_tick_price"] == edge, variant
                     assert audit["entry_reference"] == edge and audit["trigger_tick_ms"] == fill, variant
 
     histories = []
@@ -457,7 +458,8 @@ def test_v097_entry_sequence_in_every_profile(tmp_path, comparison, direction, o
         rows = [candle(at, 97, 97) for at in range(end - count * duration, end, duration)]
         if interval == "5m":
             rows[-2] = candle(start, 104, 104)
-            rows[-1] = candle(start + duration, 104, 104, low=100)
+            rows[-1] = (candle(start + duration, 104, 99) if five_inside
+                        else candle(start + duration, 104, 104, low=100))
         if interval == "1m":
             rows[-5] = candle(confirmation - 5 * duration, 97, 97, low=92)
             rows[-1] = candle(confirmation - duration, 100, 103)
@@ -469,28 +471,47 @@ def test_v097_entry_sequence_in_every_profile(tmp_path, comparison, direction, o
     deliver(tmp_path, comparison, [market("5m", five[-1]), clock(confirmation), price(98, confirmation + 1)])
     verify(("WAITING_1M_RETEST", confirmation, None, 0))
 
-    # An out-of-order second minute is insufficient while the first is missing.
-    # The first contributes 1/4 and the second 2/2, so the total is exactly 3/6.
-    first = candle(confirmation, 97, 101)
-    second = candle(confirmation + 60_000, 100, 102)
-    breakout = confirmation + 120_000
+    first_open = confirmation
+    if not five_inside:
+        rejected = candle(confirmation, 100, 103)
+        inside = candle(confirmation + 60_000, 99, 99)
+        first_open += 120_000
+        deliver(tmp_path, comparison, [market("1m", rejected), price(100, confirmation + 60_001)])
+        verify(("WAITING_1M_RETEST", confirmation, None, 0))
+        deliver(tmp_path, comparison, [market("1m", inside), price(100, first_open + 1)])
+        verify(("WAITING_1M_RETEST", confirmation, None, 0))
+
+    # The first eligible candle contributes 1/4 and the second 2/2.
+    # Duplicated and delivered-out-of-order observations contribute only once.
+    first = candle(first_open, 97, 101)
+    second = candle(first_open + 60_000, 100, 102)
+    breakout = first_open + 120_000
     deliver(tmp_path, comparison, [market("1m", second), price(98, breakout + 1)])
     verify(("WAITING_1M_RETEST", confirmation, None, 0))
     deliver(tmp_path, comparison, [market("1m", first), market("1m", first), price(102, breakout + 2)])
     verify(("WAITING_1M_RETEST", confirmation, breakout, 0))
+    for variant, path in db_paths.items():
+        with sqlite3.connect(path) as db:
+            details = json.loads(db.execute("""SELECT details_json FROM v093_setup_events
+                WHERE event_type='1M_BREAKOUT_CONFIRMED' AND ob_id='parity'""").fetchone()[0])
+            assert float(details["aggregate_outside"]) == 3, variant
+            assert float(details["aggregate_total"]) == 6, variant
 
-    # A down-cross into the OB only retests. Passing the opposite edge,
-    # then bouncing inside, cannot enter. Replays use the stored state.
-    deliver(tmp_path, comparison, [price(100, breakout + 3), price(94.5, breakout + 4),
-                                  price(98, breakout + 5), price(99.9, breakout + 6)])
-    verify(("WAITING_1M_RETEST", confirmation, breakout, 1))
     if outcome == "entry":
-        deliver(tmp_path, comparison, [price(100.2, breakout + 7)])
-        verify(("ACTIVE", confirmation, breakout, 1), fill=breakout + 7)
+        deliver(tmp_path, comparison, [price(100, breakout + 3), price(100, breakout + 3)])
+        verify(("ACTIVE", confirmation, breakout, 1), fill=breakout + 3)
+        deliver(tmp_path, comparison, [price(97, breakout + 4), price(96, breakout + 5)])
+        for variant, path in db_paths.items():
+            with sqlite3.connect(path) as db:
+                closed, remaining, net = db.execute(
+                    "SELECT closed_at_ms,remaining_quantity,realized_pnl FROM v093_trades").fetchone()
+                assert closed == breakout + 4 and remaining == 0 and net < -12.5, variant
+                assert db.execute("SELECT event_type FROM v093_trade_events WHERE pnl IS NOT NULL").fetchall() == [
+                    ("HARD_LOSS",)], variant
     elif outcome == "stop":
-        deliver(tmp_path, comparison, [price(91, breakout + 7), price(100.2, breakout + 8)])
-        verify(("INVALIDATED", confirmation, breakout, 1))
+        deliver(tmp_path, comparison, [price(91, breakout + 3)])
+        verify(("INVALIDATED", confirmation, breakout, 0))
     else:
         expires = start + 14_400_000
-        deliver(tmp_path, comparison, [price(100.2, expires), clock(expires)])
-        verify(("EXPIRED", confirmation, breakout, 1))
+        deliver(tmp_path, comparison, [price(100, expires), clock(expires)])
+        verify(("EXPIRED", confirmation, breakout, 0))

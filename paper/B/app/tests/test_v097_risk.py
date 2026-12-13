@@ -7,8 +7,8 @@ from app.trading.paper_risk import admission_margin, btc_intervals, slot_allocat
 
 @pytest.mark.parametrize(("five", "fifteen", "hour", "distance", "expected"), [
     (None, "BULLISH", "BULLISH", None, (5, 5)),
-    ("BULLISH", "BULLISH", "BULLISH", -0.5, (5, 5)),
-    ("BEARISH", "BEARISH", "BEARISH", 0, (5, 5)),
+    ("BULLISH", "BULLISH", "BULLISH", -0.5, (8, 2)),
+    ("BEARISH", "BEARISH", "BEARISH", 0, (3, 7)),
     ("BULLISH", None, "BULLISH", 0.5, (6, 4)),
     ("BULLISH", "BEARISH", "BEARISH", 0.5, (5, 5)),
     ("BEARISH", "BEARISH", "BULLISH", -0.5, (4, 6)),

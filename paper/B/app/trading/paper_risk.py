@@ -19,10 +19,7 @@ def slot_allocation(intervals):
     higher = direction("15m"), direction("1h")
     distance = (intervals.get("5m") or {}).get("distance_percent")
     aligned = bias in ("BULLISH", "BEARISH")
-    if aligned and distance is not None:
-        aligned = distance > 0 if bias == "BULLISH" else distance < 0
-    higher_opposes = higher[0] == higher[1] and higher[0] in ("BULLISH", "BEARISH") and higher[0] != bias
-    if not aligned or higher_opposes:
+    if not aligned or bias not in higher:
         bias, same, opposite, alignment = "MIXED", 5, 5, "FALLBACK"
     elif higher != (bias, bias):
         same, opposite, alignment = 6, 4, "PARTIAL"
