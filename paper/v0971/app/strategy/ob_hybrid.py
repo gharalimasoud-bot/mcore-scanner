@@ -20,9 +20,24 @@ MAX_OB_CANDLES_BEFORE_BOS = 5
 MIN_DISPLACEMENT_ATR = 1.0
 EXTERNAL_SWING_ATR = 1.5
 from app.trading.paper_risk import FEE_RATE
+from app.trading import cyclic_exits
 
 MIN_SCORE = 50.0  # minimum structural score: BOS + displacement + freshness
-TARGET_RR = (2.0, 4.0, 8.0, 12.0, 16.0, 20.0, 25.0, 40.0)
+TARGET_RR = (1.4, 1.8, 2.2, 2.6)
+
+
+def net_target_prices(reference: float, stop: float, sign: float, fee_rate: float) -> list[float]:
+    distance = abs(reference - stop)
+    if not fee_rate:
+        return [reference + sign * distance * rr for rr in TARGET_RR]
+    risk_per_unit = distance + fee_rate * (reference + stop)
+    return [
+        (reference * (1 + sign * fee_rate) + sign * rr * risk_per_unit)
+        / (1 - sign * fee_rate)
+        for rr in TARGET_RR
+    ]
+
+
 LEVERAGE = 10.0
 
 SWING_MIN_ATR = {"1m": 0.5, "5m": 0.7, "15m": 0.8, "1h": 1.0, "4h": 1.0}
@@ -101,6 +116,13 @@ def calculate_initial_stop(direction: Direction, swing: Swing, ob: OrderBlock, a
     return max(swing.price, ob.high) + buffer
 
 
+def calculate_cycle_stop(direction: Direction, swing: Swing, atr_1m: float) -> Optional[float]:
+    if atr_1m <= 0:
+        return None
+    buffer = atr_1m * ATR_BUFFER_MULTIPLIER
+    return swing.price - buffer if direction == "LONG" else swing.price + buffer
+
+
 @dataclass
 class Trade:
     trade_id: str
@@ -121,11 +143,16 @@ class Trade:
     status: str = "ACTIVE"
     stop_updates: list[dict] = field(default_factory=list)
 
+    cycle_number: int = 1
+    cycle_entry_price: float = field(init=False)
+    cycle_pending_since_ms: Optional[int] = None
+
     def __post_init__(self) -> None:
         if self.entry <= 0 or self.margin_usd <= 0 or self.leverage <= 0:
             raise ValueError("entry, margin and leverage must be positive")
         self.initial_quantity = self.margin_usd * self.leverage / self.entry
         self.remaining_quantity = self.initial_quantity
+        self.cycle_entry_price = self.entry
 
     def set_initial_stop(self, stop: float, timestamp: int, reason: str) -> None:
         if self.stop is not None or self.status != "ACTIVE":
@@ -134,11 +161,10 @@ class Trade:
             raise ValueError("LONG stop must be below entry")
         if self.direction == "SHORT" and not stop > self.entry:
             raise ValueError("SHORT stop must be above entry")
-        risk = abs(self.entry - stop)
         self.initial_stop = self.stop = stop
         self.stop_pending_since = None
         sign = 1.0 if self.direction == "LONG" else -1.0
-        self.targets = [self.entry + sign * risk * rr for rr in TARGET_RR]
+        self.targets = net_target_prices(self.entry, stop, sign, FEE_RATE)
         self.stop_updates.append({"timestamp": timestamp, "stop": stop, "reason": reason,
                                   "reference_price": self.entry})
 
@@ -160,48 +186,8 @@ class Trade:
                               "confirmed_1m_swing_plus_ob_boundary_atr_buffer")
         return self.stop
 
-    def process_candle(self, candle: Candle) -> list[dict]:
-        """Process one chronological closed 1m candle; stop wins same-candle ties."""
-        events: list[dict] = []
-        if self.status != "ACTIVE":
-            return events
-        if self.stop is not None:
-            # Stop is tested only on a fully closed 1m candle; execution uses its close.
-            stop_hit = candle.close < self.stop if self.direction == "LONG" else candle.close > self.stop
-            if stop_hit:
-                pnl = self._close_fraction(1.0, candle.close)
-                self.status = "STOPPED OUT"
-                events.append({"type": "STOP_LOSS", "timestamp": candle.timestamp + TIMEFRAME_MS["1m"],
-                               "price": candle.close, "pnl": pnl})
-                return events
-
-        while self.target_index < len(self.targets):
-            target = self.targets[self.target_index]
-            hit = candle.high >= target if self.direction == "LONG" else candle.low <= target
-            if not hit:
-                break
-            global_index = self.target_index + 1
-            pnl = self._close_fraction(1.0 if global_index == 8 else 0.5, target)
-            events.append({"type": f"TP{global_index}", "timestamp": candle.timestamp + TIMEFRAME_MS["1m"],
-                           "price": target, "pnl": pnl,
-                           "closed_quantity": self.initial_quantity - self.remaining_quantity,
-                           "target_index": global_index, "rr": TARGET_RR[global_index - 1]})
-            # Fixed stop progression: TP1/2 -> Entry; TP3/4 -> TP1;
-            # TP5/6 -> TP3; TP7 -> TP5. TP8 closes the remaining position.
-            stop_reference = {1: self.entry, 2: self.entry, 3: self.targets[0],
-                              4: self.targets[0], 5: self.targets[2], 6: self.targets[2],
-                              7: self.targets[4]}
-            if global_index in stop_reference and self.stop is not None:
-                self.stop = stop_reference[global_index]
-                events.append({"type": f"STOP_TO_TP{global_index if global_index in (1,2) else (1 if global_index in (3,4) else (3 if global_index in (5,6) else 5))}",
-                               "timestamp": candle.timestamp + TIMEFRAME_MS["1m"], "stop": self.stop})
-            self.target_index += 1
-            if global_index == 8:
-                self.remaining_quantity = 0.0
-                self.status = "CLOSED"
-                events.append({"type":"TRADE_CLOSED","timestamp":candle.timestamp+TIMEFRAME_MS["1m"],"price":target,"reason":"TP8_COMPLETED"})
-                break
-        return events
+    def process_candle(self, candle: Candle, swing_stop) -> list[dict]:
+        return cyclic_exits.process_candle(self, candle, swing_stop, TARGET_RR, net_target_prices, FEE_RATE)
 
     def _close_fraction(self, fraction: float, price: float) -> float:
         qty = self.remaining_quantity if fraction >= 1.0 else self.remaining_quantity * fraction

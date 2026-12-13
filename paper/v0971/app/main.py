@@ -205,7 +205,7 @@ def _overview_trade_summary(trade):
     closed_at = trade.get("closed_at_ms")
     final_event = next(
         (e for e in reversed(events)
-         if e.get("event_type") in ("STOP_LOSS", "MANUAL_CLOSE", "TRADE_CLOSED")),
+         if e.get("event_type") in ("STOP_LOSS", "MANUAL_CLOSE", "TRADE_CLOSED", "FALLBACK_STOP_TOUCH")),
         None,
     )
     exit_price = None

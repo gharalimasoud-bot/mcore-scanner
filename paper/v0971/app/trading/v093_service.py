@@ -49,9 +49,10 @@ def get_db():
 
 
 
+from app.trading import cyclic_exits
 from app.strategy.ob_hybrid import (
     Candle, OrderBlock, Trade, Swing, build_hybrid_ob, atr, confirmed_pivots,
-    confirmation_body_percent, ob_invalidated, TARGET_RR,
+    confirmation_body_percent, ob_invalidated, calculate_cycle_stop,
     LEVERAGE, MAX_STOP_DISTANCE_ATR, calculate_initial_stop,
 )
 
@@ -62,7 +63,7 @@ from app.trading.paper_risk import (
 MAX_OPEN_TRADES = 10
 SETUP_TTL_MS = 60 * 60 * 1000
 BASE_STRATEGY_REVISION = "v0.971"
-STRATEGY_REVISION = "v0.971-direction60-ob60"
+STRATEGY_REVISION = "v0.971-direction60-ob60-cyclic-exits"
 SIGNAL_MIN_OB_SCORE = 60.0
 SIGNAL_MIN_TOTAL_SCORE = 100.0
 SIGNAL_MIN_DIRECTION_SCORE = 60.0
@@ -182,6 +183,9 @@ def init_v093_schema() -> None:
         trade_columns = {r["name"] for r in db.execute("PRAGMA table_info(v093_trades)").fetchall()}
         for name, declaration in (
             ("capacity_released", "INTEGER NOT NULL DEFAULT 0"),
+            ("cycle_number", "INTEGER NOT NULL DEFAULT 1"),
+            ("cycle_entry_price", "REAL"),
+            ("cycle_pending_since_ms", "INTEGER"),
             ("exit_fees", "REAL NOT NULL DEFAULT 0"),
             ("btc_sma_snapshot_json", "TEXT NOT NULL DEFAULT '{}'"),
             ("entry_ob_score", "REAL NOT NULL DEFAULT 0"),
@@ -784,11 +788,9 @@ def _load_trade(trade_id: str) -> Trade:
     trade.initial_stop = row["initial_stop"]
     trade.targets = json.loads(row["targets_json"] or "[]")
     trade.target_index = row["target_index"]
-    # Upgrade older four-target / repeating-cycle rows to the single fixed TP8 ladder.
-    if trade.initial_stop is not None and len(trade.targets) != len(TARGET_RR):
-        risk = abs(trade.entry - trade.initial_stop)
-        sign = 1.0 if trade.direction == "LONG" else -1.0
-        trade.targets = [trade.entry + sign * risk * rr for rr in TARGET_RR]
+    trade.cycle_number = row["cycle_number"]
+    trade.cycle_entry_price = row["cycle_entry_price"] if row["cycle_entry_price"] is not None else trade.entry
+    trade.cycle_pending_since_ms = row["cycle_pending_since_ms"]
     trade.realized_pnl = row["realized_pnl"]
     trade.exit_fees = row["exit_fees"]
     trade.status = row["status"]
@@ -802,6 +804,7 @@ def _save_trade(trade: Trade, timestamp: int, events: list[dict]) -> None:
         db.execute("""UPDATE v093_trades SET remaining_quantity=?,initial_stop=?,stop_loss=?,
             targets_json=?,target_index=?,realized_pnl=?,exit_fees=?,status=?,closed_at_ms=?,
             stop_pending_since_ms=?,stop_updates_json=?,
+            cycle_number=?,cycle_entry_price=?,cycle_pending_since_ms=?,
             capacity_released=CASE
                 WHEN capacity_released=1 OR ?=1 THEN 1 ELSE 0 END
             WHERE trade_id=?""",
@@ -809,6 +812,7 @@ def _save_trade(trade: Trade, timestamp: int, events: list[dict]) -> None:
              trade.target_index, trade.realized_pnl, trade.exit_fees, trade.status,
              timestamp if trade.status != "ACTIVE" else None, trade.stop_pending_since,
              json.dumps(trade.stop_updates),
+             trade.cycle_number, trade.cycle_entry_price, trade.cycle_pending_since_ms,
              1 if any(e.get("type") == "TP1" for e in events) else 0,
              trade.trade_id))
         for event in events:
@@ -823,6 +827,39 @@ def _save_trade(trade: Trade, timestamp: int, events: list[dict]) -> None:
         if trade.status != "ACTIVE":
             db.execute("UPDATE ob_setups SET status=? WHERE trade_id=?",
                        (trade.status, trade.trade_id))
+
+
+def _cycle_swing_stop(trade, candle_open, level, fill):
+    with get_db() as db:
+        setup = db.execute("SELECT created_at_ms FROM ob_setups WHERE trade_id=?", (trade.trade_id,)).fetchone()
+    if setup is None:
+        return None
+    candles = _candles_since(trade.symbol, setup["created_at_ms"], candle_open)
+    return cyclic_exits.confirmed_cycle_stop(
+        trade, candles, candle_open + 60_000, level, fill,
+        confirmed_pivots, atr, calculate_cycle_stop,
+    )
+
+
+def process_fallback_quotes(quotes):
+    """Apply live touches only to trades with an armed fallback stop."""
+    if not quotes:
+        return
+    with get_db() as db:
+        rows = db.execute("""SELECT trade_id, symbol FROM v093_trades
+            WHERE status='ACTIVE' AND json_extract(stop_updates_json, '$[#-1].reason') IN (?,?)""",
+            tuple(sorted(cyclic_exits.TOUCH_REASONS))).fetchall()
+        candidates = [row for row in rows if row["symbol"] in quotes]
+        if not candidates:
+            return
+        db.execute("BEGIN IMMEDIATE")
+        for row in candidates:
+            trade = _load_trade(row["trade_id"])
+            price, event_ms, received_ms = quotes[row["symbol"]]
+            timestamp = event_ms or received_ms
+            events = cyclic_exits.close_on_price(trade, price, timestamp)
+            if events:
+                _save_trade(trade, timestamp, events)
 
 
 def _process_new_1m_candles_impl(
@@ -940,7 +977,7 @@ def _process_new_1m_candles_impl(
                                         events.append({"type": "INITIAL_STOP_SET", "timestamp": swing.confirmed_timestamp,
                                                       "stop": stop, "reason": "confirmed_2_right_candles"})
                     if not stop_set_on_this_candle:
-                        events.extend(trade.process_candle(candle))
+                        events.extend(trade.process_candle(candle, _cycle_swing_stop))
                     if events:
                         _save_trade(trade, candle_close_ms, events)
                     processed += 1
@@ -1034,7 +1071,8 @@ def list_v093_trades(status: str | None = None) -> list[dict]:
         d["btc_sma_snapshot"] = json.loads(d.pop("btc_sma_snapshot_json"))
         d["fee_status"] = "PAPER FILLS"
         d["estimated_fees"] = d["total_fees"]
-        d.pop("leverage", None)  # fixed internally; not exposed in the trade UI/API
+        for key in ("leverage", "cycle_number", "cycle_entry_price", "cycle_pending_since_ms"):
+            d.pop(key, None)
         d["targets"] = json.loads(d.pop("targets_json") or "[]")
         try: d["ob_score_breakdown"] = json.loads(d.pop("ob_score_json", "{}") or "{}")
         except (TypeError, ValueError): d["ob_score_breakdown"] = {}

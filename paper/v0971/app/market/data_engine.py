@@ -158,6 +158,9 @@ class DataEngine:
                 quotes[symbol] = (price, event_ms, now_ms)
                 self.pending_prices[symbol] = (symbol, price, event_ms or now_ms, now_ms, now_ms)
             self.live_prices.update(quotes)
+            if quotes:
+                from app.trading.v093_service import process_fallback_quotes
+                await asyncio.to_thread(process_fallback_quotes, quotes)
         elif isinstance(topic, str) and (topic == "kline" or topic.startswith("kline_")):
             interval = (payload.get("params") or {}).get("klineType") or topic.removeprefix("kline_")
             for item in items:

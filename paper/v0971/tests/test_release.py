@@ -9,8 +9,8 @@ from app.core import database
 from app.main import v093_overview, v093_equity_history
 from app.market.data_engine import DataEngine
 from app.signals.evaluation_repository import init_evaluation_table
-from app.strategy.ob_hybrid import Candle, Trade, TARGET_RR, confirmation_body_percent
-from app.trading import v093_service as strategy
+from app.strategy.ob_hybrid import Candle, Swing, Trade, TARGET_RR, calculate_cycle_stop, confirmation_body_percent
+from app.trading import cyclic_exits, v093_service as strategy
 from app.trading.paper_risk import FEE_RATE, slot_allocation
 
 
@@ -34,7 +34,7 @@ def test_fresh_account_and_hourly_marker(fresh):
     history = v093_equity_history()
     assert [point["timestamp_ms"] for point in history["snapshots"]] == [hour, hour + 3_600_000]
     assert [row["strategy_revision"] for row in history["activations"]] == [
-        "v0.971", "v0.971-direction60-ob60",
+        "v0.971", "v0.971-direction60-ob60-cyclic-exits",
     ]
     assert overview["setup_score_minimums"] == {"raw_ob": 60, "direction": 60, "combined": 100}
 
@@ -101,35 +101,111 @@ def test_score_boundaries_at_admission_and_entry(fresh, monkeypatch, raw_ob, dir
                 assert details["required_total_score"] == 100
 
 
+def no_swing(*_args):
+    return None
+
+
 @pytest.mark.parametrize("direction,sign", [("LONG", 1), ("SHORT", -1)])
-def test_fixed_ladder_and_actual_fill_fees(direction, sign):
-    trade = Trade("one", "X", direction, 100, 50, 10)
-    trade.set_initial_stop(99 if sign == 1 else 101, 0, "test")
-    assert trade.targets == [100 + sign * r for r in TARGET_RR]
-    assert list(TARGET_RR) == [2, 4, 8, 12, 16, 20, 25, 40]
-    expected_stops = [100, 100, trade.targets[0], trade.targets[0],
-                      trade.targets[2], trade.targets[2], trade.targets[4]]
-    total_fees = 0
-    for i, target in enumerate(trade.targets):
-        remaining = trade.remaining_quantity
-        candle = Candle(i * 60_000, 100, max(100, target), min(100, target), target, 1)
-        events = trade.process_candle(candle)
-        assert events[0]["type"] == f"TP{i+1}"
-        qty = remaining if i == 7 else remaining / 2
-        total_fees += qty * target * FEE_RATE
-        assert trade.exit_fees == pytest.approx(total_fees)
-        if i < 7:
-            assert trade.stop == expected_stops[i]
-    assert trade.status == "CLOSED"
+@pytest.mark.parametrize("has_swing", [False, True])
+def test_three_cycles_and_actual_fill_fees(direction, sign, has_swing):
+    trade = Trade("one", "X", direction, 100, 50)
+    trade.set_initial_stop(100 - sign, 0, "test")
+    assert TARGET_RR == (1.4, 1.8, 2.2, 2.6)
+    fees = 0
+    stamp = 0
+    for cycle in range(1, 4):
+        reference, initial_stop = trade.cycle_entry_price, trade.stop
+        targets = trade.targets[(cycle - 1) * 4:cycle * 4]
+        net_risk = abs(reference - initial_stop) + FEE_RATE * (reference + initial_stop)
+        expected = [reference, reference, targets[0] - sign * 0.1 if has_swing else reference,
+                    targets[1] - sign * 0.1 if has_swing else targets[0]]
+        for index, (target, rr) in enumerate(zip(targets, TARGET_RR)):
+            assert sign * (target - reference) - FEE_RATE * (reference + target) == pytest.approx(rr * net_risk)
+            stamp += 60_000
+            price = target - sign * 0.05 if index == 3 else target
+            candle = Candle(stamp, price, max(price, target), min(price, target), price)
+            assert not cyclic_exits.close_on_price(trade, target, stamp)
+            events = trade.process_candle(candle, lambda _, __, level, ___: level - sign * 0.1 if has_swing else None)
+            assert events[0]["cycle"] == cycle and events[0]["cycle_target"] == index + 1
+            global_index = (cycle - 1) * 4 + index + 1
+            assert events[0]["type"] == f"TP{global_index}"
+            quantity = trade.initial_quantity / 2 ** global_index
+            assert trade.remaining_quantity == pytest.approx(quantity)
+            fees += quantity * target * FEE_RATE
+            assert trade.exit_fees == pytest.approx(fees)
+            assert trade.stop == pytest.approx(expected[index])
+        assert trade.cycle_number == cycle + 1
+        assert trade.cycle_entry_price == price
+    assert trade.status == "ACTIVE"
 
 
-def test_stop_exits_at_close_and_wins_same_candle():
+@pytest.mark.parametrize("direction,sign,kind", [("LONG", 1, "LOW"), ("SHORT", -1, "HIGH")])
+def test_causal_swing_buffer_and_never_loosening(direction, sign, kind):
+    trade = Trade("one", "X", direction, 100, 50)
+    trade.set_initial_stop(100 - sign, 0, "test")
+    trade.stop = 100
+    fill, level = 104 if sign > 0 else 96, 102 if sign > 0 else 98
+    swings = [Swing(kind, 101 if sign > 0 else 99, 0, 60_000, 1, True),
+              Swing(kind, 99 if sign > 0 else 101, 0, 70_000, 1, True),
+              Swing(kind, 101.5 if sign > 0 else 98.5, 0, 80_000, 1, True)]
+    def select(pivots):
+        return cyclic_exits.confirmed_cycle_stop(trade, [], 75_000, level, fill,
+                                                 lambda *_: pivots, lambda *_: 1, calculate_cycle_stop)
+    assert select(swings) == pytest.approx(100 + sign * .8)
+    assert select(swings[1:]) is None
+
+
+def test_technical_stop_requires_closed_body_and_wins_same_candle():
     trade = Trade("one", "X", "LONG", 100, 50, 10)
     trade.set_initial_stop(99, 0, "test")
-    assert not trade.process_candle(Candle(0, 100, 101, 96, 100, 1))
-    events = trade.process_candle(Candle(60_000, 100, 105, 96, 98, 1))
+    assert not trade.process_candle(Candle(0, 100, 101, 96, 98, 1), no_swing)
+    events = trade.process_candle(Candle(60_000, 98.5, 105, 96, 98, 1), no_swing)
     assert [(event["type"], event["price"]) for event in events] == [("STOP_LOSS", 98)]
     assert trade.realized_pnl == pytest.approx(-10 - 98 * 5 * FEE_RATE)
+
+
+def test_pending_cycle_restart_candle_replay_and_live_fallback(fresh):
+    stamp = fresh // 60_000 * 60_000
+    trade = Trade("one", "X", "LONG", 100, 50)
+    trade.set_initial_stop(99, stamp - 60_000, "test")
+    tp1, _, _, tp4 = trade.targets
+    with strategy.get_db() as db:
+        db.execute("""INSERT INTO v093_trades(trade_id,ob_id,symbol,direction,entry_price,
+                       margin_usd,initial_quantity,remaining_quantity,status,opened_at_ms)
+                       VALUES('one','ob','X','LONG',100,50,5,5,'ACTIVE',?)""", (stamp - 60_000,))
+        strategy._save_trade(trade, stamp - 60_000, [])
+        strategy._save_cursor("X", "1m", stamp - 60_000)
+        db.execute("INSERT INTO candles VALUES('X','1m',?,100,?,99,100,1,1,1)", (stamp, tp4))
+    strategy.process_new_1m_candles(["X"], stamp + 60_000)
+    strategy.init_v093_schema()
+    strategy.process_new_1m_candles(["X"], stamp + 60_000)
+    trade = strategy._load_trade("one")
+    assert trade.cycle_pending_since_ms == stamp + 60_000
+    assert trade.target_index == 4 and len(trade.targets) == 4
+    assert trade.stop == tp1
+    strategy.process_fallback_quotes({"X": (tp1, stamp + 59_999, stamp + 60_001)})
+    assert strategy._load_trade("one").status == "ACTIVE"
+    with strategy.get_db() as db:
+        db.execute("INSERT INTO candles VALUES('X','1m',?,100,?,99,?,1,1,1)", (stamp + 60_000, tp4, tp4))
+    strategy.process_new_1m_candles(["X"], stamp + 120_000)
+    trade = strategy._load_trade("one")
+    assert trade.cycle_number == 2 and trade.cycle_entry_price == tp4
+    assert trade.cycle_pending_since_ms is None and len(trade.targets) == 8
+    async def receive_touch_twice():
+        engine = DataEngine()
+        try:
+            frame = {"topic": "wholeRealTime", "data": [{"s": "X", "c": tp1, "E": stamp + 120_000}]}
+            await engine._on_ws_message(frame)
+            await engine._on_ws_message(frame)
+        finally:
+            await engine.close()
+
+    asyncio.run(receive_touch_twice())
+    with strategy.get_db() as db:
+        assert db.execute("SELECT COUNT(*) FROM v093_trade_events WHERE event_type='FALLBACK_STOP_TOUCH'").fetchone()[0] == 1
+        assert db.execute("SELECT COUNT(*) FROM v093_trade_events WHERE event_type='CYCLE_TARGETS_CREATED'").fetchone()[0] == 1
+        assert db.execute("SELECT capacity_released FROM v093_trades").fetchone()[0] == 1
+    assert strategy._load_trade("one").status == "STOPPED OUT"
 
 
 @pytest.mark.parametrize("five,fifteen,hour,distance,expected", [
@@ -180,7 +256,8 @@ def test_persisted_admission_fees_tp1_release_and_reserved_margin(fresh):
     with strategy.get_db() as db:
         trade = strategy._load_trade(row["trade_id"])
         trade.set_initial_stop(99, fresh, "test")
-        events = trade.process_candle(Candle(fresh, 100, 103, 100, 102, 1))
+        tp1 = trade.targets[0]
+        events = trade.process_candle(Candle(fresh, 100, tp1, 100, tp1, 1), no_swing)
         strategy._save_trade(trade, fresh + 60_000, events)
         for index in range(9):
             db.execute("""INSERT INTO ob_setups(ob_id,symbol,direction,ob_high,ob_low,entry,score,
@@ -195,10 +272,11 @@ def test_persisted_admission_fees_tp1_release_and_reserved_margin(fresh):
         assert not strategy._activate_setup(dict(setup, symbol="NEW"), candle)
     trade = next(t for t in strategy.list_v093_trades() if t["trade_id"] == row["trade_id"])
     assert trade["capacity_released"] == 1
-    assert trade["exit_fees"] == pytest.approx(102 * 2.5 * FEE_RATE)
-    assert trade["net_realized_pnl"] == pytest.approx(5 - trade["entry_fee"] - trade["exit_fees"])
+    assert trade["exit_fees"] == pytest.approx(tp1 * 2.5 * FEE_RATE)
+    gross = (tp1 - 100) * 2.5
+    assert trade["net_realized_pnl"] == pytest.approx(gross - trade["entry_fee"] - trade["exit_fees"])
     closed = strategy.close_v093_trade(trade["trade_id"], 100, fresh + 120_000)
-    assert closed["realized_pnl"] == pytest.approx(5 - (500 + 255 + 250) * FEE_RATE)
+    assert closed["realized_pnl"] == pytest.approx(gross - (500 + tp1 * 2.5 + 250) * FEE_RATE)
 
 
 def test_unfilled_setups_can_be_serialized_and_charted(fresh):
