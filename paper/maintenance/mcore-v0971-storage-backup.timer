@@ -1,0 +1,11 @@
+[Unit]
+Description=Schedule M-CORE v0.971 storage backup
+
+[Timer]
+OnCalendar=*-*-* 00/6:17:00 UTC
+Persistent=true
+AccuracySec=30s
+Unit=mcore-v0971-storage@backup.service
+
+[Install]
+WantedBy=timers.target

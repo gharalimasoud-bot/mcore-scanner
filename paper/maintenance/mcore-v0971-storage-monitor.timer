@@ -1,0 +1,11 @@
+[Unit]
+Description=Schedule M-CORE v0.971 storage monitor
+
+[Timer]
+OnCalendar=*-*-* *:37:00 UTC
+Persistent=true
+AccuracySec=30s
+Unit=mcore-v0971-storage@monitor.service
+
+[Install]
+WantedBy=timers.target

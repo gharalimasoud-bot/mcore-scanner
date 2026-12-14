@@ -1,0 +1,25 @@
+[Unit]
+Description=M-CORE v0.971 storage %i
+After=local-fs.target
+ConditionPathExists=/opt/mcore-v0971/data/mcore-v0971.db
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/mcore-v0971-maintenance/storage.py %i
+Nice=19
+IOSchedulingClass=idle
+CPUWeight=10
+IOWeight=10
+CPUQuota=40%
+MemoryMax=512M
+TimeoutStartSec=10min
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ReadWritePaths=/opt/mcore-v0971/data /var/backups/mcore-v0971-managed /var/lib/mcore-v0971-storage /run/lock /tmp /var/tmp /var/cache/apt/archives
+ReadWritePaths=-/root/.vscode-server/data/CachedExtensionVSIXs
+StandardOutput=journal
+StandardError=journal

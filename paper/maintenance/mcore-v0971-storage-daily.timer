@@ -1,0 +1,11 @@
+[Unit]
+Description=Schedule M-CORE v0.971 storage daily
+
+[Timer]
+OnCalendar=*-*-* 03:47:00 UTC
+Persistent=true
+AccuracySec=30s
+Unit=mcore-v0971-storage@daily.service
+
+[Install]
+WantedBy=timers.target
