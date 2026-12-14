@@ -1,6 +1,7 @@
 import json
 
 from app.core.database import get_db
+from app.signals.scoring import SCORING_VERSION, score_evaluation
 
 
 def init_evaluation_table():
@@ -149,7 +150,7 @@ def get_evaluation_for_source(symbol, source_timestamp):
 
     with get_db() as db:
         row = db.execute("""
-            SELECT symbol, analyzed_at, source_timestamp, decision,
+            SELECT symbol, analyzed_at, source_timestamp, decision, scoring_version, btc_bias,
                    long_score, short_score, long_breakdown_json, short_breakdown_json, evidence_json
             FROM signal_evaluations
             WHERE symbol = ? AND source_timestamp = ?
@@ -165,6 +166,14 @@ def get_evaluation_for_source(symbol, source_timestamp):
             result[key.removesuffix("_json")] = json.loads(result.pop(key) or "{}")
         except (TypeError, ValueError):
             result[key.removesuffix("_json")] = {}
+    if result["scoring_version"] != SCORING_VERSION:
+        try:
+            scores = score_evaluation(result["evidence"], btc_bias=result["btc_bias"])
+        except ValueError:
+            return None
+        for direction in ("long", "short"):
+            result[f"{direction}_score"] = scores[direction]["score"]
+            result[f"{direction}_breakdown"] = scores[direction]["breakdown"]
     return result
 
 def get_recent_evaluations(symbol=None, limit=100):

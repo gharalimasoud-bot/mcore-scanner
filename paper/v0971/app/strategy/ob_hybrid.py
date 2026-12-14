@@ -270,10 +270,10 @@ def score_ob(*, sweep: bool, fvg: bool, m15_confluence: bool = False,
     parts = {
         "5m_bos": 20.0,
         "5m_displacement": 20.0,
-        "liquidity_sweep": 15.0 if sweep else 0.0,
-        "fvg": 10.0 if fvg else 0.0,
+        "liquidity_sweep": 5.0 if sweep else 0.0,
+        "fvg": 30.0 if fvg else 0.0,
         "15m_confluence": 10.0 if m15_confluence else 0.0,
-        "1h_confluence": 15.0 if h1_confluence else 0.0,
+        "1h_confluence": 5.0 if h1_confluence else 0.0,
         "freshness": 10.0 if fresh else 0.0,
     }
     return min(100.0, sum(parts.values())), parts

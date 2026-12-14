@@ -23,6 +23,12 @@ def fresh(tmp_path, monkeypatch):
     return time.time_ns() // 1_000_000
 
 
+def confirm_test_stop(monkeypatch, direction, edge, created, confirmed):
+    sign = 1 if direction == "LONG" else -1
+    swing = Swing("LOW" if sign == 1 else "HIGH", edge - sign * 2, created + 1, confirmed, 1, False)
+    monkeypatch.setattr(strategy, "confirmed_pivots", lambda *args: [swing])
+
+
 def test_fresh_account_and_hourly_marker(fresh):
     overview = v093_overview()
     assert overview["equity_usd"] == 1000
@@ -82,6 +88,7 @@ def test_score_boundaries_at_admission_and_entry(fresh, monkeypatch, raw_ob, dir
         setup = dict(db.execute("SELECT * FROM ob_setups").fetchone())
         assert setup["status"] == "WAITING_1M_RETEST"
         setup["touch_count"] = 2
+        confirm_test_stop(monkeypatch, "LONG", 100, close, close + 60_000)
         assert strategy._activate_setup(setup, close + 60_000) == (reason is None)
         if reason is None:
             assert db.execute("SELECT entry_ob_score FROM v093_trades").fetchone()[0] == 40
@@ -231,7 +238,8 @@ def test_price_batch_does_not_replace_new_price_with_book_or_older_trade(fresh):
         assert tuple(db.execute("SELECT last_price,bid,ask,event_time_ms FROM market_tickers").fetchone()) == (100, 99, 101, 2)
 
 
-def test_persisted_admission_fees_tp1_release_and_reserved_margin(fresh):
+def test_persisted_admission_fees_tp1_release_and_reserved_margin(fresh, monkeypatch):
+    confirm_test_stop(monkeypatch, "LONG", 100, fresh - 300_000, fresh)
     with database.get_db() as db:
         db.execute("""INSERT INTO ob_setups(ob_id,symbol,direction,ob_high,ob_low,entry,
                    score,score_json,created_at_ms,bos_swing_price,status,direction_score)
@@ -248,7 +256,6 @@ def test_persisted_admission_fees_tp1_release_and_reserved_margin(fresh):
     assert sum(strategy.account_values()) == pytest.approx(999.60)
     with strategy.get_db() as db:
         trade = strategy._load_trade(row["trade_id"])
-        trade.set_initial_stop(99, fresh, "test")
         tp1 = trade.targets[0]
         events = trade.process_candle(Candle(fresh, 100, tp1, 100, tp1, 1), no_swing)
         strategy._save_trade(trade, fresh + 60_000, events)
@@ -445,7 +452,7 @@ def _tick(before, after, previous, current, now=None):
 
 
 @pytest.mark.parametrize("direction,sign", [("LONG", 1), ("SHORT", -1)])
-def test_live_entry_sequence_exact_edges_and_restart(fresh, direction, sign):
+def test_live_entry_sequence_exact_edges_and_restart(fresh, direction, sign, monkeypatch):
     bos = fresh // 300_000 * 300_000
     edge = _waiting_setup(bos, direction)
     _minute(bos - 60_000, edge)
@@ -462,6 +469,8 @@ def test_live_entry_sequence_exact_edges_and_restart(fresh, direction, sign):
     assert not strategy.list_v093_trades()
     strategy.init_v093_schema()
     _tick(edge - sign, edge, armed + 3, armed + 4)
+    assert not strategy.list_v093_trades()
+    confirm_test_stop(monkeypatch, direction, edge, bos, armed + 4)
     _tick(edge - sign, edge + sign, armed + 3, armed + 4)
     trade, = strategy.list_v093_trades()
     assert trade["entry_price"] == edge
@@ -483,8 +492,9 @@ def test_invalidation_after_inside_close(fresh, direction, bad_close):
 
 
 @pytest.mark.parametrize("direction,sign", [("LONG", 1), ("SHORT", -1)])
-def test_hard_loss_executable_book_with_partials_and_fees(fresh, direction, sign):
+def test_hard_loss_executable_book_with_partials_and_fees(fresh, direction, sign, monkeypatch):
     edge = _waiting_setup(fresh - 120_000, direction)
+    confirm_test_stop(monkeypatch, direction, edge, fresh - 120_000, fresh)
     with strategy.get_db() as db:
         db.execute("BEGIN IMMEDIATE")
         setup = dict(db.execute("SELECT * FROM ob_setups").fetchone())

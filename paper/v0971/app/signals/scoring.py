@@ -1,16 +1,16 @@
 from dataclasses import dataclass
 
 
-SCORING_VERSION = "draft-2"
+SCORING_VERSION = "v0971-reweighted"
 
 CRITERIA_WEIGHTS = {
     "multi_timeframe": 25.0,
-    "liquidity": 20.0,
-    "rsi_divergence": 15.0,
+    "liquidity": 10.0,
+    "rsi_divergence": 20.0,
     "volume_profile": 15.0,
-    "daily_levels": 10.0,
-    "premium_discount": 10.0,
-    "elliott_wave": 5.0,
+    "daily_levels": 20.0,
+    "premium_discount": 0.0,
+    "elliott_wave": 10.0,
 }
 
 TOTAL_WEIGHT = sum(CRITERIA_WEIGHTS.values())
@@ -50,7 +50,7 @@ def _validate_evidence(evidence):
     if not isinstance(evidence, dict):
         raise ValueError("Evidence must be a dictionary")
 
-    missing_keys = set(CRITERIA_WEIGHTS) - set(evidence)
+    missing_keys = {key for key, weight in CRITERIA_WEIGHTS.items() if weight} - set(evidence)
     extra_keys = set(evidence) - set(CRITERIA_WEIGHTS)
 
     if missing_keys:
@@ -60,6 +60,8 @@ def _validate_evidence(evidence):
         raise ValueError(f"Unknown criteria: {sorted(extra_keys)}")
 
     for key, item in evidence.items():
+        if not CRITERIA_WEIGHTS[key]:
+            continue
         if not isinstance(item, dict):
             raise ValueError(f"Invalid evidence: {key}")
 
@@ -122,6 +124,8 @@ def _calculate_direction(evidence, direction):
     )
 
     for key, configured_weight in CRITERIA_WEIGHTS.items():
+        if not configured_weight:
+            continue
         item = evidence[key]
         status = item["status"]
 

@@ -433,7 +433,7 @@ async function loadEquityHistory(){
   const last=points[points.length-1],v=Number(last.change_percent)||0;
   $("equityCurrent").textContent=(v>0?"+":"")+v.toFixed(2)+"%";
   $("equityCurrent").className="equity-current "+(v>=0?"positive":"negative");
-  $("equityMeta").textContent=`${points.length.toLocaleString()} hourly snapshots · First: ${new Date(points[0].timestamp_ms).toLocaleString()} · Latest: ${new Date(last.timestamp_ms).toLocaleString()}${d.ledger_first_ms==null?"":" · v0.962 from "+new Date(d.ledger_first_ms).toLocaleString()}`;
+  $("equityMeta").textContent=`${points.length.toLocaleString()} hourly points${points.some(p=>p.reconstructed)?" · Includes reconstructed ledger history":""} · First: ${new Date(points[0].timestamp_ms).toLocaleString()} · Latest: ${new Date(last.timestamp_ms).toLocaleString()}${d.ledger_first_ms==null?"":" · v0.962 from "+new Date(d.ledger_first_ms).toLocaleString()}`;
  }else{
   $("equityCurrent").textContent="—";$("equityMeta").textContent="No hourly equity snapshots yet.";
  }

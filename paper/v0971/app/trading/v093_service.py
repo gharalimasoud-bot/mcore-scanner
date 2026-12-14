@@ -63,12 +63,33 @@ from app.trading.paper_risk import (
 MAX_OPEN_TRADES = 10
 SETUP_TTL_MS = 60 * 60 * 1000
 BASE_STRATEGY_REVISION = "v0.971"
-STRATEGY_REVISION = "v0.971-bos-retest-live-entry-hard-loss"
+STRATEGY_REVISION = "v0.971-bos-retest-live-entry-hard-loss-reweighted-sl05"
 HARD_LOSS_MARGIN_FRACTION = 0.25
 QUOTE_MAX_AGE_MS = 30_000
 SIGNAL_MIN_OB_SCORE = 60.0
 SIGNAL_MIN_TOTAL_SCORE = 100.0
 SIGNAL_MIN_DIRECTION_SCORE = 60.0
+
+
+MIN_INITIAL_STOP_FRACTION = 0.005
+RECONSTRUCTED_EQUITY_CUTOFF_KEY = "reconstructed_equity_through_ms"
+
+
+def initial_stop_distance(entry, stop, direction):
+    """Return the fractional distance for a finite stop on the protective side."""
+    if entry is None or stop is None or not isfinite(entry) or not isfinite(stop):
+        return None
+    if entry <= 0 or stop <= 0:
+        return None
+    if not ((direction == "LONG" and stop < entry) or (direction == "SHORT" and stop > entry)):
+        return None
+    return abs(entry - stop) / entry
+
+
+def initial_stop_meets_minimum(distance):
+    # Allow only arithmetic noise around the inclusive boundary.
+    return distance is not None and (distance >= MIN_INITIAL_STOP_FRACTION
+        or isclose(distance, MIN_INITIAL_STOP_FRACTION, rel_tol=0, abs_tol=1e-15))
 
 
 def signal_score_gate(ob_score: float | None, direction_score: float | None) -> tuple[bool, str | None]:
@@ -264,6 +285,9 @@ def record_equity_snapshot(timestamp_ms: int) -> bool:
     """Persist one whole-account equity point per UTC hour."""
     timestamp_ms = int(timestamp_ms) // 3_600_000 * 3_600_000
     with get_db() as db:
+        cutoff = db.execute("SELECT value FROM trading_meta WHERE key=?", (RECONSTRUCTED_EQUITY_CUTOFF_KEY,)).fetchone()
+        if cutoff and timestamp_ms <= int(cutoff[0]):
+            return False
         last = db.execute(
             "SELECT timestamp_ms FROM v093_equity_snapshots ORDER BY timestamp_ms DESC LIMIT 1"
         ).fetchone()
@@ -692,6 +716,30 @@ def _activate_setup(setup: dict, activation_at_ms: int) -> bool:
         0.0,
         float(setup["score"]) - max(0, int(setup.get("touch_count") or 0) - 1) * 20.0
     )
+    candles_1m = _candles_since(setup["symbol"], setup["created_at_ms"], (activation_at_ms // 60_000 - 1) * 60_000)
+    wanted = "LOW" if setup["direction"] == "LONG" else "HIGH"
+    swing = next((p for p in reversed(confirmed_pivots(candles_1m, "1m"))
+                  if p.kind == wanted and p.pivot_timestamp > setup["created_at_ms"]
+                  and p.confirmed_timestamp <= activation_at_ms), None)
+    if swing is None:
+        return False
+    average = atr(candles_1m, 14) or swing.atr_at_pivot
+    if not isfinite(average) or average <= 0:
+        return False
+    candidate = calculate_initial_stop(setup["direction"], swing, _ob_from_row(setup), average)
+    distance = initial_stop_distance(setup["entry"], candidate, setup["direction"])
+    if distance is None:
+        return False
+    too_wide = abs(setup["entry"] - candidate) > MAX_STOP_DISTANCE_ATR * average
+    if too_wide or not initial_stop_meets_minimum(distance):
+        reason = "REJECTED_STOP_TOO_WIDE" if too_wide else "REJECTED_STOP_TOO_TIGHT"
+        _set_setup_status(setup["ob_id"], reason)
+        _record_setup_event(setup["ob_id"], "STOP_DISTANCE_REJECTED", activation_at_ms,
+                            {"reason": reason, "distance": abs(setup["entry"] - candidate),
+                             "distance_percent": distance * 100, "max_atr": MAX_STOP_DISTANCE_ATR})
+        setup["_rejected"] = True
+        return False
+
     with get_db() as db:
         active = db.execute(
             "SELECT symbol,direction,margin_usd,capacity_released FROM v093_trades WHERE status='ACTIVE'"
@@ -710,24 +758,7 @@ def _activate_setup(setup: dict, activation_at_ms: int) -> bool:
         return False
     trade_id = uuid.uuid4().hex
     trade = Trade(trade_id, setup["symbol"], setup["direction"], setup["entry"], margin, LEVERAGE)
-    trade.stop_pending_since = activation_at_ms
-    candles_1m = _candles_since(setup["symbol"], setup["created_at_ms"], (activation_at_ms // 60_000 - 1) * 60_000)
-    # Use a 1m swing confirmed at/before entry, formed after the OB break.
-    pivots = [p for p in confirmed_pivots(candles_1m, "1m")
-              if p.pivot_timestamp > setup["created_at_ms"] and p.confirmed_timestamp <= activation_at_ms]
-    wanted = "LOW" if setup["direction"] == "LONG" else "HIGH"
-    swing = next((p for p in reversed(pivots) if p.kind == wanted), None)
-    if swing:
-        average = atr(candles_1m, 14) or swing.atr_at_pivot
-        candidate = calculate_initial_stop(trade.direction, swing, _ob_from_row(setup), average)
-        if average > 0 and abs(trade.entry - candidate) > MAX_STOP_DISTANCE_ATR * average:
-            _set_setup_status(setup["ob_id"], "REJECTED_STOP_TOO_WIDE")
-            _record_setup_event(setup["ob_id"], "STOP_DISTANCE_REJECTED", activation_at_ms,
-                                {"distance": abs(trade.entry-candidate), "max_atr": MAX_STOP_DISTANCE_ATR})
-            setup["_rejected"] = True
-            return False
-        trade.update_stop_after_confirmed_swing(swing, _ob_from_row(setup), average,
-                                                recorded_at_ms=activation_at_ms)
+    trade.set_initial_stop(candidate, activation_at_ms, "confirmed_1m_swing_plus_ob_boundary_atr_buffer")
 
     with get_db() as db:
         db.execute("""INSERT INTO v093_trades(

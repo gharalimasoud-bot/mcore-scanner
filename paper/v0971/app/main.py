@@ -15,7 +15,7 @@ from app.market.candle_repository import load_closed_candles
 from app.signals.evaluation_repository import init_evaluation_table, get_recent_evaluations
 from app.trading.v093_service import (
     HARD_LOSS_MARGIN_FRACTION, STRATEGY_REVISION, init_v093_schema, list_v093_setups, list_v093_setup_history, list_v093_trades,
-    close_v093_trade, list_equity_snapshots, record_equity_snapshot, btc_snapshot,
+    RECONSTRUCTED_EQUITY_CUTOFF_KEY, close_v093_trade, list_equity_snapshots, record_equity_snapshot, btc_snapshot,
     BASE_STRATEGY_REVISION, STRATEGY_REVISION, SIGNAL_MIN_OB_SCORE,
     SIGNAL_MIN_DIRECTION_SCORE, SIGNAL_MIN_TOTAL_SCORE,
 )
@@ -339,13 +339,18 @@ def v093_overview():
 @app.get("/api/v093/equity-history")
 def v093_equity_history():
     with get_db() as db:
+        cutoff_row = db.execute("SELECT value FROM trading_meta WHERE key=?",
+                                (RECONSTRUCTED_EQUITY_CUTOFF_KEY,)).fetchone()
         rows = db.execute(
             """SELECT key,value FROM trading_meta
                WHERE key='activated_at_ms' OR key LIKE 'activated_at_ms:%'
                ORDER BY CAST(value AS INTEGER), key"""
         ).fetchall()
+    cutoff = int(cutoff_row[0]) if cutoff_row else None
     return {
-        "snapshots": [dict(row, hour_start_ms=row["timestamp_ms"]) for row in list_equity_snapshots()],
+        "snapshots": [dict(row, hour_start_ms=row["timestamp_ms"],
+                           reconstructed=cutoff is not None and row["timestamp_ms"] <= cutoff)
+                      for row in list_equity_snapshots()],
         "activations": [
             {"strategy_revision": row["key"].partition(":")[2] or BASE_STRATEGY_REVISION,
              "activated_at_ms": int(row["value"])}
