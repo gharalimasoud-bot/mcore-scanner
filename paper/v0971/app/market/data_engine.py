@@ -11,9 +11,8 @@ from app.market.candle_cache import update_candle_cache, backfill_candle_range
 from app.market.candles import INTERVAL_MS
 from app.market.live_prices import LivePrices
 from app.market.candle_repository import load_closed_candles_after
-from app.signals.market_analyzer import analyze_symbol
 from app.signals.evaluation_repository import (
-    get_due_evaluation_symbols, save_evaluation,
+    get_due_evaluation_symbols, get_evaluation_for_source,
 )
 
 
@@ -366,6 +365,11 @@ class DataEngine:
 
     async def evaluate_due_symbols(self, server_time):
         symbols = [item["symbol"] for item in self.contracts]
+        active_symbols = set(symbols)
+        self.evaluation_attempted = {
+            symbol: source for symbol, source in self.evaluation_attempted.items()
+            if symbol in active_symbols
+        }
         due = get_due_evaluation_symbols(
             symbols,
             attempted=self.evaluation_attempted,
@@ -386,34 +390,12 @@ class DataEngine:
             async with semaphore:
                 try:
                     result = await asyncio.to_thread(
-                        analyze_symbol, symbol, server_time
+                        get_evaluation_for_source, symbol, source_timestamp
                     )
-
-                    if result.get("status") == "EVALUATED":
-                        actual_source_timestamp = result.get("source_timestamp")
-
-                        if actual_source_timestamp == source_timestamp:
-                            await asyncio.to_thread(
-                                save_evaluation,
-                                symbol,
-                                server_time,
-                                result,
-                                actual_source_timestamp,
-                            )
-                        else:
-                            logger.warning(
-                                "Evaluation timestamp mismatch | symbol=%s expected=%s actual=%s",
-                                symbol,
-                                source_timestamp,
-                                actual_source_timestamp,
-                            )
-
-                    if result.get("status") != "EVALUATED":
-                        self.evaluation_attempted[symbol] = source_timestamp
-                    elif result.get("source_timestamp") == source_timestamp:
-                        self.evaluation_attempted[symbol] = source_timestamp
-
-                    return result.get("status", "UNKNOWN")
+                    if result is None:
+                        return "SKIPPED"
+                    self.evaluation_attempted[symbol] = source_timestamp
+                    return "EVALUATED"
 
                 except Exception:
                     logger.exception(
@@ -426,11 +408,11 @@ class DataEngine:
             for symbol, timestamp in due
         ])
 
-        saved = results.count("EVALUATED")
+        evaluated = results.count("EVALUATED")
         logger.info(
-            "Market evaluation completed | saved=%s | skipped=%s | errors=%s",
-            saved,
-            len(results) - saved - results.count("ERROR"),
+            "Market evaluation completed | evaluated=%s | skipped=%s | errors=%s",
+            evaluated,
+            len(results) - evaluated - results.count("ERROR"),
             results.count("ERROR"),
         )
 

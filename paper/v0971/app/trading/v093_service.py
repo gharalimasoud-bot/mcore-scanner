@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 
 from app.core.database import get_db as _base_get_db
-from app.signals.evaluation_repository import get_evaluation_for_source
+from app.signals.evaluation_repository import SIGNAL_TTL_MS, get_evaluation_for_source
 from app.market.candle_repository import load_closed_candles, load_closed_candles_after
 logger = logging.getLogger(__name__)
 
@@ -61,7 +61,7 @@ from app.trading.paper_risk import (
     BTC_SYMBOL, FEE_RATE, MARGIN_FRACTION, MAX_MARGIN_FRACTION, btc_intervals, slot_allocation,
 )
 MAX_OPEN_TRADES = 10
-SETUP_TTL_MS = 60 * 60 * 1000
+SETUP_TTL_MS = SIGNAL_TTL_MS
 BASE_STRATEGY_REVISION = "v0.971"
 STRATEGY_REVISION = "v0.971-bos-retest-live-entry-hard-loss-reweighted-sl05"
 HARD_LOSS_MARGIN_FRACTION = 0.25
@@ -196,6 +196,7 @@ def init_v093_schema() -> None:
             pnl REAL,
             details_json TEXT NOT NULL DEFAULT '{}'
         );
+        CREATE INDEX IF NOT EXISTS idx_ob_setups_created ON ob_setups(created_at_ms);
         CREATE TABLE IF NOT EXISTS v093_setup_events (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             ob_id TEXT NOT NULL,
@@ -203,6 +204,7 @@ def init_v093_schema() -> None:
             timestamp_ms INTEGER NOT NULL,
             details_json TEXT NOT NULL DEFAULT '{}'
         );
+        CREATE INDEX IF NOT EXISTS idx_v093_setup_events_ob ON v093_setup_events(ob_id);
         """)
         trade_columns = {r["name"] for r in db.execute("PRAGMA table_info(v093_trades)").fetchall()}
         for name, declaration in (
@@ -228,8 +230,9 @@ def init_v093_schema() -> None:
         if "direction_score_json" not in columns:
             db.execute("ALTER TABLE ob_setups ADD COLUMN direction_score_json TEXT NOT NULL DEFAULT '{}'")
         db.execute("""UPDATE ob_setups SET expires_at_ms=created_at_ms+?
-                   WHERE expires_at_ms IS NULL OR status IN ('WAITING_5M_CONFIRMATION','WAITING_1M_RETEST')""",
-                   (SETUP_TTL_MS,))
+                   WHERE status IN ('WAITING_5M_CONFIRMATION','WAITING_1M_RETEST')
+                     AND expires_at_ms IS NOT created_at_ms+?""",
+                   (SETUP_TTL_MS, SETUP_TTL_MS))
 
         revision_row = db.execute(
             "SELECT value FROM trading_meta WHERE key='strategy_revision'"
@@ -460,7 +463,7 @@ def _process_new_5m_bos_impl(symbols: Iterable[str], server_time: int) -> int:
                 symbol, candles_5m=m5_prefix,
                 candles_15m=m15_prefix, candles_1h=h1_prefix,
             )
-            if ob is None:
+            if ob is None or ob.created_at + SETUP_TTL_MS <= server_time:
                 continue
             direction_source_timestamp = (
                 expected_15m_timestamp
@@ -557,26 +560,18 @@ def _process_new_5m_bos_impl(symbols: Iterable[str], server_time: int) -> int:
 
 
 def expire_unactivated_setups(server_time: int) -> int:
-    """Expire pending signals after one hour; active trades are never expired."""
-    expired = []
+    """Delete expired unexecuted setups and their events in one transaction."""
+    cutoff = int(server_time) - SETUP_TTL_MS
+    expired = """
+        SELECT s.ob_id FROM ob_setups s
+        WHERE s.created_at_ms<=?
+          AND NOT EXISTS (
+              SELECT 1 FROM v093_trades t WHERE t.ob_id=s.ob_id
+          )
+    """
     with get_db() as db:
-        rows = db.execute(
-            """SELECT ob_id FROM ob_setups
-               WHERE status IN ('WAITING_5M_CONFIRMATION','WAITING_1M_RETEST')
-                 AND COALESCE(expires_at_ms,created_at_ms+?)<=?""",
-            (SETUP_TTL_MS, int(server_time)),
-        ).fetchall()
-        expired = [r["ob_id"] for r in rows]
-        if expired:
-            marks = ",".join("?" for _ in expired)
-            db.execute(
-                f"UPDATE ob_setups SET status='EXPIRED' WHERE ob_id IN ({marks})",
-                expired,
-            )
-    for ob_id in expired:
-        _record_setup_event(ob_id, "SETUP_EXPIRED", int(server_time),
-                            {"reason": "1h_unactivated_lifetime"})
-    return len(expired)
+        db.execute(f"DELETE FROM v093_setup_events WHERE ob_id IN ({expired})", (cutoff,))
+        return db.execute(f"DELETE FROM ob_setups WHERE ob_id IN ({expired})", (cutoff,)).rowcount
 
 
 def _load_waiting_setups(statuses: tuple[str, ...]) -> list[dict]:
@@ -925,7 +920,8 @@ def process_entry_ticks(ticks, now_ms: int | None = None) -> None:
                 continue
             for setup in list(setups.get(symbol, ())):
                 armed = setup["retest_confirmed_at_ms"]
-                if not (armed <= previous_event <= event < setup["expires_at_ms"]):
+                expiry = setup["expires_at_ms"]
+                if now_ms >= expiry or not (armed <= previous_event <= event < expiry):
                     continue
                 edge = setup["entry"]
                 crossed = before < edge <= price if setup["direction"] == "LONG" else before > edge >= price
@@ -1105,22 +1101,26 @@ def _serialize_setup_rows(rows) -> list[dict]:
 
 def list_v093_setups() -> list[dict]:
     """Current Signals page contains only unactivated, unexpired pending setups."""
+    cutoff = time.time_ns() // 1_000_000 - SETUP_TTL_MS
     with get_db() as db:
         rows = db.execute(
             """SELECT * FROM ob_setups
                WHERE status IN ('WAITING_5M_CONFIRMATION','WAITING_1M_RETEST')
-               ORDER BY (score + COALESCE(direction_score,0)) DESC, created_at_ms DESC"""
+                 AND created_at_ms>?
+               ORDER BY (score + COALESCE(direction_score,0)) DESC, created_at_ms DESC""", (cutoff,)
         ).fetchall()
     return _serialize_setup_rows(rows)
 
 
 def list_v093_setup_history() -> list[dict]:
-    """Non-pending setup outcomes, including activated, expired and invalidated setups."""
+    """Non-pending setup outcomes within the signal lifetime."""
+    cutoff = time.time_ns() // 1_000_000 - SETUP_TTL_MS
     with get_db() as db:
         rows = db.execute(
             """SELECT * FROM ob_setups
                WHERE status NOT IN ('WAITING_5M_CONFIRMATION','WAITING_1M_RETEST')
-               ORDER BY (score + COALESCE(direction_score,0)) DESC, created_at_ms DESC"""
+                 AND created_at_ms>?
+               ORDER BY (score + COALESCE(direction_score,0)) DESC, created_at_ms DESC""", (cutoff,)
         ).fetchall()
     result = _serialize_setup_rows(rows)
     for item in result:

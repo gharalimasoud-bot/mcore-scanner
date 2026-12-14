@@ -1,99 +1,53 @@
 import json
+
 from app.core.database import get_db
+from app.signals.evaluation_repository import get_latest_evaluations
 
 THRESHOLD = 70.0
 
 
-def get_watchlist(limit=600):
-    with get_db() as db:
-        rows = db.execute("""
-            SELECT e.*,
-                   (SELECT c.close FROM candles c
-                    WHERE c.symbol=e.symbol AND c.interval='1m'
-                    ORDER BY c.timestamp DESC LIMIT 1) AS current_price,
-                   (SELECT c.timestamp FROM candles c
-                    WHERE c.symbol=e.symbol AND c.interval='1m'
-                    ORDER BY c.timestamp DESC LIMIT 1) AS current_price_timestamp
-            FROM signal_evaluations e
-            JOIN (
-                SELECT symbol, MAX(analyzed_at) AS latest
-                FROM signal_evaluations GROUP BY symbol
-            ) x ON x.symbol=e.symbol AND x.latest=e.analyzed_at
-            WHERE e.coverage_percent > 0
-              AND (e.long_score >= ? OR e.short_score >= ?)
-            ORDER BY MAX(COALESCE(e.long_score,0),COALESCE(e.short_score,0)) DESC
-            LIMIT ?
-        """, (THRESHOLD, THRESHOLD, limit)).fetchall()
+def _watchlist(query, limit, threshold):
     result = []
-    for r in rows:
-        d = dict(r)
-        d["best_direction"] = "LONG" if (d["long_score"] or 0) >= (d["short_score"] or 0) else "SHORT"
-        d["best_score"] = max(d["long_score"] or 0, d["short_score"] or 0)
-        if d.get("current_price") is not None:
-            d["current_price"] = float(d["current_price"])
-        if d.get("current_price_timestamp") is not None:
-            d["current_price_timestamp"] = int(d["current_price_timestamp"])
-        for field in ("evidence_json", "long_breakdown_json", "short_breakdown_json"):
-            try:
-                d[field.removesuffix("_json")] = json.loads(d.pop(field))
-            except Exception:
-                d[field.removesuffix("_json")] = {}
-        result.append(d)
+    for item in get_latest_evaluations():
+        if query not in item["symbol"] or item["coverage_percent"] <= 0:
+            continue
+        long_score = item["long_score"] or 0
+        short_score = item["short_score"] or 0
+        item["best_direction"] = "LONG" if long_score >= short_score else "SHORT"
+        item["best_score"] = max(long_score, short_score)
+        if threshold is None or item["best_score"] >= threshold:
+            result.append(item)
+
+    result.sort(key=lambda item: (-item["best_score"], item["symbol"]))
+    result = result[:limit]
+    if not result:
+        return result
+
+    with get_db() as db:
+        prices = {row["symbol"]: row for row in db.execute("""
+            SELECT symbol.value AS symbol, candle.close, candle.timestamp
+            FROM json_each(?) AS symbol
+            LEFT JOIN candles AS candle ON candle.rowid=(
+                SELECT rowid FROM candles
+                WHERE symbol=symbol.value AND interval='1m'
+                ORDER BY timestamp DESC LIMIT 1
+            )
+        """, (json.dumps([item["symbol"] for item in result]),))}
+    for item in result:
+        price = prices[item["symbol"]]
+        item["current_price"] = price["close"]
+        item["current_price_timestamp"] = price["timestamp"]
     return result
 
 
+def get_watchlist(limit=600):
+    return _watchlist("", limit, THRESHOLD)
+
+
 def search_watchlist(query, limit=50):
-    """Search latest evaluated symbols without the Watchlist score threshold."""
     query = str(query or "").strip().upper()
     if not query:
         return []
     if not 1 <= int(limit) <= 100:
         raise ValueError("limit must be between 1 and 100")
-
-    with get_db() as db:
-        rows = db.execute("""
-            WITH ranked AS (
-                SELECT e.*,
-                       ROW_NUMBER() OVER (
-                           PARTITION BY e.symbol
-                           ORDER BY e.analyzed_at DESC, e.id DESC
-                       ) AS row_num
-                FROM signal_evaluations e
-                WHERE e.symbol LIKE ?
-                  AND e.coverage_percent > 0
-            )
-            SELECT r.*,
-                   (SELECT c.close FROM candles c
-                    WHERE c.symbol=r.symbol AND c.interval='1m'
-                    ORDER BY c.timestamp DESC LIMIT 1) AS current_price,
-                   (SELECT c.timestamp FROM candles c
-                    WHERE c.symbol=r.symbol AND c.interval='1m'
-                    ORDER BY c.timestamp DESC LIMIT 1) AS current_price_timestamp
-            FROM ranked r
-            WHERE r.row_num=1
-            ORDER BY MAX(COALESCE(r.long_score,0),
-                         COALESCE(r.short_score,0)) DESC,
-                     r.symbol ASC
-            LIMIT ?
-        """, (f"%{query}%", int(limit))).fetchall()
-
-    result = []
-    for row in rows:
-        item = dict(row)
-        item.pop("row_num", None)
-        long_score = item.get("long_score") or 0
-        short_score = item.get("short_score") or 0
-        item["best_direction"] = "LONG" if long_score >= short_score else "SHORT"
-        item["best_score"] = max(long_score, short_score)
-        if item.get("current_price") is not None:
-            item["current_price"] = float(item["current_price"])
-        if item.get("current_price_timestamp") is not None:
-            item["current_price_timestamp"] = int(item["current_price_timestamp"])
-        for field in ("evidence_json", "long_breakdown_json", "short_breakdown_json"):
-            output_field = field.removesuffix("_json")
-            try:
-                item[output_field] = json.loads(item.pop(field))
-            except (TypeError, ValueError):
-                item[output_field] = {}
-        result.append(item)
-    return result
+    return _watchlist(query, int(limit), None)

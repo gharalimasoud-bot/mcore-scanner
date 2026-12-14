@@ -12,9 +12,9 @@ import io
 from app.core.database import init_db, get_db
 from app.market.data_engine import DataEngine
 from app.market.candle_repository import load_closed_candles
-from app.signals.evaluation_repository import init_evaluation_table, get_recent_evaluations
+from app.signals.evaluation_repository import SIGNAL_TTL_MS, evaluation_counts, get_recent_evaluations
 from app.trading.v093_service import (
-    HARD_LOSS_MARGIN_FRACTION, STRATEGY_REVISION, init_v093_schema, list_v093_setups, list_v093_setup_history, list_v093_trades,
+    HARD_LOSS_MARGIN_FRACTION, STRATEGY_REVISION, expire_unactivated_setups, init_v093_schema, list_v093_setups, list_v093_setup_history, list_v093_trades,
     RECONSTRUCTED_EQUITY_CUTOFF_KEY, close_v093_trade, list_equity_snapshots, record_equity_snapshot, btc_snapshot,
     BASE_STRATEGY_REVISION, STRATEGY_REVISION, SIGNAL_MIN_OB_SCORE,
     SIGNAL_MIN_DIRECTION_SCORE, SIGNAL_MIN_TOTAL_SCORE,
@@ -54,9 +54,10 @@ async def engine_supervisor():
 @app.on_event("startup")
 async def startup():
     init_db()
-    init_evaluation_table()
     init_v093_schema()
-    record_equity_snapshot(time.time_ns() // 1_000_000)
+    now_ms = time.time_ns() // 1_000_000
+    expire_unactivated_setups(now_ms)
+    record_equity_snapshot(now_ms)
     ENGINE_RUNTIME["shutting_down"] = False
     ENGINE_RUNTIME["task"] = asyncio.create_task(engine_supervisor())
     logger.info("M-CORE v0.971 startup complete; fresh strategy database initialized")
@@ -129,25 +130,15 @@ async def market_prices(request: Request, symbols: str = Query(max_length=16_384
 
 @app.get("/api/stats")
 def stats():
+    eval_count, symbols_count = evaluation_counts()
     with get_db() as db:
-        eval_count = db.execute("SELECT COUNT(*) FROM signal_evaluations").fetchone()[0]
-        symbols_count = db.execute("SELECT COUNT(DISTINCT symbol) FROM signal_evaluations").fetchone()[0]
         candles_count = db.execute("SELECT COUNT(*) FROM candles").fetchone()[0]
     return {"evaluations": eval_count, "evaluated_symbols": symbols_count, "candles": candles_count}
 
 
 @app.get("/api/evaluations")
 def evaluations(symbol: str | None = None, limit: int = Query(default=100, ge=1, le=1000)):
-    rows = get_recent_evaluations(symbol=symbol, limit=limit)
-    result = []
-    for row in rows:
-        item = dict(row)
-        for field in ("evidence_json", "long_breakdown_json", "short_breakdown_json"):
-            try:
-                item[field.removesuffix("_json")] = json.loads(item.pop(field))
-            except (TypeError, ValueError):
-                item[field.removesuffix("_json")] = {}
-        result.append(item)
+    result = get_recent_evaluations(symbol=symbol, limit=limit)
     return {"count": len(result), "evaluations": result}
 
 
@@ -293,7 +284,8 @@ def v093_overview():
             "SELECT value FROM trading_meta WHERE key=?", (f"activated_at_ms:{STRATEGY_REVISION}",)
         ).fetchone()[0]
         waiting = db.execute(
-            "SELECT COUNT(*) FROM ob_setups WHERE status IN ('WAITING_5M_CONFIRMATION','WAITING_1M_RETEST')"
+            """SELECT COUNT(*) FROM ob_setups WHERE status IN ('WAITING_5M_CONFIRMATION','WAITING_1M_RETEST')
+               AND created_at_ms>?""", (now_ms - SIGNAL_TTL_MS,)
         ).fetchone()[0]
         initial_row = db.execute(
             "SELECT value FROM trading_meta WHERE key='initial_equity'"

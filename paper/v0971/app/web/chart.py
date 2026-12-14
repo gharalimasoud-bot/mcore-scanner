@@ -14,6 +14,7 @@ from fastapi.responses import FileResponse
 
 from app.core import database
 from app.strategy.ob_hybrid import TIMEFRAME_MS
+from app.signals.evaluation_repository import SIGNAL_TTL_MS
 
 workers = CapacityLimiter(2)
 assets = Path(__file__).parent
@@ -62,7 +63,8 @@ def chart_state(db, kind, key):
             raise HTTPException(404, "Trade not found")
         key = trade["ob_id"]
     setup = db.execute("SELECT * FROM ob_setups WHERE ob_id=?", (key,)).fetchone()
-    if trade is None and setup is None:
+    if trade is None and (setup is None
+                          or setup["created_at_ms"] + SIGNAL_TTL_MS <= time.time_ns() // 1_000_000):
         raise HTTPException(404, "Signal not found")
     setup_record = dict(setup) if setup else {}
     state = {field: setup_record[field] for field in setup_fields if field in setup_record}

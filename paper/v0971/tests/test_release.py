@@ -8,7 +8,6 @@ import pytest
 from app.core import database
 from app.main import v093_overview, v093_equity_history
 from app.market.data_engine import DataEngine
-from app.signals.evaluation_repository import init_evaluation_table
 from app.strategy.ob_hybrid import Candle, Swing, Trade, TARGET_RR, calculate_cycle_stop
 from app.trading import cyclic_exits, v093_service as strategy
 from app.trading.paper_risk import FEE_RATE, slot_allocation
@@ -18,7 +17,6 @@ from app.trading.paper_risk import FEE_RATE, slot_allocation
 def fresh(tmp_path, monkeypatch):
     monkeypatch.setattr(database, "DB_PATH", tmp_path / "paper.db")
     database.init_db()
-    init_evaluation_table()
     strategy.init_v093_schema()
     return time.time_ns() // 1_000_000
 
@@ -547,12 +545,20 @@ def test_tick_cannot_activate_fourth_touch_or_expired_setup(fresh, expire):
     current = bos + 300_000
     strategy._save_cursor("X", "1m", current - 60_000)
     with database.get_db() as db:
-        db.execute("UPDATE ob_setups SET touch_count=3,last_touch_at_ms=?,expires_at_ms=?",
-                   (bos + 60_000, current + 2 if expire else bos + strategy.SETUP_TTL_MS))
+        cutoff = current + 2 - strategy.SETUP_TTL_MS if expire else bos
+        db.execute("""UPDATE ob_setups SET touch_count=3,last_touch_at_ms=?,
+                      created_at_ms=?,expires_at_ms=?""",
+                   (bos + 60_000, cutoff, cutoff + strategy.SETUP_TTL_MS))
     _tick(edge - 1, edge, current + 1, current + 2)
     assert not strategy.list_v093_trades()
-    strategy.expire_unactivated_setups(current + 2)
-    assert strategy.list_v093_setup_history()[0]["status"] == ("EXPIRED" if expire else "INVALIDATED")
+    assert strategy.expire_unactivated_setups(current + 2) == int(expire)
+    history = strategy.list_v093_setup_history()
+    if expire:
+        assert history == []
+        with database.get_db() as db:
+            assert db.execute("SELECT COUNT(*) FROM v093_setup_events").fetchone()[0] == 0
+    else:
+        assert history[0]["status"] == "INVALIDATED"
 
 
 def test_stream_sends_latest_per_symbol_after_consumer_stalls():
