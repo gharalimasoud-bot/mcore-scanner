@@ -75,3 +75,31 @@ def test_rejects_reintroduced_evaluation_table(store):
         db.execute("CREATE TABLE signal_evaluations(id INTEGER)")
     with pytest.raises(RuntimeError, match="Unexpected paper database schema"):
         storage.integrity(storage.DB)
+
+
+@pytest.mark.skipif(shutil.which("zstd") is None, reason="zstd is required")
+def test_online_copy_completes_with_market_writes(store, tmp_path):
+    import threading
+    import time
+    with sqlite3.connect(storage.DB) as db:
+        db.execute("INSERT INTO candles VALUES(1)")
+        db.execute("CREATE TABLE sample(payload)")
+        db.executemany("INSERT INTO sample VALUES(zeroblob(65536))", [()] * 120)
+    stop = threading.Event()
+    updates = []
+    def write_market():
+        with sqlite3.connect(storage.DB) as db:
+            while not stop.is_set():
+                db.execute("UPDATE candles SET id=id+1")
+                db.commit()
+                updates.append(1)
+                time.sleep(.002)
+    worker = threading.Thread(target=write_market)
+    worker.start()
+    try:
+        archived = storage.create_backup("rotating")
+    finally:
+        stop.set()
+        worker.join(timeout=3)
+    assert len(updates) > 5
+    assert storage.verify(archived, tmp_path)["v093_trades"] == 1

@@ -123,14 +123,20 @@ def create_backup(kind, application=None, pin=False):
         bundle = temporary / "bundle"
         bundle.mkdir(mode=0o700)
         raw = temporary / "paper.db"
-        deadline = time.monotonic() + 180
+        deadline = time.monotonic() + 45
+        wal = Path(str(DB) + "-wal")
         def progress(status, left, total):
-            if time.monotonic() >= deadline:
-                raise TimeoutError("Online backup did not converge within three minutes")
+            if time.monotonic() >= deadline or size(wal) >= 128 * MIB:
+                raise TimeoutError("Online snapshot exceeded its time or WAL budget")
             if status == sqlite3.SQLITE_OK:
                 time.sleep(.003)
         with closing(sqlite_open(DB, "ro")) as source, closing(sqlite3.connect(raw)) as destination:
+            # Hold one read snapshot only while copying pages. With an unpinned
+            # reader, the market writer can restart every incremental copy.
+            source.execute("BEGIN")
+            source.execute("SELECT rootpage FROM sqlite_schema LIMIT 1").fetchone()
             source.backup(destination, pages=128, sleep=.05, progress=progress)
+            source.rollback()
             destination.execute("PRAGMA journal_mode=DELETE")
         counts = integrity(raw)
         compressed = bundle / "paper.db.zst"
