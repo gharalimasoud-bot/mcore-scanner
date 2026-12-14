@@ -1112,29 +1112,43 @@ def list_v093_setups() -> list[dict]:
     return _serialize_setup_rows(rows)
 
 
-def list_v093_setup_history() -> list[dict]:
-    """Non-pending setup outcomes within the signal lifetime."""
+def _setup_history(limit=-1, offset=0):
     cutoff = time.time_ns() // 1_000_000 - SETUP_TTL_MS
+    recent_outcomes = """FROM ob_setups
+        WHERE status NOT IN ('WAITING_5M_CONFIRMATION','WAITING_1M_RETEST')
+          AND created_at_ms>?"""
     with get_db() as db:
-        rows = db.execute(
-            """SELECT * FROM ob_setups
-               WHERE status NOT IN ('WAITING_5M_CONFIRMATION','WAITING_1M_RETEST')
-                 AND created_at_ms>?
-               ORDER BY (score + COALESCE(direction_score,0)) DESC, created_at_ms DESC""", (cutoff,)
-        ).fetchall()
-    result = _serialize_setup_rows(rows)
-    for item in result:
-        with get_db() as db:
+        db.execute("BEGIN")
+        total = db.execute(f"SELECT count(*) {recent_outcomes}", (cutoff,)).fetchone()[0]
+        rows = db.execute(f"""SELECT * {recent_outcomes}
+            ORDER BY (score + COALESCE(direction_score,0)) DESC, created_at_ms DESC, ob_id
+            LIMIT ? OFFSET ?""", (cutoff, limit, offset)).fetchall()
+        result = _serialize_setup_rows(rows)
+        for item in result:
             events = db.execute(
                 """SELECT event_type,timestamp_ms,details_json FROM v093_setup_events
                    WHERE ob_id=? ORDER BY id""", (item["ob_id"],)
             ).fetchall()
-        item["events"] = [
-            {"event_type": e["event_type"], "timestamp_ms": e["timestamp_ms"],
-             "details": json.loads(e["details_json"] or "{}")}
-            for e in events
-        ]
-    return result
+            item["events"] = [
+                {"event_type": e["event_type"], "timestamp_ms": e["timestamp_ms"],
+                 "details": json.loads(e["details_json"] or "{}")}
+                for e in events
+            ]
+        return result, total
+
+
+def list_v093_setup_history() -> list[dict]:
+    """Non-pending setup outcomes within the signal lifetime."""
+    return _setup_history()[0]
+
+
+def page_v093_setup_history(page: int | None, size: int = 25) -> dict:
+    limit, offset = (-1, 0) if page is None else (size, (page - 1) * size)
+    # SQLite integers are signed 64-bit, while the API accepts arbitrary page numbers.
+    if offset >= 2**63:
+        limit, offset = 0, 0
+    rows, total = _setup_history(limit, offset)
+    return {"setups": rows, "total": total, "page_size": size}
 
 
 def list_v093_trades(status: str | None = None, *, include_marks: bool = True) -> list[dict]:

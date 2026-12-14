@@ -14,7 +14,7 @@ from app.market.data_engine import DataEngine
 from app.market.candle_repository import load_closed_candles
 from app.signals.evaluation_repository import SIGNAL_TTL_MS, evaluation_counts, get_recent_evaluations
 from app.trading.v093_service import (
-    HARD_LOSS_MARGIN_FRACTION, STRATEGY_REVISION, expire_unactivated_setups, init_v093_schema, list_v093_setups, list_v093_setup_history, list_v093_trades,
+    HARD_LOSS_MARGIN_FRACTION, STRATEGY_REVISION, expire_unactivated_setups, init_v093_schema, list_v093_setups, page_v093_setup_history, list_v093_trades,
     RECONSTRUCTED_EQUITY_CUTOFF_KEY, close_v093_trade, list_equity_snapshots, record_equity_snapshot, btc_snapshot,
     BASE_STRATEGY_REVISION, STRATEGY_REVISION, SIGNAL_MIN_OB_SCORE,
     SIGNAL_MIN_DIRECTION_SCORE, SIGNAL_MIN_TOTAL_SCORE,
@@ -167,7 +167,7 @@ def v093_setups():
 
 @app.get("/api/v093/setups/history")
 def v093_setup_history(page: int | None = Query(default=None, ge=1)):
-    return history_page("setups", list_v093_setup_history(), page)
+    return page_v093_setup_history(page if isinstance(page, int) else None)
 
 
 @app.get("/api/v093/trades/active")
