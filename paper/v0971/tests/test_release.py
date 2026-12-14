@@ -254,6 +254,10 @@ def test_persisted_admission_fees_tp1_release_and_reserved_margin(fresh, monkeyp
     assert sum(strategy.account_values()) == pytest.approx(999.60)
     with strategy.get_db() as db:
         trade = strategy._load_trade(row["trade_id"])
+        # Normal management begins once the technical swing is confirmed.
+        events = strategy._confirm_pending_stop(db, trade, Candle(fresh, 100, 103, 95, 100, 1),
+                                                fresh + 60_000, None)
+        strategy._save_trade(trade, fresh + 60_000, events)
         tp1 = trade.targets[0]
         events = trade.process_candle(Candle(fresh, 100, tp1, 100, tp1, 1), no_swing)
         strategy._save_trade(trade, fresh + 60_000, events)
@@ -467,10 +471,17 @@ def test_live_entry_sequence_exact_edges_and_restart(fresh, direction, sign, mon
     assert not strategy.list_v093_trades()
     strategy.init_v093_schema()
     _tick(edge - sign, edge, armed + 3, armed + 4)
-    assert not strategy.list_v093_trades()
-    confirm_test_stop(monkeypatch, direction, edge, bos, armed + 4)
-    _tick(edge - sign, edge + sign, armed + 3, armed + 4)
     trade, = strategy.list_v093_trades()
+    assert trade["management_mode"] == "PENDING SL"
+    assert trade["initial_stop"] is None and not trade["targets"]
+    strategy.init_v093_schema()
+    confirm_test_stop(monkeypatch, direction, edge, bos, armed + 120_000)
+    _minute(armed, edge)
+    assert strategy.list_v093_trades()[0]["management_mode"] == "PENDING SL"
+    _minute(armed + 60_000, edge)
+    confirmed, = strategy.list_v093_trades()
+    assert confirmed["trade_id"] == trade["trade_id"]
+    assert confirmed["management_mode"] == "NORMAL" and len(confirmed["targets"]) == 4
     assert trade["entry_price"] == edge
     assert trade["opened_at_ms"] == armed + 4
     assert trade["margin_usd"] == 50

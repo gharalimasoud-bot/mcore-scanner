@@ -5,7 +5,7 @@ import pytest
 
 from app.core import database
 from app.signals.scoring import CRITERIA_WEIGHTS, score_evaluation
-from app.strategy.ob_hybrid import Swing, score_ob
+from app.strategy.ob_hybrid import score_ob
 from app.trading import reweight_ledger as cleanup, v093_service as strategy
 
 OLD_PARTS = dict(zip(cleanup.OLD_OB, (20, 20, 0, 10, 0, 0, 10)))
@@ -46,29 +46,7 @@ def setup(db, name="setup", status="WAITING_1M_RETEST"):
                (name, name, json.dumps(OLD_PARTS), status, json.dumps(breakdown)))
 
 
-@pytest.mark.parametrize("price,confirmed,entered,expected_status", [
-    (99.5, 2000, True, "ACTIVE"),
-    (99.5001, 2000, False, "REJECTED_STOP_TOO_TIGHT"),
-    (100, 2000, False, "WAITING_1M_RETEST"),
-    (0, 2000, False, "WAITING_1M_RETEST"),
-    (99, 2001, False, "WAITING_1M_RETEST"),
-    (None, 2000, False, "WAITING_1M_RETEST"),
-])
-def test_stop_known_and_inclusive_at_entry(paper, monkeypatch, price, confirmed, entered, expected_status):
-    swings = [] if price is None else [Swing("LOW", price, 1500, confirmed, 1, False)]
-    monkeypatch.setattr(strategy, "confirmed_pivots", lambda *args: swings)
-    monkeypatch.setattr(strategy, "calculate_initial_stop", lambda *args: price)
-    with strategy.get_db() as db:
-        setup(db)
-        row = dict(db.execute("SELECT * FROM ob_setups").fetchone())
-        assert strategy._activate_setup(row, 2000) is entered
-        assert db.execute("SELECT status FROM ob_setups").fetchone()[0] == expected_status
-        stored = db.execute("SELECT initial_stop, stop_pending_since_ms FROM v093_trades").fetchone()
-        assert (tuple(stored) if stored else None) == ((99.5, None) if entered else None)
-
-
 def test_cleanup_reconciliation_and_rollback(paper, tmp_path, monkeypatch):
-    monkeypatch.setattr(strategy, "confirmed_pivots", lambda *args: [Swing("LOW", 99, 1500, 2000, 1, False)])
     with strategy.get_db() as db:
         for name in ("keep", "remove", "pending"):
             setup(db, name)
@@ -77,9 +55,15 @@ def test_cleanup_reconciliation_and_rollback(paper, tmp_path, monkeypatch):
         id_keep, id_remove = [db.execute("SELECT trade_id FROM v093_trades WHERE ob_id=?", (name,)).fetchone()[0]
                               for name in ("keep", "remove")]
         trade = strategy._load_trade(id_keep)
+        trade.set_initial_stop(99, 2500, "test")
         pnl = trade._close_fraction(0.5, 110)
         strategy._save_trade(trade, 3000, [{"type": "TP1", "timestamp": 3000, "price": 110,
                                             "closed_quantity": trade.initial_quantity / 2, "pnl": pnl}])
+        setup_row = db.execute("SELECT * FROM ob_setups WHERE ob_id='keep'").fetchone()
+        kept = db.execute("SELECT * FROM v093_trades WHERE trade_id=?", (id_keep,)).fetchone()
+        assert cleanup.classify_trade(kept, setup_row)[0]["reasons"] == []
+        assert cleanup.classify_trade(kept, setup_row, original_chronology=True)[0]["reasons"] == [
+            "STOP_CONFIRMED_AFTER_ENTRY"]
         db.execute("UPDATE v093_trades SET stop_updates_json='[]' WHERE trade_id=?", (id_remove,))
         db.execute("INSERT INTO candles VALUES('keep','1m',3540000,105,105,105,105,1,1,1)")
         db.execute("INSERT INTO v093_equity_snapshots VALUES(1,3600000,1000,1000,0,0,0)")

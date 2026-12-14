@@ -127,6 +127,7 @@ class DataEngine:
         self.pending_prices = {}
         self.pending_books = {}
         self.book_event_times = {}
+        self.execution_books = {}
         self.pending_klines = {}
         self.flush_task = None
         self.price_flush_ms = None
@@ -135,6 +136,7 @@ class DataEngine:
         self.live_prices.set_connected(connected)
         if not connected:
             self.book_event_times.clear()
+            self.execution_books.clear()
 
     async def _on_ws_message(self, payload):
         topic = payload.get("topic")
@@ -160,6 +162,7 @@ class DataEngine:
                 self.pending_books[symbol] = (symbol, bid, ask, now_ms)
                 books[symbol] = (bid, ask, event_ms, now_ms)
             if books:
+                self.execution_books.update(books)
                 await asyncio.to_thread(process_hard_loss_quotes, books)
         elif topic == "wholeRealTime":
             quotes = {}
@@ -427,9 +430,10 @@ class DataEngine:
             receipts = {key: receipt for key, receipt in self.minute_receipts.items()
                         if key[0] not in blocked and key[1] + INTERVAL_MS["1m"] <= server_time}
             decisions = dict.fromkeys(receipts)
+            execution_books = dict(self.execution_books)
             def process_and_time_commit():
                 process_new_1m_candles((), server_time, blocked_symbols=blocked,
-                                       decision_times=decisions)
+                                       decision_times=decisions, execution_books=execution_books)
                 return time.time_ns() // 1_000_000
 
             committed_ms = await asyncio.to_thread(process_and_time_commit)

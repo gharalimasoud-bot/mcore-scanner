@@ -21,6 +21,7 @@ from app.trading.v093_service import (
 )
 
 from app.trading.paper_risk import FEE_RATE
+from app.trading.recovery import TARGET_MARGIN_FRACTION, LOSS_MARGIN_FRACTION
 from app.web.chart import chart_data, chart_library, chart_page, chart_script
 
 logger = logging.getLogger("mcore.engine.lifecycle")
@@ -94,6 +95,8 @@ def engine_status():
                 "entry": "closed_5m_bos_then_closed_1m_inside_ob_then_live_edge_cross",
                 "hard_loss_margin_fraction": HARD_LOSS_MARGIN_FRACTION,
                 "hard_loss_quote": "bid_for_long_ask_for_short",
+                "recovery_target_margin_fraction": TARGET_MARGIN_FRACTION,
+                "recovery_hard_loss_margin_fraction": LOSS_MARGIN_FRACTION,
             },
             "fresh_book_symbols": sum(
                 0 <= now_ms - stamp <= 30_000 for stamp in engine.book_event_times.values()
@@ -273,6 +276,12 @@ def v093_overview():
         if str(t["trade_id"]) not in tp1_trade_ids
         and float(t.get("realized_pnl") or 0) < 0
     )
+    recovery_trades = [trade for trade in trades if trade["management_mode"] == "RECOVERY"]
+    recovery_tp = sum(any(event["event_type"] == "RECOVERY_TP" for event in trade["events"])
+                      for trade in recovery_trades)
+    recovery_loss = sum(any(event["event_type"] == "RECOVERY_HARD_LOSS" for event in trade["events"])
+                        for trade in recovery_trades)
+    recovery_closed = sum(trade["status"] != "ACTIVE" for trade in recovery_trades)
     performance_total = wins + losses
     best = max(summaries, key=lambda t: t["realized_pnl_usd"]) if summaries else None
     worst = min(summaries, key=lambda t: t["realized_pnl_usd"]) if summaries else None
@@ -321,6 +330,13 @@ def v093_overview():
         "waiting_setups": waiting,
         "closed_trades": len(closed),
         "win_rate_percent": (wins / performance_total * 100.0) if performance_total else 0.0,
+        "recovery": {
+            "total_trades": len(recovery_trades), "successful_exits": recovery_tp,
+            "hard_loss_exits": recovery_loss,
+            "win_rate_percent": 100.0 * recovery_tp / recovery_closed if recovery_closed else 0.0,
+            "realized_net_pnl_usd": sum(trade["net_realized_pnl"] for trade in recovery_trades),
+            "fees_usd": sum(trade["total_fees"] for trade in recovery_trades),
+        },
         "winning_trades": wins,
         "losing_trades": losses,
         "best_trade": best,

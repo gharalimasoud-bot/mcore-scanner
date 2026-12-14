@@ -49,11 +49,11 @@ def get_db():
 
 
 
-from app.trading import cyclic_exits
+from app.trading import cyclic_exits, recovery
 from app.strategy.ob_hybrid import (
     Candle, OrderBlock, Trade, Swing, build_hybrid_ob, atr, confirmed_pivots,
     ob_invalidated, calculate_cycle_stop,
-    LEVERAGE, MAX_STOP_DISTANCE_ATR, calculate_initial_stop,
+    LEVERAGE,
 )
 
 INITIAL_EQUITY = 1000.0
@@ -63,7 +63,7 @@ from app.trading.paper_risk import (
 MAX_OPEN_TRADES = 10
 SETUP_TTL_MS = SIGNAL_TTL_MS
 BASE_STRATEGY_REVISION = "v0.971"
-STRATEGY_REVISION = "v0.971-bos-retest-live-entry-hard-loss-reweighted-sl05"
+STRATEGY_REVISION = "v0.971-bos-retest-live-entry-hard-loss-reweighted-sl05-recovery"
 HARD_LOSS_MARGIN_FRACTION = 0.25
 QUOTE_MAX_AGE_MS = 30_000
 SIGNAL_MIN_OB_SCORE = 60.0
@@ -208,6 +208,7 @@ def init_v093_schema() -> None:
         """)
         trade_columns = {r["name"] for r in db.execute("PRAGMA table_info(v093_trades)").fetchall()}
         for name, declaration in (
+            ("recovery_activated_at_ms", "INTEGER"),
             ("capacity_released", "INTEGER NOT NULL DEFAULT 0"),
             ("cycle_number", "INTEGER NOT NULL DEFAULT 1"),
             ("cycle_entry_price", "REAL"),
@@ -711,30 +712,6 @@ def _activate_setup(setup: dict, activation_at_ms: int) -> bool:
         0.0,
         float(setup["score"]) - max(0, int(setup.get("touch_count") or 0) - 1) * 20.0
     )
-    candles_1m = _candles_since(setup["symbol"], setup["created_at_ms"], (activation_at_ms // 60_000 - 1) * 60_000)
-    wanted = "LOW" if setup["direction"] == "LONG" else "HIGH"
-    swing = next((p for p in reversed(confirmed_pivots(candles_1m, "1m"))
-                  if p.kind == wanted and p.pivot_timestamp > setup["created_at_ms"]
-                  and p.confirmed_timestamp <= activation_at_ms), None)
-    if swing is None:
-        return False
-    average = atr(candles_1m, 14) or swing.atr_at_pivot
-    if not isfinite(average) or average <= 0:
-        return False
-    candidate = calculate_initial_stop(setup["direction"], swing, _ob_from_row(setup), average)
-    distance = initial_stop_distance(setup["entry"], candidate, setup["direction"])
-    if distance is None:
-        return False
-    too_wide = abs(setup["entry"] - candidate) > MAX_STOP_DISTANCE_ATR * average
-    if too_wide or not initial_stop_meets_minimum(distance):
-        reason = "REJECTED_STOP_TOO_WIDE" if too_wide else "REJECTED_STOP_TOO_TIGHT"
-        _set_setup_status(setup["ob_id"], reason)
-        _record_setup_event(setup["ob_id"], "STOP_DISTANCE_REJECTED", activation_at_ms,
-                            {"reason": reason, "distance": abs(setup["entry"] - candidate),
-                             "distance_percent": distance * 100, "max_atr": MAX_STOP_DISTANCE_ATR})
-        setup["_rejected"] = True
-        return False
-
     with get_db() as db:
         active = db.execute(
             "SELECT symbol,direction,margin_usd,capacity_released FROM v093_trades WHERE status='ACTIVE'"
@@ -753,7 +730,7 @@ def _activate_setup(setup: dict, activation_at_ms: int) -> bool:
         return False
     trade_id = uuid.uuid4().hex
     trade = Trade(trade_id, setup["symbol"], setup["direction"], setup["entry"], margin, LEVERAGE)
-    trade.set_initial_stop(candidate, activation_at_ms, "confirmed_1m_swing_plus_ob_boundary_atr_buffer")
+    trade.stop_pending_since = activation_at_ms
 
     with get_db() as db:
         db.execute("""INSERT INTO v093_trades(
@@ -796,6 +773,7 @@ def _load_trade(trade_id: str) -> Trade:
     trade.realized_pnl = row["realized_pnl"]
     trade.exit_fees = row["exit_fees"]
     trade.status = row["status"]
+    trade.recovery_activated_at_ms = row["recovery_activated_at_ms"]
     trade.stop_pending_since = row["stop_pending_since_ms"]
     trade.stop_updates = json.loads(row["stop_updates_json"] or "[]")
     return trade
@@ -806,7 +784,7 @@ def _save_trade(trade: Trade, timestamp: int, events: list[dict]) -> None:
         db.execute("""UPDATE v093_trades SET remaining_quantity=?,initial_stop=?,stop_loss=?,
             targets_json=?,target_index=?,realized_pnl=?,exit_fees=?,status=?,closed_at_ms=?,
             stop_pending_since_ms=?,stop_updates_json=?,
-            cycle_number=?,cycle_entry_price=?,cycle_pending_since_ms=?,
+            cycle_number=?,cycle_entry_price=?,cycle_pending_since_ms=?,recovery_activated_at_ms=?,
             capacity_released=CASE
                 WHEN capacity_released=1 OR ?=1 THEN 1 ELSE 0 END
             WHERE trade_id=?""",
@@ -814,7 +792,7 @@ def _save_trade(trade: Trade, timestamp: int, events: list[dict]) -> None:
              trade.target_index, trade.realized_pnl, trade.exit_fees, trade.status,
              timestamp if trade.status != "ACTIVE" else None, trade.stop_pending_since,
              json.dumps(trade.stop_updates),
-             trade.cycle_number, trade.cycle_entry_price, trade.cycle_pending_since_ms,
+             trade.cycle_number, trade.cycle_entry_price, trade.cycle_pending_since_ms, trade.recovery_activated_at_ms,
              1 if any(e.get("type") == "TP1" for e in events) else 0,
              trade.trade_id))
         for event in events:
@@ -824,7 +802,7 @@ def _save_trade(trade: Trade, timestamp: int, events: list[dict]) -> None:
                  event.get("price"), event.get("pnl"), json.dumps(event, separators=(",", ":"))))
         if trade.stop_updates:
             latest = trade.stop_updates[-1]
-            db.execute("UPDATE ob_setups SET initial_stop=?,stop_set_at_ms=?,targets_json=? WHERE trade_id=?",
+            db.execute("UPDATE ob_setups SET initial_stop=?,stop_set_at_ms=?,targets_json=?,stop_pending_since_ms=NULL WHERE trade_id=?",
                        (trade.initial_stop, latest["timestamp"], json.dumps(trade.targets), trade.trade_id))
         if trade.status != "ACTIVE":
             db.execute("UPDATE ob_setups SET status=? WHERE trade_id=?",
@@ -849,7 +827,8 @@ def process_fallback_quotes(quotes):
         return
     with get_db() as db:
         rows = db.execute("""SELECT trade_id, symbol FROM v093_trades
-            WHERE status='ACTIVE' AND json_extract(stop_updates_json, '$[#-1].reason') IN (?,?)""",
+            WHERE status='ACTIVE' AND recovery_activated_at_ms IS NULL
+              AND json_extract(stop_updates_json, '$[#-1].reason') IN (?,?)""",
             tuple(sorted(cyclic_exits.TOUCH_REASONS))).fetchall()
         candidates = [row for row in rows if row["symbol"] in quotes]
         if not candidates:
@@ -857,6 +836,8 @@ def process_fallback_quotes(quotes):
         db.execute("BEGIN IMMEDIATE")
         for row in candidates:
             trade = _load_trade(row["trade_id"])
+            if trade.status != "ACTIVE" or trade.recovery_activated_at_ms is not None:
+                continue
             price, event_ms, received_ms = quotes[row["symbol"]]
             timestamp = event_ms or received_ms
             events = cyclic_exits.close_on_price(trade, price, timestamp)
@@ -932,11 +913,35 @@ def process_entry_ticks(ticks, now_ms: int | None = None) -> None:
                     setups[symbol].remove(setup)
 
 
+def _execute_book_exit(trade, book, now_ms, *, activation=False):
+    bid, ask, event, received = book
+    if not fresh_quote(event, received, now_ms) or not (isfinite(bid) and isfinite(ask) and 0 < bid <= ask):
+        return None
+    sign = 1 if trade.direction == "LONG" else -1
+    price = bid if sign == 1 else ask
+    net = recovery.net_liquidation_pnl(trade.entry, sign, trade.remaining_quantity, trade.realized_pnl, price)
+    if trade.recovery_activated_at_ms is not None:
+        reason, threshold = recovery.recovery_exit(net, trade.margin_usd)
+        if reason is None:
+            return None
+    else:
+        reason = "HARD_LOSS_25_PERCENT_MARGIN"
+        threshold = -HARD_LOSS_MARGIN_FRACTION * trade.margin_usd
+        if net > threshold:
+            return None
+    pnl = trade._close_fraction(1.0, price)
+    trade.status = "TARGET HIT" if reason == "RECOVERY_TP" else "STOPPED OUT"
+    return {"type": reason, "timestamp": now_ms if activation else event,
+            "price": price, "pnl": pnl, "net_pnl": trade.realized_pnl,
+            "threshold_pnl": threshold, "quote_event_ms": event,
+            "quote_received_ms": received}
+
+
 def process_hard_loss_quotes(books, now_ms: int | None = None) -> None:
     if not books:
         return
     symbols = json.dumps(list(books))
-    query = """SELECT trade_id,symbol,direction,opened_at_ms,margin_usd FROM v093_trades
+    query = """SELECT trade_id,symbol,opened_at_ms,recovery_activated_at_ms FROM v093_trades
         WHERE status='ACTIVE' AND symbol IN (SELECT value FROM json_each(?))"""
     with get_db() as db:
         if not db.execute(query + " LIMIT 1", (symbols,)).fetchone():
@@ -945,36 +950,66 @@ def process_hard_loss_quotes(books, now_ms: int | None = None) -> None:
         rows = db.execute(query, (symbols,)).fetchall()
         now_ms = now_ms if now_ms is not None else time.time_ns() // 1_000_000
         for row in rows:
-            bid, ask, event, received = books[row["symbol"]]
-            if (event < row["opened_at_ms"] or not fresh_quote(event, received, now_ms)
-                    or not (isfinite(bid) and isfinite(ask) and 0 < bid <= ask)):
+            book = books[row["symbol"]]
+            event = book[2]
+            recovery_at = row["recovery_activated_at_ms"]
+            if event < max(row["opened_at_ms"], recovery_at or 0):
                 continue
-            cursor = _runtime_cursor(row["symbol"], "1m")
-            if cursor is not None and event < cursor + 60_000:
-                continue
+            if recovery_at is None:
+                cursor = _runtime_cursor(row["symbol"], "1m")
+                if cursor is not None and event < cursor + 60_000:
+                    continue
             trade = _load_trade(row["trade_id"])
-            price = bid if trade.direction == "LONG" else ask
-            sign = 1 if trade.direction == "LONG" else -1
-            quantity = trade.remaining_quantity
-            limit = -HARD_LOSS_MARGIN_FRACTION * row["margin_usd"]
-            # Stored realized PNL already includes entry and all paid exit fees.
-            exit_pnl = (price - trade.entry) * sign * quantity - price * quantity * FEE_RATE
-            if trade.realized_pnl + exit_pnl > limit:
-                continue
-            pnl = trade._close_fraction(1.0, price)
-            trade.status = "STOPPED OUT"
-            _save_trade(trade, event, [{"type": "HARD_LOSS_25_PERCENT_MARGIN", "timestamp": event,
-                                        "price": price, "pnl": pnl, "net_pnl": trade.realized_pnl,
-                                        "threshold_pnl": limit}])
+            exit_event = _execute_book_exit(trade, book, now_ms)
+            if exit_event:
+                _save_trade(trade, exit_event["timestamp"], [exit_event])
+
+
+def _confirm_pending_stop(db, trade, candle, candle_close_ms, book):
+    setup = db.execute("SELECT * FROM ob_setups WHERE trade_id=?", (trade.trade_id,)).fetchone()
+    if setup is None:
+        return []
+    context = _candles_since(trade.symbol, setup["created_at_ms"], candle.timestamp)
+    wanted = "LOW" if trade.direction == "LONG" else "HIGH"
+    average = atr(context, 14)
+    opened_at = trade.stop_pending_since or 0
+    for swing in reversed(confirmed_pivots(context, "1m")):
+        if not (swing.kind == wanted and swing.pivot_timestamp > setup["created_at_ms"]
+                and swing.confirmed_timestamp <= candle_close_ms):
+            continue
+        stop = trade.update_stop_after_confirmed_swing(
+            swing, _ob_from_row(setup), average or swing.atr_at_pivot,
+            recorded_at_ms=max(swing.confirmed_timestamp, opened_at)
+        )
+        if stop is not None:
+            break
+    else:
+        return []
+    stop_at = trade.stop_updates[-1]["timestamp"]
+    events = [{"type": "INITIAL_STOP_SET", "timestamp": stop_at, "stop": stop,
+               "reason": "confirmed_2_right_candles"}]
+    if not initial_stop_meets_minimum(initial_stop_distance(trade.entry, stop, trade.direction)):
+        trade.recovery_activated_at_ms = candle_close_ms
+        trade.targets.clear()
+        events.append({"type": "RECOVERY_ACTIVATED", "timestamp": candle_close_ms,
+                       "initial_stop": stop})
+        if book is not None and book[2] >= opened_at:
+            now_ms = time.time_ns() // 1_000_000
+            exit_event = _execute_book_exit(trade, book, now_ms, activation=True)
+            if exit_event:
+                events.append(exit_event)
+    return events
 
 
 def _process_new_1m_candles_impl(
     symbols: Iterable[str], server_time: int,
     blocked_symbols: Iterable[str] | None = None,
     decision_times: dict | None = None,
+    execution_books: dict | None = None,
 ) -> int:
     expire_unactivated_setups(server_time)
     processed = 0
+    execution_books = execution_books or {}
     with get_db() as db:
         relevant = db.execute("""SELECT symbol FROM ob_setups WHERE status='WAITING_1M_RETEST'
             UNION SELECT symbol FROM v093_trades WHERE status='ACTIVE'""").fetchall()
@@ -1033,37 +1068,17 @@ def _process_new_1m_candles_impl(
                                                            (symbol, candle.timestamp)).fetchall()]
                 for trade_id in active_ids:
                     trade = _load_trade(trade_id)
-                    events: list[dict] = []
-                    stop_set_on_this_candle = False
-                    if trade.stop is None and not stop_set_on_this_candle:
+                    if trade.stop is None:
                         with get_db() as db:
-                            setup_row = db.execute("SELECT * FROM ob_setups WHERE trade_id=?", (trade_id,)).fetchone()
-                        if setup_row:
-                            setup = dict(setup_row)
-                            stop_context = _candles_since(symbol, setup["created_at_ms"], candle.timestamp)
-                            pivots = [p for p in confirmed_pivots(stop_context, "1m")
-                                      if p.pivot_timestamp > setup["created_at_ms"] and p.confirmed_timestamp <= candle_close_ms]
-                            wanted = "LOW" if trade.direction == "LONG" else "HIGH"
-                            swing = next((p for p in reversed(pivots) if p.kind == wanted), None)
-                            if swing:
-                                average = atr(stop_context, 14) or swing.atr_at_pivot
-                                candidate = calculate_initial_stop(trade.direction, swing, _ob_from_row(setup), average)
-                                if average > 0 and abs(trade.entry - candidate) > MAX_STOP_DISTANCE_ATR * average:
-                                    trade.status = "VOIDED_STOP_TOO_WIDE"
-                                    trade.remaining_quantity = 0.0
-                                    stop_set_on_this_candle = True
-                                    events.append({"type": "TRADE_VOIDED_STOP_TOO_WIDE", "timestamp": candle_close_ms,
-                                                  "distance": abs(trade.entry-candidate), "max_atr": MAX_STOP_DISTANCE_ATR})
-                                else:
-                                    stop = trade.update_stop_after_confirmed_swing(swing, _ob_from_row(setup), average)
-                                    if stop is not None:
-                                        stop_set_on_this_candle = swing.confirmed_timestamp > candle.timestamp
-                                        events.append({"type": "INITIAL_STOP_SET", "timestamp": swing.confirmed_timestamp,
-                                                      "stop": stop, "reason": "confirmed_2_right_candles"})
-                    if not stop_set_on_this_candle:
-                        events.extend(trade.process_candle(candle, _cycle_swing_stop))
+                            events = _confirm_pending_stop(
+                                db, trade, candle, candle_close_ms, execution_books.get(symbol)
+                            )
+                    elif trade.recovery_activated_at_ms is None:
+                        events = trade.process_candle(candle, _cycle_swing_stop)
+                    else:
+                        events = []
                     if events:
-                        _save_trade(trade, candle_close_ms, events)
+                        _save_trade(trade, max(event["timestamp"] for event in events), events)
                     processed += 1
                 cursor = candle.timestamp
                 _save_cursor(symbol, "1m", cursor)
@@ -1175,6 +1190,16 @@ def list_v093_trades(status: str | None = None, *, include_marks: bool = True) -
         d["estimated_fees"] = d["total_fees"]
         for key in ("leverage", "cycle_number", "cycle_entry_price", "cycle_pending_since_ms"):
             d.pop(key, None)
+        is_recovery = d["recovery_activated_at_ms"] is not None
+        d["management_mode"] = "RECOVERY" if is_recovery else ("PENDING SL" if d["initial_stop"] is None else "NORMAL")
+        if is_recovery and d["remaining_quantity"] > 0:
+            sign = 1 if d["direction"] == "LONG" else -1
+            for field, fraction in (("recovery_target", recovery.TARGET_MARGIN_FRACTION),
+                                    ("recovery_hard_loss", -recovery.LOSS_MARGIN_FRACTION)):
+                d[field] = recovery.threshold_price(
+                    d["entry_price"], sign, d["remaining_quantity"], d["realized_pnl"],
+                    fraction * d["margin_usd"],
+                )
         d["targets"] = json.loads(d.pop("targets_json") or "[]")
         try: d["ob_score_breakdown"] = json.loads(d.pop("ob_score_json", "{}") or "{}")
         except (TypeError, ValueError): d["ob_score_breakdown"] = {}
@@ -1236,7 +1261,8 @@ def process_new_1m_candles(
     symbols: Iterable[str], server_time: int,
     blocked_symbols: Iterable[str] | None = None,
     decision_times: dict | None = None,
+    execution_books: dict | None = None,
 ) -> int:
     with get_db() as db:
         db.execute("BEGIN IMMEDIATE")
-        return _process_new_1m_candles_impl(symbols, server_time, blocked_symbols, decision_times)
+        return _process_new_1m_candles_impl(symbols, server_time, blocked_symbols, decision_times, execution_books)

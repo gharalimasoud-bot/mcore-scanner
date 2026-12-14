@@ -72,6 +72,9 @@ def chart_state(db, kind, key):
         trade_record = dict(trade)
         state.update({field: trade_record.get(field) for field in trade_fields})
         state["symbol"] = trade["symbol"]
+        if trade_record.get("recovery_activated_at_ms") is not None:
+            state["stop_loss"] = None
+            state["initial_stop"] = None
         state["events"] = [dict(row) for row in db.execute(
             """SELECT event_type, timestamp_ms, price, pnl, details_json FROM v093_trade_events
                WHERE trade_id=? AND (pnl IS NOT NULL OR event_type IN ('EMERGENCY_STOP','STOP_LOSS','MANUAL_CLOSE'))

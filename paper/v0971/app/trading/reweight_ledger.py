@@ -9,10 +9,10 @@ from app.signals.scoring import CRITERIA_WEIGHTS, VALID_STATUSES
 from app.strategy.ob_hybrid import score_ob
 from app.trading.paper_risk import FEE_RATE
 from app.trading.v093_service import (
-    RECONSTRUCTED_EQUITY_CUTOFF_KEY, STRATEGY_REVISION, initial_stop_distance, initial_stop_meets_minimum, signal_score_gate,
+    RECONSTRUCTED_EQUITY_CUTOFF_KEY, initial_stop_distance, initial_stop_meets_minimum, signal_score_gate,
 )
 
-MARKER = f"reconciled_at_ms:{STRATEGY_REVISION}"
+MARKER = "reconciled_at_ms:v0.971-bos-retest-live-entry-hard-loss-reweighted-sl05"
 
 
 def rescore_direction(raw):
@@ -64,7 +64,7 @@ def rescore_setup(setup):
     return ob, direction, ob_parts, direction_parts
 
 
-def classify_trade(trade, setup):
+def classify_trade(trade, setup, *, original_chronology=False):
     reasons, missing = [], []
     scores = None
     try:
@@ -85,7 +85,7 @@ def classify_trade(trade, setup):
             first = json.loads(trade["stop_updates_json"])[0]
             if not isclose(first["stop"], stop, rel_tol=1e-12):
                 raise ValueError("Initial stop differs from first stop record")
-            if first["timestamp"] > trade["opened_at_ms"]:
+            if original_chronology and first["timestamp"] > trade["opened_at_ms"]:
                 reasons.append("STOP_CONFIRMED_AFTER_ENTRY")
         except (ValueError, KeyError, IndexError, TypeError) as error:
             missing.append(f"Initial stop chronology: {error}")

@@ -143,6 +143,8 @@ class Trade:
     status: str = "ACTIVE"
     stop_updates: list[dict] = field(default_factory=list)
 
+    recovery_activated_at_ms: Optional[int] = None
+
     cycle_number: int = 1
     cycle_entry_price: float = field(init=False)
     cycle_pending_since_ms: Optional[int] = None
