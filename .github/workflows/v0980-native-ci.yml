@@ -1,0 +1,34 @@
+name: M-CORE native migration
+on:
+  push:
+    branches: ['paper/v0980-native']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: paper/v0971
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements.txt pytest
+      - run: python -m compileall -q app
+      - name: Legacy regression suite
+        run: python -m pytest -q tests
+      - name: Native migration suite
+        env:
+          MCORE_NATIVE_HOURLY: '1'
+        run: python -m pytest -q tests/test_v0980_native.py
+      - name: Verify unchanged original UI assets
+        run: |
+          git fetch origin paper/v0971
+          git diff --exit-code origin/paper/v0971 -- app/web/index.html app/web/chart.html app/web/chart.js app/web/vendor

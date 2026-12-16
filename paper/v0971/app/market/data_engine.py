@@ -1,6 +1,8 @@
 import asyncio
 import json
 import logging
+import os
+from pathlib import Path
 from math import isfinite
 import time
 
@@ -103,6 +105,14 @@ class DataEngine:
     def __init__(self):
         self.api = ToobitClient()
         self.native_boot_ms = time.time_ns() // 1_000_000
+        self.native_symbols = None
+        if NATIVE:
+            markets = json.loads(Path(os.environ["MCORE_MARKETS_FILE"]).read_text())
+            if (not isinstance(markets, list) or len(markets) != 50
+                    or any(not isinstance(s, str) or not s.endswith("-SWAP-USDT") for s in markets)
+                    or len(set(markets)) != 50 or "BTC-SWAP-USDT" not in markets):
+                raise ValueError("Native mode requires 50 distinct saved USDT markets including BTC")
+            self.native_symbols = frozenset(markets)
         self.semaphore = asyncio.Semaphore(CONCURRENCY)
 
         self.contracts = []
@@ -152,6 +162,8 @@ class DataEngine:
             for item in items:
                 try:
                     symbol = item.get("s")
+                    if NATIVE and symbol not in self.native_symbols:
+                        continue
                     bid, ask = float(item.get("b") or 0), float(item.get("a") or 0)
                     event_ms = int(item.get("E") or payload.get("sendTime") or now_ms)
                 except (AttributeError, TypeError, ValueError):
@@ -173,6 +185,8 @@ class DataEngine:
             for item in items:
                 try:
                     symbol = item.get("s")
+                    if NATIVE and symbol not in self.native_symbols:
+                        continue
                     price = float(item.get("c") or 0)
                     event_ms = int(item.get("E") or payload.get("sendTime") or 0) or None
                 except (AttributeError, TypeError, ValueError):
@@ -196,7 +210,7 @@ class DataEngine:
             interval = (payload.get("params") or {}).get("klineType") or topic.removeprefix("kline_")
             for item in items:
                 symbol = item.get("s") or payload.get("symbol")
-                if symbol:
+                if symbol and (not NATIVE or symbol in self.native_symbols):
                     ts = int(item.get("t") or 0)
                     values = tuple(float(item.get(key) or 0) for key in ("o", "h", "l", "c", "v"))
                     key = (symbol, interval)
@@ -260,6 +274,11 @@ class DataEngine:
         )
 
         self.contracts = snapshot["contracts"]
+        if NATIVE:
+            eligible = {c["symbol"] for c in self.contracts}
+            if not self.native_symbols <= eligible:
+                raise RuntimeError("Saved native market universe contains unavailable contracts")
+            self.contracts = [c for c in self.contracts if c["symbol"] in self.native_symbols]
         self.last_market_refresh = time.monotonic()
 
         logger.info(

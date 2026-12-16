@@ -7,6 +7,7 @@ import asyncio, json, logging, time, ssl
 import certifi
 from typing import Callable, Awaitable
 import websockets
+from app.strategy.native_mode import NATIVE
 
 log = logging.getLogger("mcore.toobit.ws")
 WS_URL = "wss://stream.toobit.com/quote/ws/v1"
@@ -35,7 +36,7 @@ class ToobitMarketWebSocket:
                     symbols = self.symbols_provider()
                     # The exchange accepts comma-separated symbol lists. Keep each
                     # subscription bounded to avoid oversized frames.
-                    for topic in ("kline_1m", "kline_5m"):
+                    for topic in (() if NATIVE else ("kline_1m", "kline_5m")):
                         for i in range(0, len(symbols), 40):
                             await ws.send(json.dumps({"symbol": ",".join(symbols[i:i+40]),
                                 "topic":topic,"event":"sub","params":{"binary":"false"}}))
