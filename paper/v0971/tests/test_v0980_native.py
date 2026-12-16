@@ -224,3 +224,13 @@ def test_native_dynamic_market_universe(fresh, monkeypatch):
         finally:
             await engine.api.close()
     asyncio.run(run())
+
+
+def test_chart_current_snapshot_uses_real_ohlc_and_bucket():
+    from app.web.chart import parse_current_candle
+    def raw(ts,o,h,l,c):
+        return [ts,str(o),str(h),str(l),str(c),"10",ts+M-1,"1000",3]
+    assert parse_current_candle([raw(END-M,99,102,98,101),raw(END,101,104,100,103)],"15m",END+1)=={"timestamp":END,"open":101,"high":104,"low":100,"close":103}
+    assert parse_current_candle([raw(END-M,99,102,98,101)],"15m",END+1) is None
+    assert parse_current_candle([raw(END,101,99,100,103)],"15m",END+1) is None
+    assert parse_current_candle([raw(END,101,104,100,103)],"15m",END+M) is None

@@ -23,7 +23,7 @@ from app.trading.v093_service import (
 
 from app.trading.paper_risk import FEE_RATE
 from app.trading.recovery import TARGET_MARGIN_FRACTION, LOSS_MARGIN_FRACTION
-from app.web.chart import chart_data, chart_library, chart_page, chart_script
+from app.web.chart import chart_data, chart_library, chart_page, chart_script, configure_live_source
 
 logger = logging.getLogger("mcore.engine.lifecycle")
 app = FastAPI(title="M-CORE v0.971", version="0.971")
@@ -33,6 +33,7 @@ app.add_api_route("/chart/chart.js", chart_script, methods=["GET"])
 app.add_api_route("/chart/lightweight-charts-5.2.0.js", chart_library, methods=["GET"])
 app.add_api_route("/api/chart/{kind}/{key}", chart_data, methods=["GET"])
 ENGINE_RUNTIME = {"engine": None, "task": None, "shutting_down": False}
+configure_live_source(lambda: ENGINE_RUNTIME["engine"].api if ENGINE_RUNTIME["engine"] else None)
 
 
 async def engine_supervisor():

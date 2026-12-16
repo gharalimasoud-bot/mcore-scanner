@@ -1,5 +1,7 @@
 """On-demand, read-only views of recorded market and trading state."""
 from contextlib import closing
+import asyncio
+import math
 import hashlib
 import json
 import os
@@ -13,7 +15,7 @@ from fastapi import HTTPException, Query
 from fastapi.responses import FileResponse
 
 from app.core import database
-from app.market.candles import INTERVAL_MS as TIMEFRAME_MS
+from app.market.candles import INTERVAL_MS as TIMEFRAME_MS, parse_candle
 from app.strategy.native_mode import NATIVE
 from app.signals.evaluation_repository import SIGNAL_TTL_MS
 
@@ -21,6 +23,51 @@ workers = CapacityLimiter(2)
 assets = Path(__file__).parent
 PAGE_SIZE = 299
 DELTA_SIZE = 60
+LIVE_SNAPSHOT_TTL = 5
+_live_cache = {}
+_live_lock = asyncio.Lock()
+_live_api = lambda: None
+
+def configure_live_source(provider):
+    global _live_api
+    _live_api = provider
+
+
+def parse_current_candle(raw, interval, now_ms):
+    duration = TIMEFRAME_MS[interval]
+    bucket = now_ms // duration * duration
+    for row in reversed(raw):
+        c = parse_candle(row)
+        if c.timestamp != bucket:
+            continue
+        values = (c.open, c.high, c.low, c.close)
+        if all(math.isfinite(x) and x > 0 for x in values) and c.low <= min(c.open,c.close) <= max(c.open,c.close) <= c.high:
+            return dict(timestamp=c.timestamp,open=c.open,high=c.high,low=c.low,close=c.close)
+    return None
+
+
+async def current_snapshot(symbol, interval):
+    # Only requested chart symbols; reuse the engine's existing rate limiter.
+    key = symbol, interval
+    async with _live_lock:
+        now = time.time_ns() // 1_000_000
+        bucket = now // TIMEFRAME_MS[interval] * TIMEFRAME_MS[interval]
+        cached = _live_cache.get(key)
+        if cached and cached[0] == bucket and time.monotonic() - cached[1] < LIVE_SNAPSHOT_TTL:
+            return cached[2]
+        api = _live_api()
+        if api is None:
+            return None
+        try:
+            raw = await asyncio.wait_for(api.klines(symbol,interval=interval,limit=2),timeout=2.5)
+            result = parse_current_candle(raw,interval,time.time_ns()//1_000_000)
+        except Exception:
+            result = None
+        if len(_live_cache) >= 128:
+            _live_cache.pop(next(iter(_live_cache)))
+        _live_cache[key] = (bucket,time.monotonic(),result)
+        return result
+
 pending = {"WAITING_5M_CONFIRMATION", "WAITING_1M_RETEST"}
 setup_fields = ("symbol", "direction", "status", "entry", "ob_low", "ob_high",
                 "created_at_ms", "five_min_confirmed_at_ms", "retest_confirmed_at_ms",
@@ -177,6 +224,7 @@ def read_chart(kind, key, after, version, live_version, interval, before):
             "candles": candles, "cursor": cursor,
             "before": candles[0]["timestamp"] if more and after is None else None,
             "more_after": more and after is not None,
+            "_live_symbol": state["symbol"] if NATIVE and state["active"] and before is None and not (after is not None and more) else None,
             "live": live if live_key != live_version else None, "live_version": live_key}
 
 
@@ -198,6 +246,13 @@ async def chart_data(kind: Literal["setup", "trade"], key: str,
     if workers.borrowed_tokens >= workers.total_tokens:
         raise HTTPException(503, "Chart is busy")
     try:
-        return await to_thread.run_sync(read_chart, kind, key, after, version, live_version, interval, before, limiter=workers)
+        result = await to_thread.run_sync(read_chart, kind, key, after, version, live_version, interval, before, limiter=workers)
+        symbol = result.pop('_live_symbol', None)
+        if symbol and interval in ('15m','1h','4h','1d'):
+            live = await current_snapshot(symbol, interval)
+            live_key = digest(live) if live else None
+            result['live'] = live if live_key != live_version else None
+            result['live_version'] = live_key
+        return result
     except sqlite3.Error as exc:
         raise HTTPException(503, "Chart data temporarily unavailable") from exc

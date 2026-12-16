@@ -64,6 +64,46 @@ function start() {
   let live, state, cursor, version, liveVersion, timer, request, finished, before;
   let lines = [], zones = [], frame;
   let entry, firstTarget, lastTarget, initial, positionStart;
+  let stream, streamSymbol, feedFresh=false, lastTick=null, liveFrame=0;
+  function showFeed(){
+    if(!state?.active) return;
+    status.textContent = !live ? 'Waiting for current Toobit candle…' : feedFresh ? 'LIVE · Toobit last price' : 'STALE · last candle retained';
+  }
+  function closeFeed(){
+    stream?.close(); stream=null; streamSymbol=null; feedFresh=false; lastTick=null;
+    cancelAnimationFrame(liveFrame); liveFrame=0;
+  }
+  function drawTick(){
+    liveFrame=0;
+    if(!state?.active || !live || !lastTick || !feedFresh) return;
+    if(time(lastTick.stamp)!==live.time) return; // wait for authoritative open at rollover
+    live={...live,high:Math.max(live.high,lastTick.high),low:Math.min(live.low,lastTick.low),close:lastTick.price};
+    candles.update(live); redraw(); showFeed();
+  }
+  function connectFeed(){
+    if(!state?.active || document.hidden){closeFeed();return;}
+    if(stream && streamSymbol===state.symbol)return;
+    closeFeed(); streamSymbol=state.symbol;
+    const source=new EventSource('/api/market/prices/stream?symbols='+encodeURIComponent(streamSymbol));
+    stream=source;
+    source.onmessage=e=>{
+      if(stream!==source)return;
+      try{
+        const frame=JSON.parse(e.data), quote=frame.quotes?.[streamSymbol];
+        if(!frame.connected || quote===null){feedFresh=false;showFeed();return;}
+        if(!Array.isArray(quote))return;
+        const [price,venue,received]=quote, stamp=venue??received;
+        if(!known(price)||price<=0||!known(stamp)||!known(frame.sent_ms)||stamp>frame.sent_ms||frame.sent_ms-stamp>10000)return;
+        if(lastTick && stamp<lastTick.stamp)return;
+        const same=lastTick && time(lastTick.stamp)===time(stamp);
+        lastTick={price,stamp,received,high:same?Math.max(lastTick.high,price):price,low:same?Math.min(lastTick.low,price):price};
+        feedFresh=true;
+        if(!liveFrame)liveFrame=requestAnimationFrame(drawTick);
+        showFeed();
+      }catch{feedFresh=false;showFeed();}
+    };
+    source.onerror=()=>{if(stream===source){feedFresh=false;showFeed();}};
+  }
 
   function redraw() {
     cancelAnimationFrame(frame);
@@ -215,14 +255,28 @@ function start() {
     redraw();
   }
 
-  function apply(data, initialLoad) {
+  function apply(data, initialLoad, requestedAt) {
     const previousLive = live;
-    live = data.live ? bar(data.live) :
-      data.live_version && data.live_version === liveVersion ? live : null;
+    if(data.state) state=data.state;
+    if(data.live){
+      const official=bar(data.live);
+      if(previousLive?.time===official.time){
+        official.high=Math.max(official.high,previousLive.high);
+        official.low=Math.min(official.low,previousLive.low);
+        if(lastTick && time(lastTick.stamp)===official.time && lastTick.received>=requestedAt)official.close=lastTick.price;
+      }
+      if(lastTick && time(lastTick.stamp)===official.time){
+        official.high=Math.max(official.high,lastTick.high); official.low=Math.min(official.low,lastTick.low);
+        if(lastTick.received>=requestedAt)official.close=lastTick.price;
+      }
+      live=official;
+    }else if(!state?.active){live=null;}
+    // Preserve the last observed candle through REST/stream interruptions.
     const incoming = data.candles.map(bar);
     for (const item of incoming) bars.set(item.time,item);
     if (live && incoming.at(-1)?.time >= live.time) live = null;
-    const reset = initialLoad || (previousLive &&
+    if(!state?.active)live=null;
+    const reset = initialLoad || (previousLive && live && live.time!==previousLive.time && !bars.has(previousLive.time)) || (previousLive &&
       (incoming.some(item => item.time < previousLive.time) ||
       (!live && !bars.has(previousLive.time))));
     if (reset) candles.setData([...bars.values(), ...(live ? [live] : [])]);
@@ -233,8 +287,8 @@ function start() {
     cursor = data.cursor;
     liveVersion = data.live_version;
     version = data.version;
-    if (data.state) state = data.state;
     if (data.state || reset || incoming.length || data.live) render();
+    connectFeed();
     if (initialLoad) {
       before = data.before;
       older.hidden = before == null;
@@ -246,6 +300,7 @@ function start() {
   function suspend() {
     clearTimeout(timer);
     request?.abort();
+    closeFeed();
   }
 
   async function fetchChart(params, controller) {
@@ -322,11 +377,12 @@ function start() {
     if (version) params.set("version",version);
     if (liveVersion) params.set("live_version",liveVersion);
     try {
+      const requestedAt=Date.now();
       const data = await fetchChart(params, controller);
       if (controller.signal.aborted) return;
-      apply(data,!state);
+      apply(data,!state,requestedAt);
       finished = !state.active && !data.more_after;
-      status.textContent = bars.size || live ? (state.active && !live ? "Closed candles · current candle not streamed" : "") : "No recorded candles in this window.";
+      if(state.active)showFeed();else status.textContent=bars.size?"":"No recorded candles in this window.";
     } catch (error) {
       if (!controller.signal.aborted) status.textContent = error.message;
     } finally {
