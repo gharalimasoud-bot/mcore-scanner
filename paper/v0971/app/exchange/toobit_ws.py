@@ -12,10 +12,11 @@ log = logging.getLogger("mcore.toobit.ws")
 WS_URL = "wss://stream.toobit.com/quote/ws/v1"
 
 class ToobitMarketWebSocket:
-    def __init__(self, symbols_provider: Callable[[], list[str]], on_message: Callable[[dict], Awaitable[None]], on_connection=None):
+    def __init__(self, symbols_provider: Callable[[], list[str]], on_message: Callable[[dict], Awaitable[None]], on_connection=None, kline_topics=("kline_1m", "kline_5m")):
         self.symbols_provider = symbols_provider
         self.on_message = on_message
         self.on_connection = on_connection
+        self.kline_topics = tuple(kline_topics)
         self.running = False
         self.connected = False
         self.last_message_ms = None
@@ -35,7 +36,7 @@ class ToobitMarketWebSocket:
                     symbols = self.symbols_provider()
                     # The exchange accepts comma-separated symbol lists. Keep each
                     # subscription bounded to avoid oversized frames.
-                    for topic in ("kline_1m", "kline_5m"):
+                    for topic in self.kline_topics:
                         for i in range(0, len(symbols), 40):
                             await ws.send(json.dumps({"symbol": ",".join(symbols[i:i+40]),
                                 "topic":topic,"event":"sub","params":{"binary":"false"}}))
