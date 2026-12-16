@@ -64,6 +64,104 @@ function start() {
   let live, state, cursor, version, liveVersion, timer, request, finished, before;
   let lines = [], zones = [], frame;
   let entry, firstTarget, lastTarget, initial, positionStart;
+  let overlays=null, overlaySeries=[], overlayLines=[], overlayMarkers=[], overlayZones=[], overlayProfile=null;
+  let overlayRequest=0, overlayKey=null, baseMarkers=[];
+  const controls=element("indicator-controls"), snapshot=element("indicator-snapshot");
+  const enabled=name=>!!controls.querySelector('input[value="'+name+'"]')?.checked;
+  const rsiPlot=element("rsi-plot");
+  const rsiChart=library.createChart(rsiPlot,{autoSize:true,layout:{background:{color:"#10151d"},textColor:"#b7c8de"},rightPriceScale:{borderColor:"#344458"},timeScale:{timeVisible:true},grid:{vertLines:{color:"#202b3b"},horzLines:{color:"#202b3b"}}});
+  let syncing=false;
+  chart.timeScale().subscribeVisibleTimeRangeChange(range=>{if(range&&!syncing){syncing=true;try{rsiChart.timeScale().setVisibleRange(range)}catch{}finally{syncing=false}}});
+  function clearOverlays(){
+    for(const s of overlaySeries)chart.removeSeries(s);
+    for(const l of overlayLines)candles.removePriceLine(l);
+    overlaySeries=[];overlayLines=[];overlayMarkers=[];overlayZones=[];overlayProfile=null;
+    for(const s of rsiSeries)rsiChart.removeSeries(s);rsiSeries=[];
+  }
+  let rsiSeries=[];
+  const tfColor={"1h":"#eab308","4h":"#38bdf8","1d":"#e879f9"};
+  function line(points,color,title,step=false){
+    if(points.length<2)return;
+    const series=chart.addSeries(library.LineSeries,{color,lineWidth:1,title,priceLineVisible:false,lastValueVisible:false,lineType:step?1:0,crosshairMarkerVisible:false});
+    series.setData(points);overlaySeries.push(series);
+  }
+  function level(value,title,color){
+    if(!known(value))return;
+    overlayLines.push(candles.createPriceLine({price:value,title,color,lineWidth:1,lineStyle:2,axisLabelVisible:true}));
+  }
+  function mark(t,label,color){
+    const stamp=time(t*1000);
+    if(bars.has(stamp)||live?.time===stamp)overlayMarkers.push({time:stamp,position:"aboveBar",shape:"circle",color,text:label});
+  }
+  function renderOverlays(){
+    clearOverlays();
+    rsiPlot.hidden=!enabled("rsi");
+    if(!overlays){markers.setMarkers(baseMarkers);redraw();return;}
+    const o=overlays, mapTime=t=>time(t*1000);
+    const sortedPoints=pts=>[...new Map(pts.map(p=>[mapTime(p.time),{time:mapTime(p.time),value:p.value}])).values()].sort((a,b)=>a.time-b.time);
+    // SMA values become available at the source candle close, never earlier.
+    if(enabled("sma"))for(const [tf,pts] of Object.entries(o.sma)){
+      const d=durations[interval], source=durations[tf];
+      if(source<d)continue;
+      let j=0,last=null;const data=[];
+      for(const t of [...bars.keys(),...(live?[live.time]:[])]){
+        while(j<pts.length&&pts[j].time<=t){last=pts[j++].value}
+        if(last!==null)data.push({time:t,value:last});
+      }
+      line(data,tfColor[tf],"SMA50 "+tf,true);
+    }
+    if(enabled("daily")&&o.daily){for(const k of ["pdh","pdl","pdm"])level(o.daily[k],k.toUpperCase(),"#a9c5e8")}
+    if(enabled("premium")&&o.premium){
+      const p=o.premium,from=mapTime(p.from),to=mapTime(o.as_of/1000);
+      overlayZones.push({from,to,upper:p.range_high,lower:p.equilibrium,color:"#f1657924"},{from,to,upper:p.equilibrium,lower:p.range_low,color:"#25be9124"});
+      level(p.range_high,"Premium high","#f16579");level(p.equilibrium,"EQ 50%","#b7c8de");level(p.range_low,"Discount low","#25be91");
+    }
+    if(enabled("profile")&&o.profile){const p=o.profile;level(p.poc.price,"POC 1H","#fbbf24");level(p.vah,"VAH","#38bdf8");level(p.val,"VAL","#38bdf8");overlayProfile=p;}
+    if(enabled("liquidity")&&o.liquidity){
+      for(const l of [...o.liquidity.levels].sort((a,b)=>Math.abs(a.price-entry)-Math.abs(b.price-entry)).slice(0,12))level(l.price,(l.touches>1?(l.side==="BUY_SIDE"?"EQH":"EQL"):(l.side==="BUY_SIDE"?"BSL":"SSL"))+" 1H","#b795ee");
+      for(const s of o.liquidity.sweeps)mark(s.time,s.type==="BUY_SIDE_SWEEP"?"BSL sweep":"SSL sweep",s.direction==="BULLISH"?colors.reward:colors.risk);
+    }
+    if(enabled("structure"))for(const [tf,s] of Object.entries(o.structure)){
+      if(durations[tf]<durations[interval])continue;
+      for(const e of s.events){const c=e.direction==="BULLISH"?colors.reward:colors.risk;line(sortedPoints([{time:e.from,value:e.price},{time:e.to,value:e.price}]),c,e.type);mark(e.to,e.type+" "+tf,c)}
+    }
+    if(enabled("elliott"))for(const [tf,e] of Object.entries(o.elliott)){
+      if(durations[tf]<durations[interval])continue;
+      line(sortedPoints(e.points),tfColor[tf],"Elliott "+tf);
+      for(const p of e.points)mark(p.time,"W"+p.label+" "+tf,tfColor[tf]);
+    }
+    if(enabled("rsi")){
+      for(const [tf,r] of Object.entries(o.rsi)){
+        if(durations[tf]<durations[interval])continue;
+        const s=rsiChart.addSeries(library.LineSeries,{color:tfColor[tf],lineWidth:1,title:"RSI14 "+tf,priceLineVisible:false,autoscaleInfoProvider:()=>({priceRange:{minValue:0,maxValue:100}})});
+        s.setData(sortedPoints(r.points));rsiSeries.push(s);
+        for(const d of r.divergences){line(sortedPoints(d.points),d.side==="bullish"?colors.reward:colors.risk,"RSI "+d.kind+" "+tf);mark(d.confirmed,"RSI "+d.side+" "+tf,d.side==="bullish"?colors.reward:colors.risk)}
+      }
+      if(rsiSeries.length)for(const v of [30,45,50,55,70])rsiSeries[0].createPriceLine({price:v,color:"#64748b",lineWidth:1,lineStyle:2,axisLabelVisible:true,title:String(v)});
+      const range=chart.timeScale().getVisibleRange();if(range)try{rsiChart.timeScale().setVisibleRange(range)}catch{}
+    }
+    markers.setMarkers([...baseMarkers,...overlayMarkers].sort((a,b)=>a.time-b.time));
+    redraw();
+  }
+  async function loadOverlays(){
+    if(!state)return;
+    const key=snapshot.value+"|"+(snapshot.value==="signal"?state.created_at_ms:Math.floor(Date.now()/3600000));
+    if(key===overlayKey)return;
+    const request=++overlayRequest;
+    element("indicator-summary").textContent="Loading scoring evidence…";
+    try{
+      const response=await fetch("/api/chart/"+kind+"/"+encodeURIComponent(id)+"/indicators?snapshot="+snapshot.value,{cache:"no-store"});
+      if(!response.ok)throw Error("Indicator request "+response.status);
+      const data=await response.json();if(request!==overlayRequest)return;
+      overlays=data;overlayKey=data.missing.length?null:key;
+      const s=data.scores;
+      const summary=(s?"LONG "+s.long+" / SHORT "+s.short+" · Coverage "+s.coverage+"%":"Score unavailable")+" · "+date(data.as_of)+" UTC · Closed candles only"+(data.missing.length?" · Missing: "+data.missing.join(", "):"");
+      element("indicator-summary").textContent=summary;
+      renderOverlays();
+    }catch(error){if(request===overlayRequest)element("indicator-summary").textContent=error.message}
+  }
+  controls.addEventListener("change",e=>{if(e.target===snapshot){overlayKey=null;overlays=null;renderOverlays();loadOverlays()}else renderOverlays()});
+
   let stream, streamSymbol, feedFresh=false, lastTick=null, liveFrame=0;
   function showFeed(){
     if(!state?.active) return;
@@ -116,7 +214,7 @@ function start() {
       canvas.style.height = height + "px";
       const ctx = canvas.getContext("2d");
       ctx.scale(ratio, ratio);
-      for (const zone of zones) {
+      for (const zone of [...zones,...overlayZones]) {
         const {from, to, upper, lower, color} = zone;
         const x1 = chart.timeScale().timeToCoordinate(from);
         const x2 = chart.timeScale().timeToCoordinate(to);
@@ -126,6 +224,7 @@ function start() {
           ctx.fillRect(x1, Math.min(y1,y2), Math.max(2,x2-x1), Math.abs(y2-y1));
         }
       }
+      if(overlayProfile){const max=Math.max(...overlayProfile.bins.map(b=>b.volume));if(max>0)for(const b of overlayProfile.bins){const y1=candles.priceToCoordinate(b.high),y2=candles.priceToCoordinate(b.low);if(!known(y1)||!known(y2))continue;const w=width*.18*b.volume/max;ctx.fillStyle=b.index>=overlayProfile.value_area_indices[0]&&b.index<=overlayProfile.value_area_indices[1]?"#38bdf850":"#64748b40";ctx.fillRect(width-w,Math.min(y1,y2),w,Math.max(1,Math.abs(y2-y1)))}}
     });
   }
 
@@ -228,7 +327,7 @@ function start() {
       }
     }
     if (!tape.length) row("fills","No recorded fills or confirmations.");
-    markers.setMarkers(plotted.sort((a,b) => a.time-b.time));
+    baseMarkers=plotted;markers.setMarkers([...baseMarkers,...overlayMarkers].sort((a,b)=>a.time-b.time));
     if (state.trade_id) {
       const item = document.createElement("a");
       item.href = "/chart?" + new URLSearchParams({kind:"trade", id:state.trade_id, interval});
@@ -289,6 +388,8 @@ function start() {
     version = data.version;
     if (data.state || reset || incoming.length || data.live) render();
     connectFeed();
+    loadOverlays();
+    if (initialLoad || incoming.length)renderOverlays();
     if (initialLoad) {
       before = data.before;
       older.hidden = before == null;
@@ -350,6 +451,7 @@ function start() {
     suspend();
     request = null;
     interval = selector.value;
+    overlayRequest++;overlayKey=null;overlays=null;baseMarkers=[];clearOverlays();
     bars.clear();
     state = live = cursor = version = liveVersion = before = null;
     finished = false;

@@ -234,3 +234,18 @@ def test_chart_current_snapshot_uses_real_ohlc_and_bucket():
     assert parse_current_candle([raw(END-M,99,102,98,101)],"15m",END+1) is None
     assert parse_current_candle([raw(END,101,99,100,103)],"15m",END+1) is None
     assert parse_current_candle([raw(END,101,104,100,103)],"15m",END+M) is None
+
+
+def test_chart_overlays_match_direction_source(fresh):
+    from app.web.chart_indicators import build_overlays
+    history()
+    result=build_overlays(SYMBOL,END)
+    expected=analyze_symbol(SYMBOL,END)
+    assert result["missing"]==[]
+    assert result["scores"]["long"]==expected["long"]["score"]
+    assert result["scores"]["short"]==expected["short"]["score"]
+    assert set(result["sma"])=={"1h","4h","1d"}
+    assert set(result["rsi"])=={"1h","4h"}
+    assert result["daily"]["source_timestamp"]==END-24*H
+    assert len(result["profile"]["bins"])==100
+    assert all(p["time"]<=END//1000 for pts in result["sma"].values() for p in pts)

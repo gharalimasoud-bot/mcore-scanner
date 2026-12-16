@@ -17,6 +17,7 @@ from fastapi.responses import FileResponse
 from app.core import database
 from app.market.candles import INTERVAL_MS as TIMEFRAME_MS, parse_candle
 from app.strategy.native_mode import NATIVE
+from app.web.chart_indicators import cached_overlays, build_overlays
 from app.signals.evaluation_repository import SIGNAL_TTL_MS
 
 workers = CapacityLimiter(2)
@@ -256,3 +257,24 @@ async def chart_data(kind: Literal["setup", "trade"], key: str,
         return result
     except sqlite3.Error as exc:
         raise HTTPException(503, "Chart data temporarily unavailable") from exc
+
+
+async def chart_indicators(kind: Literal["setup","trade"], key: str,
+                           snapshot: Literal["signal","latest"]="signal"):
+    require_enabled()
+    if not NATIVE or len(key)>160:
+        raise HTTPException(404,"Indicators unavailable")
+    def read():
+        with closing(sqlite3.connect(database.DB_PATH.as_uri()+"?mode=ro",uri=True,timeout=.5)) as db:
+            db.row_factory=sqlite3.Row
+            state,cutoff=chart_state(db,kind,key)
+        now=int(time.time()*1000)
+        end=(state.get("created_at_ms") if snapshot=="signal" else (min(now,cutoff) if cutoff else now))
+        end=end//3_600_000*3_600_000
+        result=cached_overlays(state["symbol"],end)
+        if result["missing"]:
+            result=build_overlays(state["symbol"],end)
+        return result
+    if workers.borrowed_tokens>=workers.total_tokens:
+        raise HTTPException(503,"Chart busy")
+    return await to_thread.run_sync(read,limiter=workers)

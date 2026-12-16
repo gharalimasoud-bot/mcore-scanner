@@ -15,7 +15,7 @@
     #status,#context{color:#a7b6cc} #plot{position:relative;height:clamp(340px,64vh,760px)}
     select,button{font:inherit;color:inherit;background:#1a2534;border:1px solid #344458;border-radius:4px;padding:5px 8px}
     @media(max-width:600px){main{padding:10px}header{gap:8px}#metrics span,li{padding:5px 7px}}
-    #shade{position:absolute;inset:0;pointer-events:none;z-index:2}
+    #indicator-controls{display:flex;flex-wrap:wrap;gap:10px;align-items:center;padding:10px 0;font-size:12px} #indicator-controls label{white-space:nowrap} #indicator-summary{font-size:12px;color:#a7b6cc;line-height:1.6} #rsi-plot{height:150px;margin-top:8px} #shade{position:absolute;inset:0;pointer-events:none;z-index:2}
     #metrics{display:flex;flex-wrap:wrap;gap:8px;margin:14px 0}
     #metrics span,li{padding:7px 10px;background:#1a2534;border-radius:4px}
     ul{list-style:none;padding:0;display:grid;gap:4px}
@@ -33,8 +33,20 @@
       </select></label>
       <button id="older" type="button" hidden>Load earlier candles</button>
     </header>
+    <div id="indicator-controls"><b>Direction indicators</b>
+      <label>Evidence <select id="indicator-snapshot"><option value="signal">At signal</option><option value="latest">Latest closed 1H</option></select></label>
+      <label><input type="checkbox" value="sma" checked> SMA50</label>
+      <label><input type="checkbox" value="structure" checked> BOS / CHoCH</label>
+      <label><input type="checkbox" value="liquidity"> Liquidity</label>
+      <label><input type="checkbox" value="daily" checked> PDH / PDL / PDM</label>
+      <label><input type="checkbox" value="profile"> Volume profile</label>
+      <label><input type="checkbox" value="premium" checked> Premium / Discount</label>
+      <label><input type="checkbox" value="rsi" checked> RSI / Divergence</label>
+      <label><input type="checkbox" value="elliott"> Elliott Wave</label>
+    </div><div id="indicator-summary" role="status"></div>
     <p id="status" role="status">Loading Toobit data…</p>
     <div id="plot"><canvas id="shade" aria-hidden="true"></canvas></div>
+    <div id="rsi-plot"></div>
     <div id="metrics"></div>
     <section>
       <div><h2>Position levels</h2><ul id="levels"></ul></div>
