@@ -214,6 +214,7 @@ def test_native_dynamic_market_universe(fresh, monkeypatch):
         engine=module.DataEngine()
         try:
             await engine.fetch_market(END)
+            assert engine.native_risk_fraction==.25
             assert len(engine.contracts)==490
             assert engine.native_symbols==frozenset(symbols)
             assert engine.native_quote_symbols==frozenset(symbols)
@@ -290,3 +291,20 @@ def test_native_variable_target_count_closes_all(side,prices):
             assert trade.status=="TARGET HIT"
             assert events[-1]["type"]=="TRADE_CLOSED"
     assert trade.realized_pnl>0
+
+
+def test_native_structural_risk_25_percent(fresh,monkeypatch):
+    from types import SimpleNamespace
+    from app.trading import native_execution as e
+    ob=SimpleNamespace(direction="SHORT",high=.004313,low=.004127,created_at=END)
+    monkeypatch.setattr(e,"closed_source",lambda *a:[object()])
+    monkeypatch.setattr(e.structure,"atr",lambda *a:.00004)
+    monkeypatch.setattr(e.structure,"confirmed_pivots",lambda rows,tf:[] if tf=="15m" else [SimpleNamespace(kind="LOW",price=.0037,pivot_timestamp=END)])
+    monkeypatch.setattr(e.structure,"detect_recent_bos",lambda *a:None)
+    # Provide candle attributes used by the unswept-level filter.
+    monkeypatch.setattr(e,"closed_source",lambda *a:[SimpleNamespace(timestamp=END,high=.0044,low=.0037)])
+    assert e.structural_plan(SYMBOL,ob,.004127,END,50,.15)[1]=="INITIAL_RISK_TOO_HIGH"
+    plan,reason=e.structural_plan(SYMBOL,ob,.004127,END,50,.25)
+    assert reason is None
+    assert 7.5<plan[2]<=12.5
+    assert e.structural_plan(SYMBOL,ob,.0040,END,50,.25)[1]=="INITIAL_RISK_TOO_HIGH"

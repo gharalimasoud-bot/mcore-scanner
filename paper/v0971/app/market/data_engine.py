@@ -107,7 +107,7 @@ class DataEngine:
         self.native_symbols = frozenset()
         self.native_quote_symbols = frozenset()
         self.native_admission = NATIVE and os.environ.get("MCORE_NATIVE_ADMISSION", "0") == "1"
-        self.native_risk_fraction = 0.15
+        self.native_risk_fraction = 0.25
         self.semaphore = asyncio.Semaphore(CONCURRENCY)
 
         self.contracts = []
