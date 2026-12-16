@@ -39,5 +39,6 @@ jobs:
           start = original.index('  <section class="overview-group">\n   <h2 class="overview-group-title">Recovery Performance</h2>')
           end = original.index('</section>`;', start) + len('</section>')
           expected = (original[:start] + original[end:]).replace(' const recovery=d.recovery||{};\n', '').replace('  </section>\n`;', '  </section>`;')
+          expected = expected.replace("v0.97 · OB HYBRID · OB>60 · DIR≥70", "v0.980 · OB HYBRID · OB≥60 · DIR≥60")
           assert Path("app/web/index.html").read_text() == expected, "Unexpected dashboard change"
           PY

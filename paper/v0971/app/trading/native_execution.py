@@ -253,7 +253,7 @@ def _activate(db,setup,price,book,now,risk_fraction,live=False):
     return True
 
 
-def process_native_books(books, previous, now, entry_enabled, risk_fraction, lab=False, live=False):
+def process_native_books(books, previous, now, entry_enabled, risk_fraction, lab=False, live=False, eligible_symbols=None):
     if not books:
         return
     symbols=json.dumps(list(books))
@@ -279,6 +279,8 @@ def process_native_books(books, previous, now, entry_enabled, risk_fraction, lab
                 ledger._save_trade(trade,book[2],events)
         for row in waiting:
             setup=dict(row)
+            if eligible_symbols is not None and setup["symbol"] not in eligible_symbols:
+                continue
             book=books[setup["symbol"]]
             price=entry_quote(setup,previous.get(setup["symbol"]),book,time.time_ns()//1_000_000 if live else now,lab=lab)
             if price is None:

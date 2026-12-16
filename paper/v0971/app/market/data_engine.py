@@ -2,7 +2,6 @@ import asyncio
 import json
 import logging
 import os
-from pathlib import Path
 from math import isfinite
 import time
 
@@ -105,16 +104,10 @@ class DataEngine:
     def __init__(self):
         self.api = ToobitClient()
         self.native_boot_ms = time.time_ns() // 1_000_000
-        self.native_symbols = None
+        self.native_symbols = frozenset()
+        self.native_quote_symbols = frozenset()
         self.native_admission = NATIVE and os.environ.get("MCORE_NATIVE_ADMISSION", "0") == "1"
         self.native_risk_fraction = 0.15
-        if NATIVE:
-            markets = json.loads(Path(os.environ["MCORE_MARKETS_FILE"]).read_text())
-            if (not isinstance(markets, list) or len(markets) != 50
-                    or any(not isinstance(s, str) or not s.endswith("-SWAP-USDT") for s in markets)
-                    or len(set(markets)) != 50 or "BTC-SWAP-USDT" not in markets):
-                raise ValueError("Native mode requires 50 distinct saved USDT markets including BTC")
-            self.native_symbols = frozenset(markets)
         self.semaphore = asyncio.Semaphore(CONCURRENCY)
 
         self.contracts = []
@@ -164,7 +157,7 @@ class DataEngine:
             for item in items:
                 try:
                     symbol = item.get("s")
-                    if NATIVE and symbol not in self.native_symbols:
+                    if NATIVE and symbol not in self.native_quote_symbols:
                         continue
                     bid, ask = float(item.get("b") or 0), float(item.get("a") or 0)
                     event_ms = int(item.get("E") or payload.get("sendTime") or (0 if NATIVE else now_ms))
@@ -183,7 +176,8 @@ class DataEngine:
                 if NATIVE:
                     from app.trading.native_execution import process_native_books
                     await asyncio.to_thread(process_native_books, books, previous, now_ms,
-                                            self.native_admission, self.native_risk_fraction, live=True)
+                                            self.native_admission, self.native_risk_fraction, live=True,
+                                            eligible_symbols=self.native_symbols)
                 else:
                     await asyncio.to_thread(process_hard_loss_quotes, books)
         elif topic == "wholeRealTime":
@@ -192,7 +186,7 @@ class DataEngine:
             for item in items:
                 try:
                     symbol = item.get("s")
-                    if NATIVE and symbol not in self.native_symbols:
+                    if NATIVE and symbol not in self.native_quote_symbols:
                         continue
                     price = float(item.get("c") or 0)
                     event_ms = int(item.get("E") or payload.get("sendTime") or 0) or None
@@ -280,12 +274,19 @@ class DataEngine:
             server_time=server_time,
         )
 
-        self.contracts = snapshot["contracts"]
         if NATIVE:
-            eligible = {c["symbol"] for c in self.contracts}
-            if not self.native_symbols <= eligible:
-                raise RuntimeError("Saved native market universe contains unavailable contracts")
-            self.contracts = [c for c in self.contracts if c["symbol"] in self.native_symbols]
+            contracts = snapshot["contracts"]
+            eligible = frozenset(c["symbol"] for c in contracts)
+            if "BTC-SWAP-USDT" not in eligible:
+                raise RuntimeError("Invalid native market snapshot: BTC missing")
+            with get_db() as db:
+                held = frozenset(row["symbol"] for row in db.execute(
+                    "SELECT DISTINCT symbol FROM v093_trades WHERE status='ACTIVE'"))
+            self.native_symbols = eligible
+            self.native_quote_symbols = eligible | held
+            self.contracts = contracts
+        else:
+            self.contracts = snapshot["contracts"]
         self.last_market_refresh = time.monotonic()
 
         logger.info(

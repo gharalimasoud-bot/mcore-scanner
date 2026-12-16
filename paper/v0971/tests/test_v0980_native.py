@@ -199,3 +199,28 @@ def test_main_full_lifecycle_persistence(fresh,monkeypatch):
     assert setup_row()["status"]=="TARGET HIT"
     assert service.signal_score_gate(60,60)[0]
     assert not service.signal_score_gate(59.99,90)[0]
+
+
+def test_native_dynamic_market_universe(fresh, monkeypatch):
+    import asyncio
+    from app.market import data_engine as module
+    monkeypatch.delenv("MCORE_MARKETS_FILE", raising=False)
+    symbols = ["BTC-SWAP-USDT"] + [f"TEST{i}-SWAP-USDT" for i in range(489)]
+    async def snapshot(**kwargs):
+        return {"contracts":[{"symbol":s} for s in symbols],
+                "crypto_usdt_contracts":len(symbols),"priced_contracts":len(symbols)}
+    monkeypatch.setattr(module,"market_snapshot",snapshot)
+    async def run():
+        engine=module.DataEngine()
+        try:
+            await engine.fetch_market(END)
+            assert len(engine.contracts)==490
+            assert engine.native_symbols==frozenset(symbols)
+            assert engine.native_quote_symbols==frozenset(symbols)
+            symbols.append("NEW-SWAP-USDT")
+            await engine.fetch_market(END)
+            assert len(engine.contracts)==491
+            assert "NEW-SWAP-USDT" in engine.native_symbols
+        finally:
+            await engine.api.close()
+    asyncio.run(run())
