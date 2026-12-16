@@ -50,21 +50,30 @@ if systemctl list-units --type=timer --state=active --no-legend | grep -Ei 'm-ed
     echo "M-EDGE timer still active; no cutover"; exit 1
 fi
 
+echo "=== RECOVER SAVED MARKET UNIVERSE ==="
+MARKETS_JSON="$(python3 - "$ARCHIVE" <<'PY'
+import json,sys,pathlib,re
+root=pathlib.Path(sys.argv[1])
+pattern=re.compile(r"[A-Z0-9]+-SWAP-USDT")
+def symbols(name):
+    return {p.stem for p in (root/name).glob("*.json") if pattern.fullmatch(p.stem)}
+shadow=symbols("m-edge-kline-shadow")
+seed=symbols("independent-seed")
+combined=shadow|seed
+print(f"Shadow={len(shadow)}, seed={len(seed)}, union={len(combined)}",file=sys.stderr)
+if len(combined)!=50 or "BTC-SWAP-USDT" not in combined:
+    print("Seed-only:",sorted(seed-shadow),file=sys.stderr)
+    print("Shadow-only:",sorted(shadow-seed),file=sys.stderr)
+    raise SystemExit("Cannot recover exactly 50 saved markets; no substitution made")
+print(json.dumps(sorted(combined),indent=2))
+PY
+)"
 echo "=== STAGE PINNED SOURCE ==="
 install -d -m 0755 "$DEST"
 install -d -m 0750 -o mcore -g mcore "$DATA"
 git -C "$ROOT" archive "$SHA" paper/v0971 | tar -xf - --strip-components=2 -C "$DEST"
 printf '%s\n' "$SHA" > "$DEST/RELEASE_SHA"
-python3 - "$ARCHIVE/m-edge-kline-shadow" "$DATA/markets.json" <<'PY'
-import json,sys,pathlib,re
-source=pathlib.Path(sys.argv[1])
-markets=sorted(p.stem for p in source.glob("*.json")
-               if re.fullmatch(r"[A-Z0-9]+-SWAP-USDT",p.stem))
-assert len(markets)==50 and len(set(markets))==50 and "BTC-SWAP-USDT" in markets, (
-    f"Expected saved universe of exactly 50 including BTC; found {len(markets)}")
-pathlib.Path(sys.argv[2]).write_text(json.dumps(markets,indent=2)+"\n")
-print("50-market universe preserved from previous paper watchlist")
-PY
+printf '%s\n' "$MARKETS_JSON" > "$DATA/markets.json"
 chown mcore:mcore "$DATA/markets.json"
 chmod 0640 "$DATA/markets.json"
 python3 -m venv "$DEST/.venv"
