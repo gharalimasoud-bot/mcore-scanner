@@ -23,3 +23,17 @@ Do not globally replace 5m/1m strings since API names, schema fields, chart
 options and legacy migration paths have distinct roles. Test old and new
 paths, compare screenshots and verify the actual served UI before cutover.
 No real orders and no deletion of existing candle archives or paper history.
+
+## Implementation checkpoint
+
+Native mode now uses the original evaluator, candle repository, DataEngine,
+ob_setups/v093_trades/v093_trade_events ledger, Trade class and original
+app.main routes. Dashboard and chart files remain byte-for-byte identical.
+Native 1h score sources, 15m confirmation/cursor and MSS evidence are wired.
+Native structural plan and quote-based exit processing are implemented.
+The original market universe can be read from MCORE_MARKETS_FILE (50 symbols).
+Native admission is intentionally hard disabled; do NOT deploy this checkpoint.
+A separate Lab account and original-layout Lab tab, native UI labels, chart
+timeframe behavior, performance testing, deployment/rollback and integration
+verification still require completion. The native CI workflow has been added;
+results must be checked, not assumed.

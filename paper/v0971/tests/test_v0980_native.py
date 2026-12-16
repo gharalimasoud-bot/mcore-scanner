@@ -113,3 +113,56 @@ def test_setup_expiry(fresh):
 
 def test_empty_hourly_input():
     assert build_hourly_ob(SYMBOL,candles_1h=[],candles_15m=[],candles_4h=[]) is None
+
+
+from app.trading.native_execution import entry_quote, execute_quote, quote_valid, LEVERAGE, structural_plan
+from app.strategy.ob_hybrid import Trade
+from app.trading.paper_risk import slot_allocation, FEE_RATE
+
+def test_main_and_lab_entry_distinction(fresh):
+    pending()
+    add("15m",END)
+    native.confirm_hourly(END+M)
+    s=setup_row()
+    stamp=END+M+2
+    previous=(99.4,99.5,stamp-1,stamp-1)
+    current=(100.1,100.2,stamp,stamp)
+    assert entry_quote(s,previous,current,stamp)==100.2
+    assert entry_quote(s,previous,current,stamp,lab=True) is None
+    s["native_mss_at_ms"]=stamp-1
+    s["native_mss_level"]=100.05
+    assert entry_quote(s,previous,current,stamp,lab=True)==100.2
+    assert entry_quote(s,previous,current,stamp+5001) is None
+
+def test_native_trade_uses_original_ledger_accounting():
+    t=Trade("id",SYMBOL,"LONG",100,50,LEVERAGE)
+    t.initial_stop=t.stop=98
+    t.targets=[104,108,112]
+    t.realized_pnl=-100*t.initial_quantity*FEE_RATE
+    t.stop_updates=[{"stop":98,"timestamp":0,"reason":"native_structural_initial_stop"}]
+    e=execute_quote(t,(104,104.1,1,1),1)
+    assert [x["type"] for x in e]==["TP1","STOP_UPDATED"]
+    assert t.remaining_quantity==pytest.approx(t.initial_quantity*.5)
+    assert t.stop>100
+    execute_quote(t,(108,108.1,2,2),2)
+    assert t.remaining_quantity==pytest.approx(t.initial_quantity*.25)
+    execute_quote(t,(112,112.1,3,3),3)
+    assert t.status=="TARGET HIT"
+    assert t.remaining_quantity==0
+    assert t.realized_pnl==pytest.approx(1.25*4+.625*8+.625*12-.2-(1.25*104+.625*108+.625*112)*FEE_RATE)
+
+def test_hard_loss_uses_executable_bid():
+    t=Trade("id",SYMBOL,"LONG",100,50,LEVERAGE)
+    t.initial_stop=t.stop=90
+    t.targets=[110,120,130]
+    t.realized_pnl=-100*t.initial_quantity*FEE_RATE
+    e=execute_quote(t,(94,94.1,1,1),1)
+    assert e[0]["type"]=="HARD_LOSS_25_PERCENT_MARGIN"
+    assert e[0]["price"]==94 and t.remaining_quantity==0
+    assert t.realized_pnl < -12.5
+
+def test_native_slots():
+    bullish={tf:{"status":"VALID","direction":"BULLISH"} for tf in ("1h","4h","1d")}
+    assert slot_allocation(bullish)["long_slots"]==3
+    assert slot_allocation(bullish)["short_slots"]==1
+    assert slot_allocation({})["long_slots"]==2
