@@ -61,7 +61,7 @@ INITIAL_EQUITY = 1000.0
 from app.trading.paper_risk import (
     BTC_SYMBOL, FEE_RATE, MARGIN_FRACTION, MAX_MARGIN_FRACTION, btc_intervals, slot_allocation,
 )
-MAX_OPEN_TRADES = 10
+MAX_OPEN_TRADES = 4 if NATIVE else 10
 SETUP_TTL_MS = SIGNAL_TTL_MS
 BASE_STRATEGY_REVISION = "v0.980" if NATIVE else "v0.971"
 STRATEGY_REVISION = "v0.980-native-setup-preview" if NATIVE else "v0.971-bos-retest-live-entry-hard-loss-reweighted-sl05-recovery"
@@ -269,8 +269,8 @@ def init_v093_schema() -> None:
             (f"activated_at_ms:{STRATEGY_REVISION}", str(time.time_ns() // 1_000_000)),
         )
         # v0.93 is fixed at 10x. Old UI leverage controls are not authoritative.
-        db.execute("INSERT OR REPLACE INTO system_state(key,value) VALUES('leverage','10')")
-        db.execute("INSERT OR REPLACE INTO trading_meta(key,value) VALUES('leverage','10')")
+        db.execute("INSERT OR REPLACE INTO system_state(key,value) VALUES('leverage',?)", ('5' if NATIVE else '10',))
+        db.execute("INSERT OR REPLACE INTO trading_meta(key,value) VALUES('leverage',?)", ('5' if NATIVE else '10',))
         db.execute("INSERT OR IGNORE INTO trading_meta(key,value) VALUES('initial_equity','1000')")
         db.execute("INSERT OR IGNORE INTO trading_meta(key,value) VALUES('allocation_percent','5')")
         db.execute("""
@@ -657,12 +657,17 @@ def account_values() -> tuple[float, float, float]:
             LEFT JOIN candles c ON c.symbol=t.symbol AND c.interval='1m'
                 AND c.timestamp=(SELECT MAX(c2.timestamp) FROM candles c2 WHERE c2.symbol=t.symbol AND c2.interval='1m')
             WHERE t.status='ACTIVE'""", (int(time.time()*1000)-30_000,)).fetchall()
+    if NATIVE:
+        with get_db() as db:
+            active = db.execute("""SELECT t.symbol,t.direction,t.entry_price,t.remaining_quantity,
+                COALESCE(CASE WHEN t.direction='LONG' THEN m.bid ELSE m.ask END,m.last_price,t.entry_price) AS mark_price
+                FROM v093_trades t LEFT JOIN market_tickers m ON m.symbol=t.symbol WHERE t.status='ACTIVE'""").fetchall()
     unrealized = 0.0
     for trade in active:
         if trade["mark_price"] is None:
             continue
         sign = 1.0 if trade["direction"] == "LONG" else -1.0
-        unrealized += (float(trade["mark_price"]) - float(trade["entry_price"])) * sign * float(trade["remaining_quantity"])
+        unrealized += ((float(trade["mark_price"]) - float(trade["entry_price"])) * sign - (float(trade["mark_price"])*FEE_RATE if NATIVE else 0)) * float(trade["remaining_quantity"])
     return initial, realized, unrealized
 
 
@@ -794,7 +799,7 @@ def _save_trade(trade: Trade, timestamp: int, events: list[dict]) -> None:
              timestamp if trade.status != "ACTIVE" else None, trade.stop_pending_since,
              json.dumps(trade.stop_updates),
              trade.cycle_number, trade.cycle_entry_price, trade.cycle_pending_since_ms, trade.recovery_activated_at_ms,
-             1 if any(e.get("type") == "TP1" for e in events) else 0,
+             1 if not NATIVE and any(e.get("type") == "TP1" for e in events) else 0,
              trade.trade_id))
         for event in events:
             db.execute("""INSERT INTO v093_trade_events(trade_id,event_type,timestamp_ms,price,pnl,details_json)

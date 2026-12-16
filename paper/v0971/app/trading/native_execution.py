@@ -1,0 +1,285 @@
+"""Hourly strategy execution on the original M-CORE Trade / SQLite ledger.
+
+This module does not own market connections, API routes or database files.
+Paper fills use executable bid/ask quotes. The account is selected by caller.
+"""
+from math import isfinite, isclose
+import json
+import uuid
+from app.strategy import ob_hybrid as structure
+from app.trading import v093_service as ledger
+from app.trading.native_setups import closed_source, HOUR, M15, PENDING
+from app.trading.paper_risk import FEE_RATE, MARGIN_FRACTION, MAX_MARGIN_FRACTION
+from app.trading.recovery import net_liquidation_pnl
+
+QUOTE_AGE = 5000
+LEVERAGE = 5
+MAX_POSITIONS = 4
+HARD_LOSS = .25
+MIN_RR = 1.5
+
+
+def quote_valid(book, now):
+    if not book:
+        return False
+    bid,ask,event,received = book
+    return (all(isfinite(x) for x in (bid,ask)) and 0<bid<=ask
+            and 0<=received-event<=QUOTE_AGE and 0<=now-received<=QUOTE_AGE)
+
+
+def sign_of(direction):
+    return 1 if direction=="LONG" else -1
+
+
+def net_per_unit(entry, target, sign):
+    return sign*(target-entry)-FEE_RATE*(entry+target)
+
+
+def structural_plan(symbol, ob, entry, now, margin, risk_fraction):
+    """Existing confirmed pivots and ATR, never historical or fictitious fills."""
+    if not 0<risk_fraction<=HARD_LOSS:
+        raise ValueError("risk fraction must be in (0,0.25]")
+    sign=sign_of(ob.direction)
+    m15=closed_source(symbol,"15m",now,M15)
+    h1=closed_source(symbol,"1h",now,HOUR)
+    h4=closed_source(symbol,"4h",now,4*HOUR)
+    if not all((m15,h1,h4)):
+        return None,"MISSING_CANDLES"
+    average=structure.atr(m15)
+    if not average or not isfinite(average):
+        return None,"ATR_UNAVAILABLE"
+    edge=ob.low if sign==1 else ob.high
+    pivots=[p for p in structure.confirmed_pivots(m15,"15m")
+            if p.kind==("LOW" if sign==1 else "HIGH")
+            and p.pivot_timestamp>=ob.created_at
+            and sign*(p.price-edge)<=0]
+    if pivots:
+        edge=max(pivots,key=lambda x:x.pivot_timestamp).price
+    stop=edge-sign*.2*average
+    distance=ledger.initial_stop_distance(entry,stop,ob.direction)
+    if not ledger.initial_stop_meets_minimum(distance):
+        return None,"INVALID_OR_TOO_CLOSE_STOP"
+    quantity=margin*LEVERAGE/entry
+    risk=-quantity*net_per_unit(entry,stop,sign)
+    if not 0<risk<=margin*risk_fraction:
+        return None,"INITIAL_RISK_TOO_HIGH"
+    levels=[]
+    for rows,tf in ((h1,"1h"),(h4,"4h")):
+        for pivot in structure.confirmed_pivots(rows,tf):
+            if pivot.kind!=("HIGH" if sign==1 else "LOW"):
+                continue
+            if sign*(pivot.price-entry)<=0:
+                continue
+            if any(sign*((c.high if sign==1 else c.low)-pivot.price)>0
+                   for c in rows if c.timestamp>pivot.pivot_timestamp):
+                continue
+            levels.append(pivot.price)
+        opposite=structure.detect_recent_bos(rows,tf,24)
+        if opposite is not None and opposite.direction!=ob.direction:
+            candidate=opposite.ob_candle.low if sign==1 else opposite.ob_candle.high
+            if sign*(candidate-entry)>0:
+                levels.append(candidate)
+    targets=[]
+    for price in sorted(set(levels),key=lambda x:sign*x):
+        if not targets or abs(price-targets[-1])>=.1*average:
+            targets.append(price)
+    if len(targets)<3:
+        return None,"INSUFFICIENT_STRUCTURAL_TARGETS"
+    if quantity*net_per_unit(entry,targets[0],sign)<MIN_RR*risk:
+        return None,"FIRST_TARGET_BELOW_1_5R"
+    return (stop,targets[:3],risk),None
+
+
+def entry_quote(setup, previous, current, now, lab=False):
+    """Require the completed 15m confirmation cursor and a strictly later quote."""
+    if not quote_valid(current,now):
+        return None
+    bid,ask,event,received=current
+    confirmed=setup["retest_confirmed_at_ms"]
+    if confirmed is None or not confirmed<event<setup["expires_at_ms"] or now>=setup["expires_at_ms"]:
+        return None
+    if setup["native_confirmation_cursor_ms"]!=event//M15*M15-M15:
+        return None
+    sign=sign_of(setup["direction"])
+    price=ask if sign==1 else bid
+    edge=setup["entry"]
+    if lab:
+        mss,level=setup["native_mss_at_ms"],setup["native_mss_level"]
+        if mss is not None and level is not None and event>mss and sign*(price-edge)>=0 and sign*(price-level)>=0:
+            return price
+        return None
+    if not quote_valid(previous,now) or not confirmed<=previous[2]<event:
+        return None
+    before=previous[1] if sign==1 else previous[0]
+    return price if sign*(before-edge)<=0<sign*(price-edge) else None
+
+
+def _tighten(trade,stop,stamp,reason):
+    sign=sign_of(trade.direction)
+    if not isfinite(stop) or sign*(stop-trade.stop)<=0:
+        return None
+    trade.stop=stop
+    update={"timestamp":stamp,"stop":stop,"reason":reason,"cycle":1}
+    trade.stop_updates.append(update)
+    return {"type":"STOP_UPDATED",**update}
+
+
+def execute_quote(trade, book, now):
+    """Modify the existing Trade instance; caller persists events atomically."""
+    if trade.status!="ACTIVE" or trade.stop is None or not quote_valid(book,now):
+        return []
+    bid,ask,stamp,_=book
+    sign=sign_of(trade.direction)
+    price=bid if sign==1 else ask
+    net=net_liquidation_pnl(trade.entry,sign,trade.remaining_quantity,trade.realized_pnl,price)
+    hard=net<=-HARD_LOSS*trade.margin_usd
+    if hard or sign*(price-trade.stop)<=0:
+        pnl=trade._close_fraction(1,price)
+        trade.status="STOPPED OUT"
+        return [{"type":"HARD_LOSS_25_PERCENT_MARGIN" if hard else "STOP_LOSS",
+                 "timestamp":stamp,"price":price,"pnl":pnl,"net_pnl":trade.realized_pnl}]
+    events=[]
+    while trade.target_index<len(trade.targets) and sign*(price-trade.targets[trade.target_index])>=0:
+        i=trade.target_index
+        quantity=trade.initial_quantity*(.5 if i==0 else .25) if i<2 else trade.remaining_quantity
+        pnl=trade._close_fraction(min(1,quantity/trade.remaining_quantity),price)
+        trade.target_index+=1
+        events.append({"type":f"TP{i+1}","timestamp":stamp,"price":price,"pnl":pnl,
+            "target_index":trade.target_index,"cycle":1,"cycle_target":i+1,
+            "closed_quantity":trade.initial_quantity-trade.remaining_quantity})
+        if i==0:
+            be=trade.entry*(sign+FEE_RATE)/(sign-FEE_RATE)
+            event=_tighten(trade,be,stamp,"native_tp1_fee_adjusted_entry")
+            if event: events.append(event)
+        if trade.remaining_quantity==0:
+            trade.status="TARGET HIT"
+            events.append({"type":"TRADE_CLOSED","timestamp":stamp,"price":price})
+            break
+    return events
+
+
+def trail_active(now):
+    """Confirmed closed 15m pivots only; keep the original trade event journal."""
+    with ledger.get_db() as db:
+        db.execute("BEGIN IMMEDIATE")
+        rows=db.execute("""SELECT trade_id,symbol,opened_at_ms FROM v093_trades
+            WHERE status='ACTIVE' AND target_index>=2 AND stop_loss IS NOT NULL""").fetchall()
+        for row in rows:
+            trade=ledger._load_trade(row["trade_id"])
+            candles=closed_source(row["symbol"],"15m",now,M15)
+            if not candles:
+                continue
+            average=structure.atr(candles)
+            if not average:
+                continue
+            sign=sign_of(trade.direction)
+            pivots=[p for p in structure.confirmed_pivots(candles,"15m")
+                    if p.kind==("LOW" if sign==1 else "HIGH")
+                    and p.pivot_timestamp>=row["opened_at_ms"]]
+            if not pivots:
+                continue
+            level=max(pivots,key=lambda p:p.pivot_timestamp).price-sign*.2*average
+            if sign*(candles[-1].close-level)<=0:
+                continue
+            event=_tighten(trade,level,candles[-1].timestamp+M15,"native_tp2_swing")
+            if event:
+                ledger._save_trade(trade,event["timestamp"],[event])
+
+
+def _activate(db,setup,price,book,now,risk_fraction):
+    """Native admission and insertion into the existing v093 tables."""
+    stamp=book[2]
+    qualified,_=ledger.signal_score_gate(setup["score"],setup["direction_score"])
+    if not qualified:
+        return False
+    latest=stamp//HOUR*HOUR-HOUR
+    evaluation=ledger.get_evaluation_for_source(setup["symbol"],latest)
+    direction=setup["direction"]
+    if evaluation is None or not ledger.signal_score_gate(setup["score"],evaluation.get(direction.lower()+"_score"))[0]:
+        return False
+    active=db.execute("SELECT * FROM v093_trades WHERE status='ACTIVE'").fetchall()
+    if len(active)>=MAX_POSITIONS or any(r["symbol"]==setup["symbol"] for r in active):
+        return False
+    slots=ledger.btc_snapshot(db,stamp)
+    if any(v.get("status")!="VALID" for v in slots["intervals"].values()):
+        return False
+    if sum(r["direction"]==direction for r in active)>=slots[direction.lower()+"_slots"]:
+        return False
+    for row in active:
+        quote=db.execute("SELECT updated_at_ms,bid,ask FROM market_tickers WHERE symbol=?",(row["symbol"],)).fetchone()
+        if not quote or not 0<=now-quote["updated_at_ms"]<=QUOTE_AGE or not quote["bid"] or not quote["ask"]:
+            return False
+    equity=sum(ledger.account_values())
+    margin=equity*MARGIN_FRACTION
+    if margin<=0 or sum(r["margin_usd"] for r in active)+margin>equity*MAX_MARGIN_FRACTION:
+        return False
+    ob=ledger._ob_from_row(setup)
+    plan,reason=structural_plan(setup["symbol"],ob,price,stamp,margin,risk_fraction)
+    if plan is None:
+        return False
+    stop,targets,risk=plan
+    sign=sign_of(direction)
+    mark=book[0] if sign==1 else book[1]
+    if sign*(mark-stop)<=0:
+        return False
+    trade=structure.Trade(uuid.uuid4().hex,setup["symbol"],direction,price,margin,LEVERAGE)
+    trade.initial_stop=trade.stop=stop
+    trade.targets=targets
+    trade.realized_pnl=-price*trade.initial_quantity*FEE_RATE
+    trade.stop_updates=[{"timestamp":stamp,"stop":stop,"reason":"native_structural_initial_stop","reference_price":price}]
+    if net_liquidation_pnl(price,sign,trade.remaining_quantity,trade.realized_pnl,mark)<=-HARD_LOSS*margin:
+        return False
+    db.execute("""INSERT INTO v093_trades(trade_id,ob_id,symbol,direction,entry_price,
+        margin_usd,leverage,initial_quantity,remaining_quantity,initial_stop,stop_loss,
+        targets_json,target_index,realized_pnl,status,opened_at_ms,stop_updates_json,
+        entry_ob_score,direction_score,direction_score_json,btc_sma_snapshot_json,cycle_entry_price)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (trade.trade_id,setup["ob_id"],trade.symbol,direction,price,margin,LEVERAGE,
+         trade.initial_quantity,trade.remaining_quantity,stop,stop,json.dumps(targets),0,
+         trade.realized_pnl,"ACTIVE",stamp,json.dumps(trade.stop_updates),setup["score"],
+         evaluation.get(direction.lower()+"_score"),json.dumps(evaluation.get(direction.lower()+"_breakdown") or {}),
+         json.dumps(slots),price))
+    db.execute("""UPDATE ob_setups SET status='ACTIVE',entry_activated_at_ms=?,margin_usd=?,
+        trade_id=?,initial_stop=?,stop_set_at_ms=?,targets_json=? WHERE ob_id=?""",
+        (stamp,margin,trade.trade_id,stop,stamp,json.dumps(targets),setup["ob_id"]))
+    ledger._record_setup_event(setup["ob_id"],"TRADE_ACTIVATED",stamp,
+        {"trade_id":trade.trade_id,"entry":price,"margin_usd":margin,"initial_risk":risk,
+         "targets":targets,"stop":stop,"execution_quote":"ASK" if sign==1 else "BID"})
+    ledger._save_trade(trade,stamp,[{"type":"INITIAL_STOP_SET","timestamp":stamp,"stop":stop,
+        "risk":risk},{"type":"ENTRY","timestamp":stamp,"price":price}])
+    return True
+
+
+def process_native_books(books, previous, now, entry_enabled, risk_fraction, lab=False):
+    if not books:
+        return
+    symbols=json.dumps(list(books))
+    with ledger.get_db() as db:
+        active=db.execute("""SELECT trade_id,symbol,opened_at_ms FROM v093_trades
+            WHERE status='ACTIVE' AND symbol IN (SELECT value FROM json_each(?))""",(symbols,)).fetchall()
+        waiting=db.execute("""SELECT * FROM ob_setups WHERE status=?
+            AND retest_confirmed_at_ms IS NOT NULL AND native_confirmation_cursor_ms IS NOT NULL
+            AND symbol IN (SELECT value FROM json_each(?))""",(PENDING,symbols)).fetchall() if entry_enabled else []
+        if not active and not waiting:
+            return
+        db.execute("BEGIN IMMEDIATE")
+        for row in active:
+            book=books[row["symbol"]]
+            if book[2]<=row["opened_at_ms"]:
+                continue
+            trade=ledger._load_trade(row["trade_id"])
+            last=db.execute("SELECT MAX(timestamp_ms) FROM v093_trade_events WHERE trade_id=?",(trade.trade_id,)).fetchone()[0]
+            if last is not None and book[2]<=last:
+                continue
+            events=execute_quote(trade,book,now)
+            if events:
+                ledger._save_trade(trade,book[2],events)
+        for row in waiting:
+            setup=dict(row)
+            book=books[setup["symbol"]]
+            price=entry_quote(setup,previous.get(setup["symbol"]),book,now,lab=lab)
+            if price is None:
+                continue
+            current=db.execute("SELECT status FROM ob_setups WHERE ob_id=?",(setup["ob_id"],)).fetchone()
+            if current and current["status"]==PENDING:
+                _activate(db,setup,price,book,now,risk_fraction)

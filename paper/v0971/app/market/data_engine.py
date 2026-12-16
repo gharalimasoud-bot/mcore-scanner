@@ -106,6 +106,8 @@ class DataEngine:
         self.api = ToobitClient()
         self.native_boot_ms = time.time_ns() // 1_000_000
         self.native_symbols = None
+        self.native_admission = False  # intentionally blocked until account/Lab integration is verified
+        self.native_risk_fraction = 0.15
         if NATIVE:
             markets = json.loads(Path(os.environ["MCORE_MARKETS_FILE"]).read_text())
             if (not isinstance(markets, list) or len(markets) != 50
@@ -176,8 +178,13 @@ class DataEngine:
                 self.pending_books[symbol] = (symbol, bid, ask, now_ms)
                 books[symbol] = (bid, ask, event_ms, now_ms)
             if books:
+                previous = {symbol:self.execution_books.get(symbol) for symbol in books}
                 self.execution_books.update(books)
-                if not NATIVE:
+                if NATIVE:
+                    from app.trading.native_execution import process_native_books
+                    await asyncio.to_thread(process_native_books, books, previous, now_ms,
+                                            self.native_admission, self.native_risk_fraction)
+                else:
                     await asyncio.to_thread(process_hard_loss_quotes, books)
         elif topic == "wholeRealTime":
             quotes = {}
@@ -770,6 +777,10 @@ class DataEngine:
                 symbols = [item["symbol"] for item in self.contracts]
                 await asyncio.to_thread(scan_hourly, symbols, server_time, self.native_boot_ms)
                 await asyncio.to_thread(confirm_hourly, server_time)
+                from app.trading.native_execution import trail_active
+                from app.trading.v093_service import record_equity_snapshot
+                await asyncio.to_thread(trail_active, server_time)
+                await asyncio.to_thread(record_equity_snapshot, server_time)
             return
         await self.prepare_live_rollover(server_time)
         await self.update_bulk_data(server_time)
