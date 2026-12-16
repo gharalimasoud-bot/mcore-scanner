@@ -28,7 +28,16 @@ jobs:
         env:
           MCORE_NATIVE_HOURLY: '1'
         run: python -m pytest -q tests/test_v0980_native.py
-      - name: Verify unchanged original UI assets
+      - name: Verify original UI except approved Recovery panel removal
         run: |
           git fetch origin paper/v0971
-          git diff --exit-code origin/paper/v0971 -- app/web/index.html app/web/chart.html app/web/chart.js app/web/vendor
+          git diff --exit-code origin/paper/v0971 -- app/web/chart.html app/web/chart.js app/web/vendor
+          python - <<'PY'
+          import subprocess
+          from pathlib import Path
+          original = subprocess.check_output(["git", "show", "origin/paper/v0971:paper/v0971/app/web/index.html"], text=True)
+          start = original.index('  <section class="overview-group">\n   <h2 class="overview-group-title">Recovery Performance</h2>')
+          end = original.index('</section>`;', start) + len('</section>')
+          expected = (original[:start] + original[end:]).replace(' const recovery=d.recovery||{};\n', '').replace('  </section>\n`;', '  </section>`;')
+          assert Path("app/web/index.html").read_text() == expected, "Unexpected dashboard change"
+          PY
