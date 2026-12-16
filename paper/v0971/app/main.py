@@ -10,6 +10,7 @@ import csv
 import io
 
 from app.core.database import init_db, get_db
+from app.strategy.native_mode import NATIVE
 from app.market.data_engine import DataEngine
 from app.market.candle_repository import load_closed_candles
 from app.signals.evaluation_repository import SIGNAL_TTL_MS, evaluation_counts, get_recent_evaluations
@@ -56,6 +57,9 @@ async def engine_supervisor():
 async def startup():
     init_db()
     init_v093_schema()
+    if NATIVE:
+        from app.trading.native_setups import init_native_setup_schema
+        init_native_setup_schema()
     now_ms = time.time_ns() // 1_000_000
     expire_unactivated_setups(now_ms)
     record_equity_snapshot(now_ms)
@@ -90,6 +94,8 @@ def engine_status():
     now_ms = int(time.time() * 1000)
     return {"running": bool(task and not task.done() and engine and engine.running),
             "paper_only": True,
+            "native_hourly": NATIVE,
+            "entry_enabled": not NATIVE,
             "strategy_revision": STRATEGY_REVISION,
             "execution_rules": {
                 "entry": "closed_5m_bos_then_closed_1m_inside_ob_then_live_edge_cross",

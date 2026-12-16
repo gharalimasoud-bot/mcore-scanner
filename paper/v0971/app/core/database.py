@@ -1,10 +1,11 @@
 import sqlite3
 from pathlib import Path
 from contextlib import contextmanager
+from app.strategy.native_mode import NATIVE
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
 DATA_DIR = ROOT_DIR / "data"
-DB_PATH = DATA_DIR / "mcore-v0971.db"
+DB_PATH = DATA_DIR / ("mcore-v0980-native.db" if NATIVE else "mcore-v0971.db")
 DATA_DIR.mkdir(exist_ok=True)
 
 

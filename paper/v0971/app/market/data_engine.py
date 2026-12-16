@@ -10,6 +10,7 @@ from app.exchange.toobit_ws import ToobitMarketWebSocket
 from app.market.candle_cache import update_candle_cache, backfill_candle_range
 from app.market.candles import INTERVAL_MS
 from app.market.live_prices import LivePrices
+from app.strategy.native_mode import NATIVE, REQUIRED_TFS
 from app.market.candle_repository import load_closed_candles_after
 from app.signals.evaluation_repository import (
     get_due_evaluation_symbols, get_evaluation_for_source,
@@ -19,7 +20,7 @@ from app.signals.evaluation_repository import (
 logger = logging.getLogger("mcore.data_engine")
 execution_log = logging.getLogger("uvicorn.error.mcore.execution")
 
-BULK_INTERVALS = ("5m", "15m", "1h", "4h", "1d")
+BULK_INTERVALS = REQUIRED_TFS
 
 INITIAL_LIMIT = 200
 CONCURRENCY = 20
@@ -101,6 +102,7 @@ def get_stale_symbols(
 class DataEngine:
     def __init__(self):
         self.api = ToobitClient()
+        self.native_boot_ms = time.time_ns() // 1_000_000
         self.semaphore = asyncio.Semaphore(CONCURRENCY)
 
         self.contracts = []
@@ -110,7 +112,7 @@ class DataEngine:
         self.minute_task = None
         self.ready_5m_bucket = None
         self.minute_receipts = {}
-        self.last_v093_gap_repair = 0.0
+        self.last_v093_gap_repair = float("-inf")
         self.v093_gap_repair_status = {
             'failed_5m_symbols': set(),
             'failed_1m_symbols': set(),
@@ -163,7 +165,8 @@ class DataEngine:
                 books[symbol] = (bid, ask, event_ms, now_ms)
             if books:
                 self.execution_books.update(books)
-                await asyncio.to_thread(process_hard_loss_quotes, books)
+                if not NATIVE:
+                    await asyncio.to_thread(process_hard_loss_quotes, books)
         elif topic == "wholeRealTime":
             quotes = {}
             ticks = []
@@ -186,8 +189,9 @@ class DataEngine:
             self.live_prices.update(quotes)
             if quotes:
                 from app.trading.v093_service import process_entry_ticks, process_fallback_quotes
-                await asyncio.to_thread(process_fallback_quotes, quotes)
-                await asyncio.to_thread(process_entry_ticks, ticks)
+                if not NATIVE:
+                    await asyncio.to_thread(process_fallback_quotes, quotes)
+                    await asyncio.to_thread(process_entry_ticks, ticks)
         elif isinstance(topic, str) and (topic == "kline" or topic.startswith("kline_")):
             interval = (payload.get("params") or {}).get("klineType") or topic.removeprefix("kline_")
             for item in items:
@@ -738,6 +742,16 @@ class DataEngine:
                 self.ws_client = ToobitMarketWebSocket(lambda: [x["symbol"] for x in self.contracts], self._on_ws_message, self._on_ws_connection)
                 self.ws_task = asyncio.create_task(self.ws_client.run_forever())
 
+        if NATIVE:
+            from app.trading.native_setups import scan_hourly, confirm_hourly
+            await self.update_bulk_data(server_time)
+            if time.monotonic() - self.last_v093_strategy_cycle >= 5:
+                self.last_v093_strategy_cycle = time.monotonic()
+                await self.evaluate_due_symbols(server_time)
+                symbols = [item["symbol"] for item in self.contracts]
+                await asyncio.to_thread(scan_hourly, symbols, server_time, self.native_boot_ms)
+                await asyncio.to_thread(confirm_hourly, server_time)
+            return
         await self.prepare_live_rollover(server_time)
         await self.update_bulk_data(server_time)
 
@@ -783,7 +797,8 @@ class DataEngine:
     async def run_forever(self):
         self.running = True
         self.flush_task = asyncio.create_task(self.flush_quotes())
-        self.minute_task = asyncio.create_task(self.live_minute_loop())
+        if not NATIVE:
+            self.minute_task = asyncio.create_task(self.live_minute_loop())
         logger.info("M-CORE DATA ENGINE STARTED")
 
         try:
