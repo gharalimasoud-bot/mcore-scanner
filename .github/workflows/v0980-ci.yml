@@ -24,4 +24,4 @@ jobs:
       - run: python -m pip install -r requirements-v0980.txt pytest
       - run: python -m compileall -q app
       - run: python -m pytest -q tests
-      - run: bash -n ../deploy-v0980.sh ../rollback-v0980.sh
+      - run: bash -n ../deploy-v0980.sh && bash -n ../rollback-v0980.sh

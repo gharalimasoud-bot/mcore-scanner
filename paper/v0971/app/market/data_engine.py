@@ -110,7 +110,7 @@ class DataEngine:
         self.minute_task = None
         self.ready_5m_bucket = None
         self.minute_receipts = {}
-        self.last_v093_gap_repair = 0.0
+        self.last_v093_gap_repair = float("-inf")  # First repair must run even on a freshly booted host.
         self.v093_gap_repair_status = {
             'failed_5m_symbols': set(),
             'failed_1m_symbols': set(),
