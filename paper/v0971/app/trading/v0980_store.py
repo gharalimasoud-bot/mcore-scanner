@@ -69,7 +69,7 @@ class Store:
 
     def save_candles(self,symbol,tf,rows,keep=240):
         with self.transaction():
-            self.db.executemany("INSERT OR REPLACE INTO candles VALUES(?,?,?,?)",
+            self.db.executemany("INSERT INTO candles VALUES(?,?,?,?) ON CONFLICT(symbol,tf,ts) DO UPDATE SET payload=excluded.payload WHERE candles.payload<>excluded.payload",
                 [(symbol,tf,c.timestamp,dump(asdict(c))) for c in rows])
             self.db.execute("""DELETE FROM candles WHERE symbol=? AND tf=? AND ts NOT IN
                 (SELECT ts FROM candles WHERE symbol=? AND tf=? ORDER BY ts DESC LIMIT ?)""",
@@ -105,7 +105,7 @@ class Store:
                 [(price,trade_id) for trade_id,price in marks.items()])
 
     def snapshot(self,model,stamp,equity):
-        self.db.execute("INSERT OR REPLACE INTO snapshots VALUES(?,?,?)",(model,stamp,equity))
+        self.db.execute("INSERT OR IGNORE INTO snapshots VALUES(?,?,?)",(model,stamp,equity))
 
     def snapshots(self,model):
         return [dict(r) for r in self.db.execute(

@@ -102,6 +102,9 @@ def make_setup(symbol, h1, h4, m15, now, scores):
     if not score_gate(direction_score, score):
         return None
     c = bos.ob_candle
+    later = [x for x in h1 if c.timestamp < x.timestamp < bos.candle.timestamp]
+    if any((x.close < c.low if bos.direction == "LONG" else x.close > c.high) for x in later):
+        return None
     ob = OrderBlock(f"{symbol}:{bos.direction}:{c.timestamp}", symbol,
                     bos.direction, c.high, c.low, now, bos.swing.price,
                     score, parts)
@@ -129,6 +132,11 @@ def advance_setup(setup, candles, now):
         if close_at >= setup.expires or (s == 1 and c.close < ob.low) or (s == -1 and c.close > ob.high):
             setup.invalidated = True
             return
+        if c.low <= ob.entry <= c.high:
+            ob.touch_count += 1
+            if ob.touch_count >= 4:
+                setup.invalidated = True
+                return
         if setup.retest_at is None and ob.low <= c.close <= ob.high:
             setup.retest_at = close_at
             continue
@@ -205,22 +213,22 @@ class Plan:
     risk: float
 
 
-def make_plan(setup, entry, equity, m15, h1, h4, now, risk_margin_fraction):
+def plan_result(setup, entry, equity, m15, h1, h4, now, risk_margin_fraction):
     """Proposed structural exit policy. No target is invented when data lacks one."""
     if not 0 < risk_margin_fraction <= HARD_LOSS:
         raise ValueError("risk fraction must be explicitly configured")
     if not isfinite(entry) or not isfinite(equity) or min(entry, equity) <= 0:
-        return None
+        return None, "invalid_entry_equity"
     ob = setup.ob
     s = sign_of(ob.direction)
     m15 = closed_prefix(m15, M15, now)
     h1 = closed_prefix(h1, HOUR, now)
     h4 = closed_prefix(h4, H4, now)
     if any(len(rows)<50 for rows in (m15,h1,h4)):
-        return None
+        return None, "insufficient_history"
     a = atr(m15)
     if not a:
-        return None
+        return None, "atr_unavailable"
     stop_edge = ob.low if s == 1 else ob.high
     pivots = [p for p in confirmed_pivots(m15, "15m")
               if p.kind == ("LOW" if s == 1 else "HIGH")
@@ -230,12 +238,14 @@ def make_plan(setup, entry, equity, m15, h1, h4, now, risk_margin_fraction):
         stop_edge = max(pivots, key=lambda p:p.pivot_timestamp).price
     stop = stop_edge-s*0.2*a
     if stop <= 0 or s*(entry-stop) <= 0:
-        return None
+        return None, "invalid_structural_stop"
+    if abs(entry-stop)/entry < 0.005:
+        return None, "stop_under_0_5_percent"
     margin = equity*MARGIN
     qty = margin*LEVERAGE/entry
     risk = -qty*net_per_unit(entry, stop, ob.direction)
     if risk <= 0 or risk > margin*risk_margin_fraction:
-        return None
+        return None, "risk_over_margin_limit"
     candidates = []
     for rows, tf in ((h1,"1h"),(h4,"4h")):
         for p in confirmed_pivots(rows, tf):
@@ -255,10 +265,15 @@ def make_plan(setup, entry, equity, m15, h1, h4, now, risk_margin_fraction):
     for level in sorted(set(candidates), key=lambda x:s*x):
         if not targets or abs(level-targets[-1]) >= 0.1*a:
             targets.append(level)
-    if len(targets)<3 or qty*net_per_unit(entry,targets[0],ob.direction)<MIN_RR*risk:
-        return None
-    return Plan(ob.direction,entry,stop,tuple(targets[:3]),margin,qty,risk)
+    if len(targets)<3:
+        return None, "fewer_than_three_structural_targets"
+    if qty*net_per_unit(entry,targets[0],ob.direction)<MIN_RR*risk:
+        return None, "first_target_below_1_5R"
+    return Plan(ob.direction,entry,stop,tuple(targets[:3]),margin,qty,risk), None
 
+
+def make_plan(setup, entry, equity, m15, h1, h4, now, risk_margin_fraction):
+    return plan_result(setup,entry,equity,m15,h1,h4,now,risk_margin_fraction)[0]
 
 @dataclass
 class Position:

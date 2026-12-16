@@ -4,6 +4,7 @@ No private exchange API, no replay of historical entries, no per-tick DB writes.
 Only a single asyncio event loop mutates trading state.
 """
 import asyncio
+from collections import Counter
 from copy import deepcopy
 from dataclasses import asdict
 import logging
@@ -17,7 +18,7 @@ from app.market.candles import parse_candle, INTERVAL_MS
 from app.strategy.ob_hybrid import Candle
 from app.strategy.v0980 import (
     HOUR, M15, TTL, FEE, MARGIN, LEVERAGE, HARD_LOSS, Quote, Position,
-    make_setup, advance_setup, entry_price, make_plan, admission, score_gate,
+    make_setup, advance_setup, entry_price, plan_result, admission, score_gate,
 )
 from app.signals.v0980_scoring import evaluate_hourly, btc_slots
 from app.trading.v0980_store import Store
@@ -79,6 +80,9 @@ class Runtime:
         self.scores={}
         self.retry={}
         self.ready=set()
+        self.processed_bar={}
+        self.blocked={}
+        self.rejections=Counter()
         self.cursors=store.cursors()
         self.setups={s.ob.ob_id:s for s in store.setups() if not s.invalidated and s.expires>self.boot}
         self.active={m:{} for m in MODELS}
@@ -204,6 +208,8 @@ class Runtime:
                 if price is None:
                     continue
                 positions={s:p for s,(_,p) in self.active[model].items()}
+                if any(s not in self.quotes or not self.quotes[s].valid(now) for s in positions):
+                    continue
                 if not admission(self.equity(model),positions,symbol):
                     continue
                 if sum(p.plan.direction==setup.ob.direction for p in positions.values())>=slots[setup.ob.direction]:
@@ -213,10 +219,11 @@ class Runtime:
                 if self.attempt.get(key)==bucket:
                     continue
                 self.attempt[key]=bucket
-                plan=make_plan(setup,price,self.equity(model),
+                plan,reason=plan_result(setup,price,self.equity(model),
                     strategy_rows(data["15m"]),strategy_rows(data["1h"]),
                     strategy_rows(data["4h"]),quote.event_ms,self.risk)
-                if plan is None or abs(plan.entry-plan.stop)/plan.entry<0.005:
+                if plan is None:
+                    self.rejections[model+":"+reason]+=1
                     continue
                 # Refuse a position already beyond structural stop on executable exit quote.
                 exit_mark=quote.bid if plan.direction=="LONG" else quote.ask
@@ -277,8 +284,12 @@ class Runtime:
         data={t:self.rows.get((symbol,t),[]) for t in TFS}
         if any(len(data[t])<50 or data[t][-1].timestamp!=expected(stamp,t) for t in TFS):
             self.ready.discard(symbol)
+            self.blocked[symbol]="Missing recent contiguous candles"
             return
         hclose=data["1h"][-1].timestamp+HOUR
+        marker=(hclose,data["15m"][-1].timestamp)
+        if symbol in self.ready and self.processed_bar.get(symbol)==marker:
+            return
         scores=self.scores.get(symbol)
         if scores is None or scores["source"]!=hclose:
             scores=evaluate_hourly(data)
@@ -336,6 +347,8 @@ class Runtime:
                             self.store.save_events(trade_id,stamp,[("TRAIL",new.stop)])
                         self.active[model][symbol]=(trade_id,new)
         self.ready.add(symbol)
+        self.processed_bar[symbol]=marker
+        self.blocked.pop(symbol,None)
 
     async def cycle(self,semaphore):
         stamp=int((await self.api.server_time())["serverTime"])
@@ -352,8 +365,9 @@ class Runtime:
         for symbol in self.markets:
             try:
                 self.evaluate_symbol(symbol,stamp)
-            except Exception:
+            except Exception as exc:
                 self.ready.discard(symbol)
+                self.blocked[symbol]=str(exc)
                 LOG.exception("Analysis blocked %s",symbol)
             await asyncio.sleep(0)
         for key,s in list(self.setups.items()):
@@ -444,7 +458,7 @@ class Runtime:
                   "direction_score":s.direction_score} for s in self.setups.values()]
         watch=[{"symbol":symbol,"ready":symbol in self.ready,
                 "long":self.scores.get(symbol,{}).get("LONG"),
-                "short":self.scores.get(symbol,{}).get("SHORT"),
+                "short":self.scores.get(symbol,{}).get("SHORT"),"reason":self.blocked.get(symbol),
                 **self.quote_display(symbol,stamp)} for symbol in self.markets]
         return {"version":"0.980","paper_only":True,"real_orders":False,
                 "entry_enabled":self.entry_enabled,"running":self.running,
@@ -452,4 +466,5 @@ class Runtime:
                 "error":self.error,"ready":len(self.ready),"markets":len(self.markets),
                 "fresh_books":sum(q.valid(stamp) for q in self.quotes.values()),
                 "risk_margin_fraction":self.risk,"accounts":accounts,"active":active,
-                "signals":signals,"watchlist":watch,"server_time":self.last_server_time}
+                "signals":signals,"watchlist":watch,"server_time":self.last_server_time,
+                "rejections":dict(self.rejections)}

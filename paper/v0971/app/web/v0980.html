@@ -19,7 +19,7 @@ th,td{text-align:right;padding:10px 12px;border-bottom:1px solid var(--line)}th:
 <body><main>
 <header><div><h1>M-CORE <span class="muted">v0.980</span></h1><div class="muted">Hourly structure · 15m confirmation</div></div><div class="badge">PAPER ONLY · REAL ORDERS OFF</div></header>
 <nav id="nav"></nav><div id="status" class="notice muted">Connecting…</div>
-<section id="Overview"><div id="metrics" class="cards"></div><h2>Account rules</h2><div id="rules" class="card"></div><h2>Equity history (hourly)</h2><div id="equityChart" class="card"></div></section>
+<section id="Overview"><div id="metrics" class="cards"></div><h2>Account rules</h2><div id="rules" class="card"></div><h2>Entry plan rejections (since start)</h2><div id="rejects"></div><h2>Equity history (hourly)</h2><div id="equityChart" class="card"></div></section>
 <section id="Watchlist" hidden><div id="watch"></div></section>
 <section id="Signals" hidden><div id="signals"></div></section>
 <section id="Active" hidden><div id="active"></div></section>
@@ -44,8 +44,8 @@ function cards(items){$("metrics").replaceChildren(...items.map(([label,val,k])=
 function render(){if(!state)return;const s=state,m=s.accounts.Main;
 $("status").textContent=(s.connected?"Connected":"Offline")+" · "+s.ready+"/"+s.markets+" ready · "+s.fresh_books+" fresh books · "+(s.entry_enabled?"Entry enabled":"Entry disabled")+(s.error?" · "+s.error:"");
 $("status").className="notice "+(s.connected&&s.clock_ok&&!s.error?"good":"bad");
-if(tab==="Overview"){cards([["Equity",num(m.equity)+" USDT"],["Net PNL",num(m.pnl)+" USDT",cls(m.pnl)],["Active",m.active+" / 4"],["Closed",m.trades],["Win rate",m.win_rate===null?"—":num(m.win_rate,1)+"%"],["Reserved",num(m.reserved)+" USDT"]]);$("rules").textContent="50 Toobit USDT perpetuals · 5% equity margin · 5x · 1h BOS / 15m retest · 12h TTL · Risk admission "+num(s.risk_margin_fraction*100,1)+"% of margin · Emergency loss 25% of margin · 0.08% fee per side · Funding excluded."}
-if(tab==="Watchlist")table("watch",["Market","Price","Long","Short","Data","Quote"],s.watchlist.map(x=>[x.symbol,price(x.price),num(x.long,1),num(x.short,1),[x.ready?"Ready":"Blocked",x.ready?"good":"bad"],[x.stale?"STALE":"LIVE",x.stale?"bad":"good"]]));
+if(tab==="Overview"){cards([["Equity",num(m.equity)+" USDT"],["Net PNL",num(m.pnl)+" USDT",cls(m.pnl)],["Active",m.active+" / 4"],["Closed",m.trades],["Win rate",m.win_rate===null?"—":num(m.win_rate,1)+"%"],["Reserved",num(m.reserved)+" USDT"]]);$("rules").textContent="50 Toobit USDT perpetuals · 5% equity margin · 5x · 1h BOS / 15m retest · 12h TTL · Risk admission "+num(s.risk_margin_fraction*100,1)+"% of margin · Emergency loss 25% of margin · 0.08% fee per side · Funding excluded.";table("rejects",["Reason","Attempts"],Object.entries(s.rejections).map(([k,v])=>[k,v]))}
+if(tab==="Watchlist")table("watch",["Market","Price","Long","Short","Data","Quote","Reason"],s.watchlist.map(x=>[x.symbol,price(x.price),num(x.long,1),num(x.short,1),[x.ready?"Ready":"Blocked",x.ready?"good":"bad"],[x.stale?"STALE":"LIVE",x.stale?"bad":"good"],x.reason||"—"]));
 if(tab==="Signals")table("signals",["Market","Side","OB","Direction","OB score","Retest","MSS","Expires","Used"],s.signals.map(x=>[x.symbol,x.direction,price(x.low)+" – "+price(x.high),num(x.direction_score,1),num(x.score,1),date(x.retest),date(x.mss),date(x.expires),x.consumed.join(", ")||"—"]));
 if(tab==="Active")tradeTable("active",s.active);
 if(tab==="Lab")table("lab",["Metric","Main","Lab"],[["Equity",num(m.equity),num(s.accounts.Lab.equity)],["Net PNL",num(m.pnl),num(s.accounts.Lab.pnl)],["Active",m.active,s.accounts.Lab.active],["Closed",m.trades,s.accounts.Lab.trades],["Win rate",num(m.win_rate,1),num(s.accounts.Lab.win_rate,1)],["Profit factor",num(m.profit_factor),num(s.accounts.Lab.profit_factor)]]);
