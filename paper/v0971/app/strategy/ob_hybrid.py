@@ -440,3 +440,55 @@ def build_hybrid_ob(symbol: str, *, candles_5m: list[Candle],
         score_parts=parts,
         entry_price=primary.ob_candle.high if primary.direction == "LONG" else primary.ob_candle.low,
     )
+
+def build_hourly_ob(symbol: str, *, candles_1h: list[Candle],
+                    candles_15m: list[Candle],
+                    candles_4h: list[Candle]) -> Optional[OrderBlock]:
+    """Hourly native M-CORE setup, using the existing OB and score structures.
+
+    Caller supplies closed, contiguous candles only. Higher/lower context
+    is explicitly cut at the 1h BOS close. Legacy build_hybrid_ob is unchanged.
+    """
+    primary = detect_latest_bos(candles_1h, "1h")
+    if primary is None:
+        return None
+    s = 1 if primary.direction == "LONG" else -1
+    if s * (candles_1h[-2].close - primary.swing.price) > 0:
+        return None
+    close_at = primary.candle.timestamp + TIMEFRAME_MS["1h"]
+    source = primary.ob_candle
+    if any((c.close < source.low if s == 1 else c.close > source.high)
+           for c in candles_1h
+           if source.timestamp < c.timestamp < primary.candle.timestamp):
+        return None
+    lower = [c for c in candles_15m
+             if c.timestamp + TIMEFRAME_MS["15m"] <= close_at]
+    higher = [c for c in candles_4h
+              if c.timestamp + TIMEFRAME_MS["4h"] <= close_at]
+    for series, tf in ((candles_1h, "1h"), (lower, "15m"), (higher, "4h")):
+        if not series or any(b.timestamp - a.timestamp != TIMEFRAME_MS[tf]
+                             for a, b in zip(series, series[1:])):
+            return None
+        if series[-1].timestamp != close_at // TIMEFRAME_MS[tf] * TIMEFRAME_MS[tf] - TIMEFRAME_MS[tf]:
+            return None
+    score, parts = score_ob(
+        sweep=primary.has_sweep, fvg=primary.has_fvg,
+        m15_confluence=_has_overlapping_confluence(
+            primary, detect_recent_bos(lower, "15m", max_age_candles=16)),
+        h1_confluence=_has_overlapping_confluence(
+            primary, detect_recent_bos(higher, "4h", max_age_candles=24)),
+        fresh=True,
+    )
+    if score < MIN_SCORE:
+        return None
+    parts = {{"5m_bos": "1h_bos", "5m_displacement": "1h_displacement",
+              "1h_confluence": "4h_confluence"}.get(k, k): v
+             for k, v in parts.items()}
+    return OrderBlock(
+        ob_id=f"{symbol}:{primary.direction}:{source.timestamp}",
+        symbol=symbol, direction=primary.direction,
+        high=source.high, low=source.low, created_at=close_at,
+        bos_swing_price=primary.swing.price, score=score,
+        score_parts=parts,
+        entry_price=source.high if s == 1 else source.low,
+    )
