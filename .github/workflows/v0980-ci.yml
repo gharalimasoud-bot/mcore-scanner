@@ -1,0 +1,27 @@
+name: M-CORE v0.980 tests
+on:
+  push:
+    branches: ['paper/v0980']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: paper/v0971
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements-v0980.txt pytest
+      - run: python -m compileall -q app
+      - run: python -m pytest -q tests
+      - run: bash -n ../deploy-v0980.sh ../rollback-v0980.sh
