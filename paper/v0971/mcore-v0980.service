@@ -1,0 +1,25 @@
+[Unit]
+Description=M-CORE v0.980 hourly paper engine and dashboard
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=mcore
+Group=mcore
+WorkingDirectory=/opt/mcore-v0980
+EnvironmentFile=/etc/mcore-v0980.env
+Environment=OPENBLAS_NUM_THREADS=1
+Environment=OMP_NUM_THREADS=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/mcore-v0980/.venv/bin/python -m uvicorn app.v0980_api:app --host 127.0.0.1 --port 8000 --workers 1 --no-access-log --timeout-graceful-shutdown 10
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/mcore-v0980
+
+[Install]
+WantedBy=multi-user.target

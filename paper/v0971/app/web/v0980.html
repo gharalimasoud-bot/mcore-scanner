@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>M-CORE v0.980</title>
+<style>
+:root{color-scheme:dark;--bg:#0e1117;--panel:#151a22;--line:#2a3340;--muted:#99a5b4;--green:#4ad19b;--red:#f47782}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:#e8edf5;font:14px system-ui,sans-serif}
+main{max-width:1450px;margin:auto;padding:20px}header{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+h1{font-size:23px;margin:0}h2{font-size:17px;margin:16px 0}.muted{color:var(--muted)}.good{color:var(--green)}.bad{color:var(--red)}
+nav{display:flex;gap:4px;overflow:auto;border-bottom:1px solid var(--line);margin:18px 0}
+button,select{background:var(--panel);color:inherit;border:1px solid var(--line);padding:10px 13px;border-radius:6px;cursor:pointer}
+nav button{border:0;border-bottom:2px solid transparent;border-radius:0;background:transparent;white-space:nowrap}nav button.active{border-color:var(--green);color:var(--green)}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-bottom:16px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:14px}.card strong{display:block;font-size:23px;margin-top:8px}
+.scroll{overflow:auto;border:1px solid var(--line);border-radius:8px}table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums;white-space:nowrap}
+th,td{text-align:right;padding:10px 12px;border-bottom:1px solid var(--line)}th:first-child,td:first-child{text-align:left}th{color:var(--muted);background:var(--panel);font-weight:500}tr:last-child td{border-bottom:0}
+[hidden]{display:none!important}.toolbar{display:flex;align-items:center;gap:8px;margin-bottom:10px}.notice{padding:9px 12px;border:1px solid var(--line);border-radius:6px;margin-bottom:12px}.badge{color:#a7bacd;font-size:12px;border:1px solid var(--line);padding:5px 8px;border-radius:5px}
+@media(max-width:600px){main{padding:12px}th,td{padding:9px}h1{font-size:20px}}
+</style></head>
+<body><main>
+<header><div><h1>M-CORE <span class="muted">v0.980</span></h1><div class="muted">Hourly structure · 15m confirmation</div></div><div class="badge">PAPER ONLY · REAL ORDERS OFF</div></header>
+<nav id="nav"></nav><div id="status" class="notice muted">Connecting…</div>
+<section id="Overview"><div id="metrics" class="cards"></div><h2>Account rules</h2><div id="rules" class="card"></div><h2>Equity history (hourly)</h2><div id="equityChart" class="card"></div></section>
+<section id="Watchlist" hidden><div id="watch"></div></section>
+<section id="Signals" hidden><div id="signals"></div></section>
+<section id="Active" hidden><div id="active"></div></section>
+<section id="History" hidden><div class="toolbar"><select id="historyModel"><option>Main</option><option>Lab</option></select><button id="prev">Previous</button><button id="next">Next</button><span id="page" class="muted"></span></div><div id="history"></div></section>
+<section id="Lab" hidden><div id="lab"></div><p class="muted">Shared setup and price feed. Main enters at a directional OB crossing; Lab requires a confirmed 15m internal structure break. Independent paper balances.</p></section>
+</main><script>
+"use strict";
+const $=id=>document.getElementById(id);
+const tabs=["Overview","Watchlist","Signals","Active","History","Lab"];
+let tab="Overview",state=null,page=1,total=0,historySeq=0;
+function element(name,text,klass){const e=document.createElement(name);if(text!==undefined)e.textContent=String(text);if(klass)e.className=klass;return e}
+function show(next){tab=next;for(const t of tabs){$(t).hidden=t!==tab;document.querySelector('[data-tab="'+t+'"]').classList.toggle("active",t===tab)}render();if(tab==="History")loadHistory();if(tab==="Overview")loadEquity()}
+for(const t of tabs){const b=element("button",t,t===tab?"active":"");b.dataset.tab=t;b.onclick=()=>show(t);$("nav").append(b)}
+const num=(x,d=2)=>Number.isFinite(x)?x.toFixed(d):"—";
+const price=x=>Number.isFinite(x)?x.toLocaleString("en-US",{maximumSignificantDigits:9}):"—";
+const date=x=>x?new Date(x).toLocaleString():"—";
+const cls=x=>x>0?"good":x<0?"bad":"";
+function table(id,heads,rows){const wrap=element("div",undefined,"scroll"),t=element("table"),thead=element("thead"),tr=element("tr");for(const h of heads)tr.append(element("th",h));thead.append(tr);t.append(thead);const body=element("tbody");
+if(!rows.length){const tr=element("tr"),td=element("td","No records","muted");td.colSpan=heads.length;tr.append(td);body.append(tr)}
+for(const row of rows){const tr=element("tr");for(const item of row){const a=Array.isArray(item)?item:[item];tr.append(element("td",a[0],a[1]))}body.append(tr)}t.append(body);wrap.append(t);$(id).replaceChildren(wrap)}
+function cards(items){$("metrics").replaceChildren(...items.map(([label,val,k])=>{const el=element("div",undefined,"card");el.append(element("div",label,"muted"),element("strong",val,k));return el}))}
+function render(){if(!state)return;const s=state,m=s.accounts.Main;
+$("status").textContent=(s.connected?"Connected":"Offline")+" · "+s.ready+"/"+s.markets+" ready · "+s.fresh_books+" fresh books · "+(s.entry_enabled?"Entry enabled":"Entry disabled")+(s.error?" · "+s.error:"");
+$("status").className="notice "+(s.connected&&s.clock_ok&&!s.error?"good":"bad");
+if(tab==="Overview"){cards([["Equity",num(m.equity)+" USDT"],["Net PNL",num(m.pnl)+" USDT",cls(m.pnl)],["Active",m.active+" / 4"],["Closed",m.trades],["Win rate",m.win_rate===null?"—":num(m.win_rate,1)+"%"],["Reserved",num(m.reserved)+" USDT"]]);$("rules").textContent="50 Toobit USDT perpetuals · 5% equity margin · 5x · 1h BOS / 15m retest · 12h TTL · Risk admission "+num(s.risk_margin_fraction*100,1)+"% of margin · Emergency loss 25% of margin · 0.08% fee per side · Funding excluded."}
+if(tab==="Watchlist")table("watch",["Market","Price","Long","Short","Data","Quote"],s.watchlist.map(x=>[x.symbol,price(x.price),num(x.long,1),num(x.short,1),[x.ready?"Ready":"Blocked",x.ready?"good":"bad"],[x.stale?"STALE":"LIVE",x.stale?"bad":"good"]]));
+if(tab==="Signals")table("signals",["Market","Side","OB","Direction","OB score","Retest","MSS","Expires","Used"],s.signals.map(x=>[x.symbol,x.direction,price(x.low)+" – "+price(x.high),num(x.direction_score,1),num(x.score,1),date(x.retest),date(x.mss),date(x.expires),x.consumed.join(", ")||"—"]));
+if(tab==="Active")tradeTable("active",s.active);
+if(tab==="Lab")table("lab",["Metric","Main","Lab"],[["Equity",num(m.equity),num(s.accounts.Lab.equity)],["Net PNL",num(m.pnl),num(s.accounts.Lab.pnl)],["Active",m.active,s.accounts.Lab.active],["Closed",m.trades,s.accounts.Lab.trades],["Win rate",num(m.win_rate,1),num(s.accounts.Lab.win_rate,1)],["Profit factor",num(m.profit_factor),num(s.accounts.Lab.profit_factor)]]);
+}
+function tradeTable(id,rows){table(id,["Market","Model","Side","Entry","Mark","Stop","Targets","TPs","Margin","Risk","Net PNL","Status","Opened"],rows.map(x=>[x.symbol,x.model,x.direction,price(x.entry),[price(x.mark)+(x.stale?" · STALE":""),x.stale?"muted":""],price(x.stop),x.targets.map(price).join(" / "),x.tp+" / 3",num(x.margin),num(x.risk),[num(x.pnl),cls(x.pnl)],x.status,date(x.opened_at)]))}
+async function loadHistory(){const seq=++historySeq;try{const u="api/v0980/history?model="+encodeURIComponent($("historyModel").value)+"&page="+page;const r=await fetch(u,{cache:"no-store"});if(!r.ok)throw Error(r.status);const data=await r.json();if(seq!==historySeq)return;total=data.total;tradeTable("history",data.rows);$("page").textContent=page+" / "+Math.max(1,Math.ceil(total/50))+" · "+total+" closed";$("prev").disabled=page===1;$("next").disabled=page*50>=total}catch(e){$("page").textContent="History unavailable"}}
+$("historyModel").onchange=()=>{page=1;loadHistory()};$("prev").onclick=()=>{if(page>1){page--;loadHistory()}};$("next").onclick=()=>{if(page*50<total){page++;loadHistory()}};
+async function loadEquity(){try{const r=await fetch("api/v0980/snapshots?model=Main",{cache:"no-store"});const data=await r.json();if(!Array.isArray(data)||data.length<2){$("equityChart").textContent="Waiting for hourly snapshots";return}const rows=data.slice(-168),lo=Math.min(...rows.map(x=>x.equity)),hi=Math.max(...rows.map(x=>x.equity)),range=Math.max(hi-lo,0.01);const svg=document.createElementNS("http://www.w3.org/2000/svg","svg");svg.setAttribute("viewBox","0 0 640 120");svg.setAttribute("width","100%");svg.style.maxHeight="170px";const line=document.createElementNS(svg.namespaceURI,"polyline");line.setAttribute("points",rows.map((x,i)=>(10+i*620/(rows.length-1))+","+(110-100*(x.equity-lo)/range)).join(" "));line.setAttribute("fill","none");line.setAttribute("stroke","#4ad19b");line.setAttribute("stroke-width","2");svg.append(line);$("equityChart").replaceChildren(element("div",num(rows[0].equity)+" → "+num(rows[rows.length-1].equity)+" USDT","muted"),svg)}catch(e){$("equityChart").textContent="Equity history unavailable"}}
+const es=new EventSource("api/v0980/stream");
+es.onmessage=e=>{try{state=JSON.parse(e.data);render()}catch(err){$("status").textContent="Invalid state frame"}};
+es.onerror=()=>{$("status").textContent="Dashboard disconnected · last values retained";$("status").className="notice bad"};
+loadEquity();setInterval(()=>{if(tab==="Overview")loadEquity();if(tab==="History")loadHistory()},30000);
+</script></body></html>
