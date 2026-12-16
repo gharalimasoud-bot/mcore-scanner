@@ -79,7 +79,44 @@ function start() {
     for(const s of rsiSeries)rsiChart.removeSeries(s);rsiSeries=[];
   }
   let rsiSeries=[];
-  const tfColor={"1h":"#eab308","4h":"#38bdf8","1d":"#e879f9"};
+  const ON="#38bdf8", OFF="#f1f5f9";
+  let signalEvidence=null, signalEvidencePending=false, titlePrice=null, titleFresh=false;
+  const signalParts=()=>{const s=signalEvidence?.scores;return (state?.direction==="LONG"?s?.long_breakdown:s?.short_breakdown)||{}};
+  const part=(k)=>{const p=signalParts();return (p.breakdown||p)[k]};
+  const earned=k=>Number(part(k)?.earned_points)>0;
+  const aligned=(key)=>{const p=part("multi_timeframe");return Number(p?.earned_points)>0&&p.components?.[key]?.status==="VALID"&&p.components[key].direction===(state?.direction==="LONG"?"BULLISH":"BEARISH")};
+  const intervalEarned=(k,tf)=>{const p=part(k),a=p?.interval_breakdown?.[tf];return Number(p?.earned_points)>0&&a?.status!=="MISSING"&&Number(a?.[state?.direction==="LONG"?"long_strength":"short_strength"])>0};
+  const tint=on=>on?ON:OFF;
+  const groups={sma:()=>["1h","4h","1d"].some(tf=>aligned("sma_"+tf)),structure:()=>["1h","4h"].some(tf=>aligned("structure_"+tf)),liquidity:()=>earned("liquidity"),daily:()=>earned("daily_levels"),profile:()=>earned("volume_profile"),premium:()=>false,rsi:()=>earned("rsi_divergence"),elliott:()=>earned("elliott_wave")};
+  function paintLights(){
+    for(const input of controls.querySelectorAll("input[type=checkbox]")){
+      const label=input.closest("label"), active=!!groups[input.value]?.();
+      label.classList.toggle("score-lit",active);label.classList.toggle("score-unlit",!active);
+      label.title=signalEvidence?.scores?(active?"Earned Direction points at signal":"No Direction points at signal"):"Signal evidence unavailable";
+    }
+    const list=element("indicator-lights");
+    list.replaceChildren();
+    for(const [name,on] of [["SMA 1H",aligned("sma_1h")],["SMA 4H",aligned("sma_4h")],["SMA 1D",aligned("sma_1d")],["Structure 1H",aligned("structure_1h")],["Structure 4H",aligned("structure_4h")],["RSI 1H",intervalEarned("rsi_divergence","1h")],["RSI 4H",intervalEarned("rsi_divergence","4h")],["Liquidity",earned("liquidity")],["FRVP",earned("volume_profile")],["Daily levels",earned("daily_levels")],["Elliott 1H",intervalEarned("elliott_wave","1h")],["Elliott 4H",intervalEarned("elliott_wave","4h")],["Premium / Discount",false]]){
+      const el=document.createElement("span");el.className=on?"score-lit":"score-unlit";el.textContent=name;list.append(el);
+    }
+    element("indicator-light-note").textContent=signalEvidence?.scores?"Blue = points earned at signal · White = no points · "+state.direction:"Signal score evidence unavailable";
+  }
+  async function loadSignalEvidence(){
+    if(signalEvidence||signalEvidencePending||!state)return;
+    signalEvidencePending=true;
+    try{
+      const response=await fetch("/api/chart/"+kind+"/"+encodeURIComponent(id)+"/indicators?snapshot=signal",{cache:"no-store"});
+      if(!response.ok)throw Error("Signal evidence unavailable");
+      const data=await response.json();
+      if(data.scores)signalEvidence=data;
+      paintLights();renderOverlays();
+    }catch{paintLights()}finally{signalEvidencePending=false;}
+  }
+  function updateTitle(){
+    if(!state)return;
+    const symbol=String(state.symbol||"").replace(/-SWAP-USDT$/i,"");
+    document.title=symbol+" · "+(known(titlePrice)?decimal(titlePrice):"—")+(titleFresh?"":" · STALE");
+  }
   function line(points,color,title,step=false){
     if(points.length<2)return;
     const series=chart.addSeries(library.LineSeries,{color,lineWidth:1,title,priceLineVisible:false,lastValueVisible:false,lineType:step?1:0,crosshairMarkerVisible:false});
@@ -95,6 +132,7 @@ function start() {
   }
   function renderOverlays(){
     clearOverlays();
+    paintLights();
     rsiPlot.hidden=!enabled("rsi");
     if(!overlays){markers.setMarkers(baseMarkers);redraw();return;}
     const o=overlays, mapTime=t=>time(t*1000);
@@ -108,34 +146,34 @@ function start() {
         while(j<pts.length&&pts[j].time<=t){last=pts[j++].value}
         if(last!==null)data.push({time:t,value:last});
       }
-      line(data,tfColor[tf],"SMA50 "+tf,true);
+      line(data,tint(aligned("sma_"+tf)),"SMA50 "+tf,true);
     }
-    if(enabled("daily")&&o.daily){for(const k of ["pdh","pdl","pdm"])level(o.daily[k],k.toUpperCase(),"#a9c5e8")}
+    if(enabled("daily")&&o.daily){for(const k of ["pdh","pdl","pdm"])level(o.daily[k],k.toUpperCase(),tint(earned("daily_levels")))}
     if(enabled("premium")&&o.premium){
       const p=o.premium,from=mapTime(p.from),to=mapTime(o.as_of/1000);
-      overlayZones.push({from,to,upper:p.range_high,lower:p.equilibrium,color:"#f1657924"},{from,to,upper:p.equilibrium,lower:p.range_low,color:"#25be9124"});
-      level(p.range_high,"Premium high","#f16579");level(p.equilibrium,"EQ 50%","#b7c8de");level(p.range_low,"Discount low","#25be91");
+      overlayZones.push({from,to,upper:p.range_high,lower:p.equilibrium,color:"#f1f5f910"},{from,to,upper:p.equilibrium,lower:p.range_low,color:"#f1f5f910"});
+      level(p.range_high,"Premium high",OFF);level(p.equilibrium,"EQ 50%",OFF);level(p.range_low,"Discount low",OFF);
     }
-    if(enabled("profile")&&o.profile){const p=o.profile;level(p.poc.price,"POC 1H","#fbbf24");level(p.vah,"VAH","#38bdf8");level(p.val,"VAL","#38bdf8");overlayProfile=p;}
+    if(enabled("profile")&&o.profile){const p=o.profile;level(p.poc.price,"POC 1H",tint(earned("volume_profile")));level(p.vah,"VAH",tint(earned("volume_profile")));level(p.val,"VAL",tint(earned("volume_profile")));overlayProfile=p;}
     if(enabled("liquidity")&&o.liquidity){
-      for(const l of [...o.liquidity.levels].sort((a,b)=>Math.abs(a.price-entry)-Math.abs(b.price-entry)).slice(0,12))level(l.price,(l.touches>1?(l.side==="BUY_SIDE"?"EQH":"EQL"):(l.side==="BUY_SIDE"?"BSL":"SSL"))+" 1H","#b795ee");
-      for(const s of o.liquidity.sweeps)mark(s.time,s.type==="BUY_SIDE_SWEEP"?"BSL sweep":"SSL sweep",s.direction==="BULLISH"?colors.reward:colors.risk);
+      for(const l of [...o.liquidity.levels].sort((a,b)=>Math.abs(a.price-entry)-Math.abs(b.price-entry)).slice(0,12))level(l.price,(l.touches>1?(l.side==="BUY_SIDE"?"EQH":"EQL"):(l.side==="BUY_SIDE"?"BSL":"SSL"))+" 1H",tint(earned("liquidity")));
+      for(const s of o.liquidity.sweeps)mark(s.time,s.type==="BUY_SIDE_SWEEP"?"BSL sweep":"SSL sweep",tint(earned("liquidity")&&s.direction===(state.direction==="LONG"?"BULLISH":"BEARISH")));
     }
     if(enabled("structure"))for(const [tf,s] of Object.entries(o.structure)){
       if(durations[tf]<durations[interval])continue;
-      for(const e of s.events){const c=e.direction==="BULLISH"?colors.reward:colors.risk;line(sortedPoints([{time:e.from,value:e.price},{time:e.to,value:e.price}]),c,e.type);mark(e.to,e.type+" "+tf,c)}
+      for(const e of s.events){const c=tint(aligned("structure_"+tf)&&e.direction===(state.direction==="LONG"?"BULLISH":"BEARISH"));line(sortedPoints([{time:e.from,value:e.price},{time:e.to,value:e.price}]),c,e.type);mark(e.to,e.type+" "+tf,c)}
     }
     if(enabled("elliott"))for(const [tf,e] of Object.entries(o.elliott)){
       if(durations[tf]<durations[interval])continue;
-      line(sortedPoints(e.points),tfColor[tf],"Elliott "+tf);
-      for(const p of e.points)mark(p.time,"W"+p.label+" "+tf,tfColor[tf]);
+      line(sortedPoints(e.points),tint(intervalEarned("elliott_wave",tf)),"Elliott "+tf);
+      for(const p of e.points)mark(p.time,"W"+p.label+" "+tf,tint(intervalEarned("elliott_wave",tf)));
     }
     if(enabled("rsi")){
       for(const [tf,r] of Object.entries(o.rsi)){
         if(durations[tf]<durations[interval])continue;
-        const s=rsiChart.addSeries(library.LineSeries,{color:tfColor[tf],lineWidth:1,title:"RSI14 "+tf,priceLineVisible:false,autoscaleInfoProvider:()=>({priceRange:{minValue:0,maxValue:100}})});
+        const s=rsiChart.addSeries(library.LineSeries,{color:tint(intervalEarned("rsi_divergence",tf)),lineWidth:1,title:"RSI14 "+tf,priceLineVisible:false,autoscaleInfoProvider:()=>({priceRange:{minValue:0,maxValue:100}})});
         s.setData(sortedPoints(r.points));rsiSeries.push(s);
-        for(const d of r.divergences){line(sortedPoints(d.points),d.side==="bullish"?colors.reward:colors.risk,"RSI "+d.kind+" "+tf);mark(d.confirmed,"RSI "+d.side+" "+tf,d.side==="bullish"?colors.reward:colors.risk)}
+        for(const d of r.divergences){line(sortedPoints(d.points),tint(intervalEarned("rsi_divergence",tf)&&d.side===(state.direction==="LONG"?"bullish":"bearish")),"RSI "+d.kind+" "+tf);mark(d.confirmed,"RSI "+d.side+" "+tf,tint(intervalEarned("rsi_divergence",tf)&&d.side===(state.direction==="LONG"?"bullish":"bearish")))}
       }
       if(rsiSeries.length)for(const v of [30,45,50,55,70])rsiSeries[0].createPriceLine({price:v,color:"#64748b",lineWidth:1,lineStyle:2,axisLabelVisible:true,title:String(v)});
       const range=chart.timeScale().getVisibleRange();if(range)try{rsiChart.timeScale().setVisibleRange(range)}catch{}
@@ -154,6 +192,7 @@ function start() {
       if(!response.ok)throw Error("Indicator request "+response.status);
       const data=await response.json();if(request!==overlayRequest)return;
       overlays=data;overlayKey=data.missing.length?null:key;
+      if(snapshot.value==="signal"&&data.scores)signalEvidence=data;else loadSignalEvidence();
       const s=data.scores;
       const summary=(s?"LONG "+s.long+" / SHORT "+s.short+" · Coverage "+s.coverage+"%":"Score unavailable")+" · "+date(data.as_of)+" UTC · Closed candles only"+(data.missing.length?" · Missing: "+data.missing.join(", "):"");
       element("indicator-summary").textContent=summary;
@@ -168,7 +207,7 @@ function start() {
     status.textContent = !live ? 'Waiting for current Toobit candle…' : feedFresh ? 'LIVE · Toobit last price' : 'STALE · last candle retained';
   }
   function closeFeed(){
-    stream?.close(); stream=null; streamSymbol=null; feedFresh=false; lastTick=null;
+    stream?.close(); stream=null; streamSymbol=null; feedFresh=false; lastTick=null; titleFresh=false;updateTitle();
     cancelAnimationFrame(liveFrame); liveFrame=0;
   }
   function drawTick(){
@@ -179,7 +218,7 @@ function start() {
     candles.update(live); redraw(); showFeed();
   }
   function connectFeed(){
-    if(!state?.active || document.hidden){closeFeed();return;}
+    if(!state || document.hidden){closeFeed();return;}
     if(stream && streamSymbol===state.symbol)return;
     closeFeed(); streamSymbol=state.symbol;
     const source=new EventSource('/api/market/prices/stream?symbols='+encodeURIComponent(streamSymbol));
@@ -188,19 +227,19 @@ function start() {
       if(stream!==source)return;
       try{
         const frame=JSON.parse(e.data), quote=frame.quotes?.[streamSymbol];
-        if(!frame.connected || quote===null){feedFresh=false;showFeed();return;}
+        if(!frame.connected || quote===null){feedFresh=false;titleFresh=false;updateTitle();showFeed();return;}
         if(!Array.isArray(quote))return;
         const [price,venue,received]=quote, stamp=venue??received;
         if(!known(price)||price<=0||!known(stamp)||!known(frame.sent_ms)||stamp>frame.sent_ms||frame.sent_ms-stamp>10000)return;
         if(lastTick && stamp<lastTick.stamp)return;
         const same=lastTick && time(lastTick.stamp)===time(stamp);
         lastTick={price,stamp,received,high:same?Math.max(lastTick.high,price):price,low:same?Math.min(lastTick.low,price):price};
-        feedFresh=true;
+        feedFresh=true;titlePrice=price;titleFresh=true;updateTitle();
         if(!liveFrame)liveFrame=requestAnimationFrame(drawTick);
         showFeed();
-      }catch{feedFresh=false;showFeed();}
+      }catch{feedFresh=false;titleFresh=false;updateTitle();showFeed();}
     };
-    source.onerror=()=>{if(stream===source){feedFresh=false;showFeed();}};
+    source.onerror=()=>{if(stream===source){feedFresh=false;titleFresh=false;updateTitle();showFeed();}};
   }
 
   function redraw() {
@@ -224,7 +263,7 @@ function start() {
           ctx.fillRect(x1, Math.min(y1,y2), Math.max(2,x2-x1), Math.abs(y2-y1));
         }
       }
-      if(overlayProfile){const max=Math.max(...overlayProfile.bins.map(b=>b.volume));if(max>0)for(const b of overlayProfile.bins){const y1=candles.priceToCoordinate(b.high),y2=candles.priceToCoordinate(b.low);if(!known(y1)||!known(y2))continue;const w=width*.18*b.volume/max;ctx.fillStyle=b.index>=overlayProfile.value_area_indices[0]&&b.index<=overlayProfile.value_area_indices[1]?"#38bdf850":"#64748b40";ctx.fillRect(width-w,Math.min(y1,y2),w,Math.max(1,Math.abs(y2-y1)))}}
+      if(overlayProfile){const max=Math.max(...overlayProfile.bins.map(b=>b.volume));if(max>0)for(const b of overlayProfile.bins){const y1=candles.priceToCoordinate(b.high),y2=candles.priceToCoordinate(b.low);if(!known(y1)||!known(y2))continue;const w=width*.18*b.volume/max;ctx.fillStyle=b.index>=overlayProfile.value_area_indices[0]&&b.index<=overlayProfile.value_area_indices[1]?(earned("volume_profile")?"#38bdf850":"#f1f5f930"):"#f1f5f918";ctx.fillRect(width-w,Math.min(y1,y2),w,Math.max(1,Math.abs(y2-y1)))}}
     });
   }
 
@@ -250,6 +289,8 @@ function start() {
     const price = format.formatter;
     candles.applyOptions({priceFormat:format});
     element("title").textContent = state.symbol + " · " + state.direction;
+    if(titlePrice===null)titlePrice=live?.close??[...bars.values()].at(-1)?.close??null;
+    updateTitle();
     element("context").textContent = "Toobit · " + interval + " · " + (state.status==="WAITING_1M_RETEST"?(state.retest_confirmed_at_ms?"15m confirmed · Awaiting live entry":"Awaiting 15m close inside OB"):state.status) +
       (state.active ? "" : " · Frozen");
     for (const name of ["metrics","levels","fills"]) element(name).replaceChildren();

@@ -20,9 +20,10 @@
     #metrics span,li{padding:7px 10px;background:#1a2534;border-radius:4px}
     ul{list-style:none;padding:0;display:grid;gap:4px}
     section{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,360px),1fr));gap:16px}
+      #indicator-controls .score-lit,#indicator-lights .score-lit{color:#38bdf8;text-shadow:0 0 7px #38bdf888;font-weight:600} #indicator-controls .score-unlit,#indicator-lights .score-unlit{color:#f1f5f9} #indicator-lights{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0;font-size:11px} #indicator-lights span{border:1px solid currentColor;padding:3px 7px;border-radius:4px} #indicator-light-note{font-size:11px;color:#a7b6cc}
   </style>
   <script defer src="/chart/lightweight-charts-5.2.0.js"></script>
-  <script defer src="/chart/chart.js"></script>
+  <script defer src="/chart/chart.js?v=score-lights-1"></script>
 </head>
 <body>
   <main>
@@ -43,7 +44,7 @@
       <label><input type="checkbox" value="premium" checked> Premium / Discount</label>
       <label><input type="checkbox" value="rsi" checked> RSI / Divergence</label>
       <label><input type="checkbox" value="elliott"> Elliott Wave</label>
-    </div><div id="indicator-summary" role="status"></div>
+    </div><div id="indicator-summary" role="status"></div><div id="indicator-lights"></div><div id="indicator-light-note"></div>
     <p id="status" role="status">Loading Toobit data…</p>
     <div id="plot"><canvas id="shade" aria-hidden="true"></canvas></div>
     <div id="rsi-plot"></div>
