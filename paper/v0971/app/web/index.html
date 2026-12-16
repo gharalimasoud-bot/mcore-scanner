@@ -446,7 +446,6 @@ function updateUtcClock(){
 }
 async function loadOverview(){
  const [d,setupData,activeData,closedData]=await Promise.all([api("/api/v093/overview"),api("/api/v093/setups"),api("/api/v093/trades/active"),api("/api/v093/trades/history")]);
- const recovery=d.recovery||{};
  const btc=d.btc_sma_snapshot||{},limits=d.slot_limits||{LONG:5,SHORT:5};
  const waitingRows=(setupData.setups||[]).filter(x=>["WAITING_5M_CONFIRMATION","WAITING_1M_RETEST"].includes(x.status));
  const waitingLong=waitingRows.filter(x=>x.direction==="LONG").length,waitingShort=waitingRows.filter(x=>x.direction==="SHORT").length;
@@ -475,17 +474,6 @@ async function loadOverview(){
     <div class="overview-metric"><div class="label">Waiting Setups</div><div class="value">${n(waitingRows.length)}</div><div class="winloss-meta"><span class="positive">Long ${n(waitingLong)}</span><span class="negative">Short ${n(waitingShort)}</span></div><div class="position-bar" role="img" aria-label="${waitingLong} long and ${waitingShort} short waiting setups"><i class="long-fill" style="width:${waitingRows.length?waitingLong/waitingRows.length*100:0}%"></i><i class="short-fill" style="width:${waitingRows.length?waitingShort/waitingRows.length*100:0}%"></i></div></div>
     <div class="overview-metric"><div class="label">Active Positions</div><div class="value">${n(d.active_positions)}</div><div class="position-sides"><span class="positive">Long ${n(longCount)}</span><span class="negative">Short ${n(shortCount)}</span></div><div class="position-bar" role="img" aria-label="${longCount} long and ${shortCount} short active positions"><i class="long-fill" style="width:${longPct}%"></i><i class="short-fill" style="width:${shortPct}%"></i></div></div>
     <div class="overview-metric"><div class="label">Capacity / Slot Used</div><div class="value">${n(d.active_trades)} / ${n(totalSlots)}</div><div class="slot-lines"><span class="negative">Short (${n(d.active_short_slots)} / ${n(limits.SHORT)})</span><span class="positive">Long (${n(d.active_long_slots)} / ${n(limits.LONG)})</span>${d.capacity_status?`<span>Remaining L/S: ${n(d.capacity_status.remaining.long)} / ${n(d.capacity_status.remaining.short)}</span><span>Excess L/S: ${n(d.capacity_status.excess.long)} / ${n(d.capacity_status.excess.short)}</span>`:""}</div></div>
-   </div>
-  </section>
-  <section class="overview-group">
-   <h2 class="overview-group-title">Recovery Performance</h2>
-   <div class="overview-secondary-row">
-    ${metric("Recovery Trades",n(recovery.total_trades||0))}
-    ${metric("Successful Exits",n(recovery.successful_exits||0))}
-    ${metric("Hard-Loss Exits",n(recovery.hard_loss_exits||0))}
-    ${metric("Win Rate",Number(recovery.win_rate_percent||0).toFixed(2)+"%")}
-    ${metric("Net P&L",usd(recovery.realized_net_pnl_usd||0))}
-    ${metric("Trading Fees",usd(recovery.fees_usd||0))}
    </div>
   </section>`;
  const upnl=Number(d.unrealized_pnl_usd||0),rpnl=Number(d.realized_pnl_usd||0);
