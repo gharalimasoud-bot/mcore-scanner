@@ -13,7 +13,8 @@ from fastapi import HTTPException, Query
 from fastapi.responses import FileResponse
 
 from app.core import database
-from app.strategy.ob_hybrid import TIMEFRAME_MS
+from app.market.candles import INTERVAL_MS as TIMEFRAME_MS
+from app.strategy.native_mode import NATIVE
 from app.signals.evaluation_repository import SIGNAL_TTL_MS
 
 workers = CapacityLimiter(2)
@@ -110,7 +111,7 @@ def live_candle(symbol, interval, bucket, minute_rows):
     live = get_live_candle(symbol, interval)
     if live and live["timestamp"] == bucket:
         return live
-    if interval == "1m":
+    if NATIVE or interval == "1m":
         return None
 
     # Toobit streams 1m and 5m. Build only the current higher-timeframe
@@ -162,7 +163,7 @@ def read_chart(kind, key, after, version, live_version, interval, before):
         live = None
         if state["active"] and before is None and not (after is not None and more) and bucket >= start:
             minutes = []
-            if interval != "1m":
+            if not NATIVE and interval != "1m":
                 minutes = [dict(row) for row in db.execute(
                     """SELECT timestamp, open, high, low, close FROM candles
                        WHERE symbol=? AND interval='1m' AND timestamp BETWEEN ? AND ?
@@ -187,7 +188,7 @@ async def chart_data(kind: Literal["setup", "trade"], key: str,
                      after: int | None = Query(None, ge=0),
                      version: str | None = Query(None, max_length=24),
                      live_version: str | None = Query(None, max_length=24),
-                     interval: Literal["1m", "5m", "15m", "1h"] = "1m",
+                     interval: Literal["1m", "5m", "15m", "1h", "4h", "1d"] = "1h" if NATIVE else "1m",
                      before: int | None = Query(None, ge=0)):
     if before is not None and after is not None:
         raise HTTPException(422, "Choose one candle cursor")

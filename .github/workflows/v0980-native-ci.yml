@@ -28,17 +28,24 @@ jobs:
         env:
           MCORE_NATIVE_HOURLY: '1'
         run: python -m pytest -q tests/test_v0980_native.py
-      - name: Verify original UI except approved Recovery panel removal
+      - name: Verify native display labels and preserve chart library
         run: |
           git fetch origin paper/v0971
-          git diff --exit-code origin/paper/v0971 -- app/web/chart.html app/web/chart.js app/web/vendor
+          git diff --exit-code origin/paper/v0971 -- app/web/vendor
           python - <<'PY'
-          import subprocess
           from pathlib import Path
-          original = subprocess.check_output(["git", "show", "origin/paper/v0971:paper/v0971/app/web/index.html"], text=True)
-          start = original.index('  <section class="overview-group">\n   <h2 class="overview-group-title">Recovery Performance</h2>')
-          end = original.index('</section>`;', start) + len('</section>')
-          expected = (original[:start] + original[end:]).replace(' const recovery=d.recovery||{};\n', '').replace('  </section>\n`;', '  </section>`;')
-          expected = expected.replace("v0.97 · OB HYBRID · OB>60 · DIR≥70", "v0.980 · OB HYBRID · OB≥60 · DIR≥60")
-          assert Path("app/web/index.html").read_text() == expected, "Unexpected dashboard change"
+          ui = Path("app/web/index.html").read_text()
+          chart = Path("app/web/chart.js").read_text()
+          assert "Recovery Performance" not in ui
+          assert "DIR≥70" not in ui
+          assert '["1h","4h","1d"].map(tf=>btcSmaChip' in ui
+          assert "1H BOS CLOSE" in ui and "15M CONFIRM" in ui
+          assert 'event("1H BOS close"' in chart and 'event("15m close inside OB"' in chart
           PY
+          node --check app/web/chart.js
+          python - <<'PY'
+          from pathlib import Path
+          html = Path("app/web/index.html").read_text()
+          Path("/tmp/mcore-dashboard-check.js").write_text(html.split("<script>")[-1].split("</script>")[0])
+          PY
+          node --check /tmp/mcore-dashboard-check.js

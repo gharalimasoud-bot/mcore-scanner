@@ -10,7 +10,7 @@ const known = value => typeof value === "number" && Number.isFinite(value);
 const decimal = value => new Intl.NumberFormat("en-US", {
   useGrouping:false, maximumFractionDigits:20,
 }).format(value);
-const durations = {"1m":60,"5m":300,"15m":900,"1h":3600};
+const durations = {"15m":900,"1h":3600,"4h":14400,"1d":86400};
 function priceFormat(tick, entry) {
   const size = Number(tick);
   const knownTick = Number.isFinite(size) && size > 0;
@@ -111,7 +111,7 @@ function start() {
     const price = format.formatter;
     candles.applyOptions({priceFormat:format});
     element("title").textContent = state.symbol + " · " + state.direction;
-    element("context").textContent = "Toobit · " + interval + " · " + state.status +
+    element("context").textContent = "Toobit · " + interval + " · " + (state.status==="WAITING_1M_RETEST"?(state.retest_confirmed_at_ms?"15m confirmed · Awaiting live entry":"Awaiting 15m close inside OB"):state.status) +
       (state.active ? "" : " · Frozen");
     for (const name of ["metrics","levels","fills"]) element(name).replaceChildren();
     for (const line of lines) candles.removePriceLine(line);
@@ -156,9 +156,9 @@ function start() {
       if (!known(ms)) return;
       tape.push({label, ms, markerMs, value, qty, color});
     }
-    event("5m confirmation",state.five_min_confirmed_at_ms,state.five_min_confirmed_at_ms-1,
+    event("1H BOS close",state.five_min_confirmed_at_ms,state.five_min_confirmed_at_ms-1,
       null,null,colors.ob);
-    event("1m retest",state.retest_confirmed_at_ms,state.retest_confirmed_at_ms-1,null,null,colors.ob);
+    event("15m close inside OB",state.retest_confirmed_at_ms,state.retest_confirmed_at_ms-1,null,null,colors.ob);
     for (const fill of state.executions || []) {
       event(fill.side === "ENTRY" ? "Entry fill" : fill.execution_key, fill.timestamp_ms,
         fill.timestamp_ms, fill.price, fill.quantity, fill.side === "ENTRY" ? colors.entry : colors.reward);
@@ -326,8 +326,7 @@ function start() {
       if (controller.signal.aborted) return;
       apply(data,!state);
       finished = !state.active && !data.more_after;
-      status.textContent = bars.size || live ? "" : interval === "1m" && !known(state.created_at_ms)
-        ? "Signal announcement time is unavailable." : "No recorded candles in this window.";
+      status.textContent = bars.size || live ? (state.active && !live ? "Closed candles · current candle not streamed" : "") : "No recorded candles in this window.";
     } catch (error) {
       if (!controller.signal.aborted) status.textContent = error.message;
     } finally {
