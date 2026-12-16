@@ -36,18 +36,18 @@
     </header>
     <div id="indicator-controls"><b>Direction indicators</b>
       <label>Evidence <select id="indicator-snapshot"><option value="signal">At signal</option><option value="latest">Latest closed 1H</option></select></label>
-      <label><input type="checkbox" value="sma" checked> SMA50</label>
-      <label><input type="checkbox" value="structure" checked> BOS / CHoCH</label>
+      <label><input type="checkbox" value="sma"> SMA50</label>
+      <label><input type="checkbox" value="structure"> BOS / CHoCH</label>
       <label><input type="checkbox" value="liquidity"> Liquidity</label>
-      <label><input type="checkbox" value="daily" checked> PDH / PDL / PDM</label>
+      <label><input type="checkbox" value="daily"> PDH / PDL / PDM</label>
       <label><input type="checkbox" value="profile"> Volume profile</label>
-      <label><input type="checkbox" value="premium" checked> Premium / Discount</label>
-      <label><input type="checkbox" value="rsi" checked> RSI / Divergence</label>
+      <label><input type="checkbox" value="premium"> Premium / Discount</label>
+      <label><input type="checkbox" value="rsi"> RSI / Divergence</label>
       <label><input type="checkbox" value="elliott"> Elliott Wave</label>
     </div><div id="indicator-summary" role="status"></div><div id="indicator-lights"></div><div id="indicator-light-note"></div>
     <p id="status" role="status">Loading Toobit data…</p>
     <div id="plot"><canvas id="shade" aria-hidden="true"></canvas></div>
-    <div id="rsi-plot"></div>
+    <div id="rsi-plot" hidden></div>
     <div id="metrics"></div>
     <section>
       <div><h2>Position levels</h2><ul id="levels"></ul></div>
