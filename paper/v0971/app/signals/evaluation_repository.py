@@ -9,9 +9,10 @@ import time
 from app.core.database import get_db
 from app.market.candles import INTERVAL_MS
 from app.signals.market_analyzer import analyze_symbol
+from app.strategy.native_mode import SOURCE_TF, TTL_MS
 
-SIGNAL_TTL_MS = 4 * 60 * 60 * 1000
-SOURCE_INTERVAL_MS = INTERVAL_MS["15m"]
+SIGNAL_TTL_MS = TTL_MS
+SOURCE_INTERVAL_MS = INTERVAL_MS[SOURCE_TF]
 MAX_EVALUATIONS = 8192
 _cache = OrderedDict()
 _lock = Lock()
@@ -30,10 +31,10 @@ def get_due_evaluation_symbols(symbols, attempted=None, server_time=None):
         rows = db.execute(f"""
             SELECT symbol, MAX(timestamp) AS source_timestamp
             FROM candles
-            WHERE interval='15m' AND timestamp BETWEEN ? AND ?
+            WHERE interval=? AND timestamp BETWEEN ? AND ?
               AND symbol IN ({placeholders})
             GROUP BY symbol ORDER BY source_timestamp, symbol
-        """, (server_time - SIGNAL_TTL_MS - SOURCE_INTERVAL_MS + 1,
+        """, (SOURCE_TF, server_time - SIGNAL_TTL_MS - SOURCE_INTERVAL_MS + 1,
               latest_closed, *symbols)).fetchall()
 
     return [(row["symbol"], row["source_timestamp"]) for row in rows

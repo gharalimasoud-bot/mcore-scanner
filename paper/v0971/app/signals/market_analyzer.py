@@ -8,9 +8,11 @@ from app.strategy.premium_discount import analyze_premium_discount
 from app.strategy.elliott_wave import analyze_elliott_waves
 from app.strategy.btc_bias import analyze_btc_bias
 from app.signals.evaluator import evaluate_market
+from app.strategy.native_mode import NATIVE, REQUIRED_TFS, REFERENCE_TF, RSI_TFS, ELLIOTT_TFS
+from app.market.candles import INTERVAL_MS
 
 
-REQUIRED_INTERVALS = ("5m", "15m", "1h", "4h", "1d")
+REQUIRED_INTERVALS = REQUIRED_TFS
 MIN_ANALYSIS_CANDLES = 50
 
 
@@ -25,41 +27,58 @@ def analyze_symbol(symbol, server_time, config=None):
         for interval in REQUIRED_INTERVALS
     }
 
+    if NATIVE:
+        # A latest contiguous suffix only. Missing evidence cannot be scored
+        # as if the most recent candle were fresh.
+        for tf, series in candles.items():
+            duration = INTERVAL_MS[tf]
+            expected = server_time // duration * duration - duration
+            tail = []
+            for candle in reversed(series):
+                if candle.timestamp != expected:
+                    break
+                tail.append(candle)
+                expected -= duration
+            candles[tf] = list(reversed(tail))
+        if any(len(series) < MIN_ANALYSIS_CANDLES for series in candles.values()):
+            return {"symbol": symbol, "status": "INSUFFICIENT_DATA",
+                    "reason": "Missing latest contiguous native timeframe history"}
+
     counts = {
         key: len(value)
         for key, value in candles.items()
     }
 
     # A recent 15m close is needed as the common price reference.
-    if not candles["15m"]:
+    if not candles[REFERENCE_TF]:
         return {
             "symbol": symbol,
             "status": "INSUFFICIENT_DATA",
-            "reason": "No closed 15m candle available",
+            "reason": "No closed reference candle available",
             "candle_counts": counts,
         }
 
-    closes = [c.close for c in candles["15m"]]
-    highs = [c.high for c in candles["15m"]]
-    lows = [c.low for c in candles["15m"]]
+    closes = [c.close for c in candles[REFERENCE_TF]]
+    highs = [c.high for c in candles[REFERENCE_TF]]
+    lows = [c.low for c in candles[REFERENCE_TF]]
     current_close = closes[-1]
 
     # MTF handles each of its five components independently.
     multi_timeframe = analyze_multi_timeframe(candles)
 
     liquidity = None
-    if len(candles["15m"]) >= MIN_ANALYSIS_CANDLES:
+    if len(candles[REFERENCE_TF]) >= MIN_ANALYSIS_CANDLES:
         liquidity = analyze_liquidity(highs, lows, closes)
 
     indicators = {
         interval: calculate_indicators(candles[interval])
-        for interval in ("5m", "15m")
+        for interval in RSI_TFS
         if len(candles[interval]) >= MIN_ANALYSIS_CANDLES
     }
 
     frvp = (
-        calculate_frvp(candles["15m"])
-        if len(candles["15m"]) >= MIN_ANALYSIS_CANDLES
+        calculate_frvp(candles[REFERENCE_TF])
+        if len(candles[REFERENCE_TF]) >= MIN_ANALYSIS_CANDLES
         else None
     )
 
@@ -72,13 +91,13 @@ def analyze_symbol(symbol, server_time, config=None):
 
     premium_discount = (
         analyze_premium_discount(highs, lows, closes)
-        if len(candles["15m"]) >= MIN_ANALYSIS_CANDLES
+        if len(candles[REFERENCE_TF]) >= MIN_ANALYSIS_CANDLES
         else None
     )
 
     elliott = {
         interval: analyze_elliott_waves(candles[interval], interval)
-        for interval in ("15m", "1h")
+        for interval in ELLIOTT_TFS
         if len(candles[interval]) >= MIN_ANALYSIS_CANDLES
     }
 
@@ -99,22 +118,22 @@ def analyze_symbol(symbol, server_time, config=None):
     )
 
     timestamps = {
-        "multi_timeframe": candles["15m"][-1].timestamp,
+        "multi_timeframe": candles[REFERENCE_TF][-1].timestamp,
         "liquidity": (
-            candles["15m"][-1].timestamp if liquidity is not None else None
+            candles[REFERENCE_TF][-1].timestamp if liquidity is not None else None
         ),
         "indicators": {
             interval: candles[interval][-1].timestamp
             for interval in indicators
         },
         "frvp": (
-            candles["15m"][-1].timestamp if frvp is not None else None
+            candles[REFERENCE_TF][-1].timestamp if frvp is not None else None
         ),
         "daily_levels": (
             candles["1d"][-1].timestamp if daily_levels is not None else None
         ),
         "premium_discount": (
-            candles["15m"][-1].timestamp
+            candles[REFERENCE_TF][-1].timestamp
             if premium_discount is not None else None
         ),
         "elliott": {
@@ -126,7 +145,7 @@ def analyze_symbol(symbol, server_time, config=None):
     analysis = {
         "multi_timeframe": multi_timeframe,
         "liquidity": liquidity,
-        "liquidity_timeframe": "15m",
+        "liquidity_timeframe": REFERENCE_TF,
         "indicators_by_interval": indicators,
         "frvp": frvp,
         "daily_levels": daily_levels,

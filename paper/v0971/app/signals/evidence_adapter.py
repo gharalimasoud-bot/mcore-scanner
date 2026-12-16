@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+from app.strategy.native_mode import STRUCTURE_TFS, NATIVE
 
 
 def _evidence(status, long_strength=None, short_strength=None,
@@ -26,7 +27,7 @@ def adapt_multi_timeframe(result, source_timestamp=None):
             "sma_4h",
             "sma_1h",
             "structure_1h",
-            "structure_15m",
+            "structure_" + STRUCTURE_TFS[1],
         )
 
         valid = []
@@ -56,7 +57,7 @@ def adapt_multi_timeframe(result, source_timestamp=None):
             return _evidence(
                 "MISSING", None, None,
                 "No valid MTF components",
-                "1D/4H/1H/15m", source_timestamp
+                ("1D/4H/1H" if NATIVE else "1D/4H/1H/15m"), source_timestamp
             )
 
         bullish = sum(direction == "BULLISH" for _, direction, _ in valid)
@@ -100,7 +101,7 @@ def adapt_multi_timeframe(result, source_timestamp=None):
                 f"{available_count - bullish - bearish}; "
                 f"available={available_count}/{total_count}"
             ),
-            "1D/4H/1H/15m",
+            ("1D/4H/1H" if NATIVE else "1D/4H/1H/15m"),
             source_timestamp,
         )
 
@@ -141,7 +142,7 @@ def adapt_multi_timeframe(result, source_timestamp=None):
 
     return _evidence(
         status, long_strength, short_strength,
-        reason, "1D/4H/1H/15m", source_timestamp
+        reason, ("1D/4H/1H" if NATIVE else "1D/4H/1H/15m"), source_timestamp
     )
 
 

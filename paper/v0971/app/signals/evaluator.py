@@ -1,4 +1,5 @@
 from app.signals.scoring import score_evaluation
+from app.strategy.native_mode import RSI_TFS, ELLIOTT_TFS
 from app.signals.evidence_adapter import (
     adapt_multi_timeframe,
     adapt_liquidity,
@@ -33,7 +34,7 @@ def _missing(reason):
 
 
 def _combine_rsi(indicators_by_interval, timestamps):
-    intervals = ("5m", "15m")
+    intervals = RSI_TFS
     available = {
         interval: adapt_rsi_divergence(
             indicators_by_interval[interval],
@@ -67,7 +68,7 @@ def _combine_rsi(indicators_by_interval, timestamps):
         "long_strength": long_strength,
         "short_strength": short_strength,
         "reason": f"RSI momentum and divergence aggregated from {len(items)}/2 intervals",
-        "timeframe": "5m/15m",
+        "timeframe": "/".join(RSI_TFS),
         "source_timestamp": None,
     }
 
@@ -153,7 +154,7 @@ def evaluate_market(analysis, btc_bias="MIXED", config=None):
         elliott_by_interval = {"15m": analysis["elliott"]}
         legacy_elliott_input = True
 
-    expected_intervals = ("15m",) if legacy_elliott_input else ("15m", "1h")
+    expected_intervals = ("15m",) if legacy_elliott_input else ELLIOTT_TFS
     elliott_items = []
 
     for interval in expected_intervals:
@@ -176,9 +177,9 @@ def evaluate_market(analysis, btc_bias="MIXED", config=None):
 
     if not valid_elliott:
         evidence["elliott_wave"] = _missing(
-            "No Elliott candidate in 15m or 1h"
+            "No Elliott candidate in configured timeframes"
         )
-        evidence["elliott_wave"]["timeframe"] = "15m/1h"
+        evidence["elliott_wave"]["timeframe"] = "/".join(ELLIOTT_TFS)
         evidence["elliott_wave"]["interval_breakdown"] = {
             interval: next(
                 (
@@ -187,7 +188,7 @@ def evaluate_market(analysis, btc_bias="MIXED", config=None):
                 ),
                 _missing(f"No Elliott data for {interval}"),
             )
-            for interval in ("15m", "1h")
+            for interval in ELLIOTT_TFS
         }
     else:
         long_strength = sum(
@@ -229,7 +230,7 @@ def evaluate_market(analysis, btc_bias="MIXED", config=None):
                     ),
                     _missing(f"No Elliott data for {interval}"),
                 )
-                for interval in ("15m", "1h")
+                for interval in ELLIOTT_TFS
             },
         }
 

@@ -1,6 +1,7 @@
 import math
 
 from app.market.candles import INTERVAL_MS
+from app.strategy.native_mode import NATIVE
 from app.strategy.indicators import swing_points
 
 
@@ -203,7 +204,7 @@ def analyze_elliott_waves(
     swing_right=3,
     max_pivots=30,
 ):
-    if interval not in ("15m", "1h"):
+    if interval not in (("15m", "1h", "4h") if NATIVE else ("15m", "1h")):
         raise ValueError("Elliott Wave interval must be 15m or 1h")
 
     if candles is None or len(candles) < 20:

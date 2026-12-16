@@ -1,18 +1,19 @@
 import numpy as np
 
 from app.strategy.indicators import sma
+from app.strategy.native_mode import STRUCTURE_TFS
 from app.strategy.market_structure import analyze_market_structure
 
 
 SMA_INTERVALS = ("1d", "4h", "1h")
-STRUCTURE_INTERVALS = ("1h", "15m")
+STRUCTURE_INTERVALS = STRUCTURE_TFS
 
 COMPONENTS = (
     ("sma", "1d"),
     ("sma", "4h"),
     ("sma", "1h"),
     ("structure", "1h"),
-    ("structure", "15m"),
+    ("structure", STRUCTURE_TFS[1]),
 )
 
 MIN_CANDLES = 50
