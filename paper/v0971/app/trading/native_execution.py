@@ -196,6 +196,18 @@ def trail_active(now):
                 ledger._save_trade(trade,event["timestamp"],[event])
 
 
+def direction_still_dominant(evaluation,direction):
+    """At entry require strict dominance, not the original setup score floor."""
+    if not isinstance(evaluation,dict) or direction not in ("LONG","SHORT"):
+        return False
+    same=evaluation.get(direction.lower()+"_score")
+    opposite=evaluation.get(("short" if direction=="LONG" else "long")+"_score")
+    if not all(isinstance(v,(int,float)) and not isinstance(v,bool)
+               and isfinite(v) and 0<=v<=100 for v in (same,opposite)):
+        return False
+    return same>opposite
+
+
 def _activate(db,setup,price,book,now,risk_fraction,live=False):
     """Native admission and insertion into the existing v093 tables."""
     stamp=book[2]
@@ -205,7 +217,7 @@ def _activate(db,setup,price,book,now,risk_fraction,live=False):
     latest=stamp//HOUR*HOUR-HOUR
     evaluation=ledger.get_evaluation_for_source(setup["symbol"],latest)
     direction=setup["direction"]
-    if evaluation is None or not ledger.signal_score_gate(setup["score"],evaluation.get(direction.lower()+"_score"))[0]:
+    if not direction_still_dominant(evaluation,direction):
         return False
     active=db.execute("SELECT * FROM v093_trades WHERE status='ACTIVE'").fetchall()
     if len(active)>=MAX_POSITIONS or any(r["symbol"]==setup["symbol"] for r in active):

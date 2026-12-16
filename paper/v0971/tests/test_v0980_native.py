@@ -175,7 +175,7 @@ def test_main_full_lifecycle_persistence(fresh,monkeypatch):
     add("15m",END)
     native.confirm_hourly(END+M)
     stamp=END+M+2
-    monkeypatch.setattr(service,"get_evaluation_for_source",lambda *a:{"long_score":70,"long_breakdown":{}})
+    monkeypatch.setattr(service,"get_evaluation_for_source",lambda *a:{"long_score":50,"short_score":40,"long_breakdown":{}})
     monkeypatch.setattr(service,"btc_snapshot",lambda *a:{"intervals":{tf:{"status":"VALID"} for tf in ("1h","4h","1d")},"long_slots":3,"short_slots":1})
     monkeypatch.setattr(execution,"structural_plan",lambda *a:((98, [104,108,112], 5.9),None))
     prev={SYMBOL:(99.4,99.5,stamp-1,stamp-1)}
@@ -308,3 +308,17 @@ def test_native_structural_risk_25_percent(fresh,monkeypatch):
     assert reason is None
     assert 7.5<plan[2]<=12.5
     assert e.structural_plan(SYMBOL,ob,.0040,END,50,.25)[1]=="INITIAL_RISK_TOO_HIGH"
+
+
+@pytest.mark.parametrize("direction,long_score,short_score,allowed",[
+    ("LONG",50,40,True),("SHORT",40,50,True),
+    ("LONG",60,60,False),("SHORT",55,55,False),
+    ("LONG",50,51,False),("SHORT",51,50,False),
+    ("LONG",20,10,True),("SHORT",10,20,True),
+    ("LONG",70,None,False),("SHORT",None,70,False),
+    ("LONG",float("nan"),40,False),("SHORT",40,101,False),
+])
+def test_native_entry_direction_dominance(direction,long_score,short_score,allowed):
+    from app.trading.native_execution import direction_still_dominant
+    assert direction_still_dominant({"long_score":long_score,"short_score":short_score},direction) is allowed
+    assert not direction_still_dominant(None,direction)
