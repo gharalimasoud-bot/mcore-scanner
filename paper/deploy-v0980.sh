@@ -127,7 +127,7 @@ SWITCHED=1
 while IFS=$'\t' read -r u a e; do
     [[ -n "$u" ]] || continue
     systemctl stop "$u"
-    [[ "$e" == enabled ]] && systemctl disable "$u"
+    if [[ "$e" == enabled ]]; then systemctl disable "$u"; fi
 done < "$PRIOR"
 
 wait_ready() {

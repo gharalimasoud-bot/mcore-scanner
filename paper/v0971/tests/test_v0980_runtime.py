@@ -1,4 +1,5 @@
 import tempfile
+import math
 import unittest
 from pathlib import Path
 from app.market.candles import Candle
@@ -6,7 +7,8 @@ from app.strategy.ob_hybrid import OrderBlock
 from app.strategy.v0980 import Setup,Plan,Position,Quote,HOUR,M15
 from app.trading.v0980_store import Store
 from app.trading.v0980_runtime import Runtime,suffix,expected,BTC
-from app.signals.v0980_scoring import btc_slots
+from app.signals.v0980_scoring import btc_slots,evaluate_hourly
+from app.market.candles import INTERVAL_MS
 
 class RuntimeTests(unittest.TestCase):
     def setUp(self):
@@ -56,6 +58,21 @@ class RuntimeTests(unittest.TestCase):
         restarted=Runtime(self.store,self.markets,.15)
         self.assertAlmostEqual(restarted.equity("Main"),r.equity("Main"))
         self.assertEqual(restarted.closed_stats["Main"]["trades"],1)
+    def test_hourly_score_real_indicators(self):
+        rows={}
+        end=200*24*HOUR
+        for tf in ("15m","1h","4h","1d"):
+            d=INTERVAL_MS[tf]
+            rows[tf]=[]
+            for i in range(120):
+                price=100+i*.08+3*math.sin(i/5)
+                rows[tf].append(Candle(end-(120-i)*d,price-.1,price+.8,
+                    price-.8,price,10,price*10,3))
+        scores=evaluate_hourly(rows)
+        self.assertEqual(scores["source"],end)
+        for side in ("LONG","SHORT"):
+            self.assertTrue(0<=scores[side]<=100)
+
     def test_four_slot_mapping(self):
         self.assertEqual(btc_slots({}),{"LONG":2,"SHORT":2})
         rows={tf:[Candle(i,100+i,101+i,99+i,100+i,1,100,1) for i in range(50)] for tf in ("1h","4h","1d")}
