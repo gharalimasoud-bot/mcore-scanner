@@ -202,9 +202,10 @@ def analyze_elliott_waves(
     swing_left=3,
     swing_right=3,
     max_pivots=30,
+    allow_4h=False,
 ):
-    if interval not in ("15m", "1h"):
-        raise ValueError("Elliott Wave interval must be 15m or 1h")
+    if interval not in ("15m", "1h") and not (allow_4h and interval == "4h"):
+        raise ValueError("Elliott Wave interval must be 15m or 1h (4h requires opt-in)")
 
     if candles is None or len(candles) < 20:
         raise ValueError("Insufficient candles")

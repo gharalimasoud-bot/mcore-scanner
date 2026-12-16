@@ -47,7 +47,7 @@ def evaluate_hourly(rows):
                                    for t in ("1h","4h")],"1h/4h"),
         "volume_profile":adapt_frvp(calculate_frvp(h1),closes[-1],h1[-1].timestamp),
         "daily_levels":adapt_daily_levels(calculate_previous_day_levels(rows["1d"]),closes[-1],rows["1d"][-1].timestamp),
-        "elliott_wave":aggregate([adapt_elliott(analyze_elliott_waves(rows[t],t),rows[t][-1].timestamp)
+        "elliott_wave":aggregate([adapt_elliott(analyze_elliott_waves(rows[t],t,allow_4h=True),rows[t][-1].timestamp)
                                   for t in ("1h","4h")],"1h/4h"),
     }
     result=score_evaluation(evidence)
