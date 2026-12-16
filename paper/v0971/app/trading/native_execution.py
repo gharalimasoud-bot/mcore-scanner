@@ -80,15 +80,23 @@ def structural_plan(symbol, ob, entry, now, margin, risk_fraction):
             candidate=opposite.ob_candle.low if sign==1 else opposite.ob_candle.high
             if sign*(candidate-entry)>0:
                 levels.append(candidate)
+    targets=select_structural_targets(levels,entry,sign,quantity,risk,average)
+    if not targets:
+        return None,"NO_STRUCTURAL_TARGET_AT_1_5R"
+    return (stop,targets,risk),None
+
+
+def select_structural_targets(levels,entry,sign,quantity,risk,average):
+    """Keep up to three real levels, skipping those below net 1.5R."""
     targets=[]
     for price in sorted(set(levels),key=lambda x:sign*x):
+        if quantity*net_per_unit(entry,price,sign)<MIN_RR*risk:
+            continue
         if not targets or abs(price-targets[-1])>=.1*average:
             targets.append(price)
-    if len(targets)<3:
-        return None,"INSUFFICIENT_STRUCTURAL_TARGETS"
-    if quantity*net_per_unit(entry,targets[0],sign)<MIN_RR*risk:
-        return None,"FIRST_TARGET_BELOW_1_5R"
-    return (stop,targets[:3],risk),None
+        if len(targets)==3:
+            break
+    return targets
 
 
 def entry_quote(setup, previous, current, now, lab=False):
@@ -142,13 +150,14 @@ def execute_quote(trade, book, now):
     events=[]
     while trade.target_index<len(trade.targets) and sign*(price-trade.targets[trade.target_index])>=0:
         i=trade.target_index
-        quantity=trade.initial_quantity*(.5 if i==0 else .25) if i<2 else trade.remaining_quantity
+        quantity=(trade.remaining_quantity if i==len(trade.targets)-1
+                  else trade.initial_quantity*(.5 if i==0 else .25))
         pnl=trade._close_fraction(min(1,quantity/trade.remaining_quantity),price)
         trade.target_index+=1
         events.append({"type":f"TP{i+1}","timestamp":stamp,"price":price,"pnl":pnl,
             "target_index":trade.target_index,"cycle":1,"cycle_target":i+1,
             "closed_quantity":trade.initial_quantity-trade.remaining_quantity})
-        if i==0:
+        if i==0 and trade.remaining_quantity>0:
             be=trade.entry*(sign+FEE_RATE)/(sign-FEE_RATE)
             event=_tighten(trade,be,stamp,"native_tp1_fee_adjusted_entry")
             if event: events.append(event)

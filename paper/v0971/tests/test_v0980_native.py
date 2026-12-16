@@ -249,3 +249,44 @@ def test_chart_overlays_match_direction_source(fresh):
     assert result["daily"]["source_timestamp"]==END-24*H
     assert len(result["profile"]["bins"])==100
     assert all(p["time"]<=END//1000 for pts in result["sma"].values() for p in pts)
+
+
+@pytest.mark.parametrize("sign,levels,expected",[
+    (1,[101,102,104,104.04,108,112,116],[104,108,112]),
+    (-1,[99,98,96,95.96,92,88,84],[96,92,88]),
+    (1,[101,104,108],[104,108]),
+    (-1,[99,96],[96]),
+    (1,[100.5,101,102],[]),
+    (-1,[99.5,99,98],[]),
+])
+def test_native_target_selection_skips_low_rr(sign,levels,expected):
+    from app.trading.native_execution import select_structural_targets, net_per_unit
+    entry=100
+    stop=entry-sign*2
+    quantity=2.5
+    risk=-quantity*net_per_unit(entry,stop,sign)
+    assert select_structural_targets(levels,entry,sign,quantity,risk,1)==expected
+
+
+@pytest.mark.parametrize("side,prices",[
+    ("LONG",[104]),("LONG",[104,108]),("LONG",[104,108,112]),
+    ("SHORT",[96]),("SHORT",[96,92]),("SHORT",[96,92,88]),
+])
+def test_native_variable_target_count_closes_all(side,prices):
+    trade=Trade("variable",SYMBOL,side,100,50,LEVERAGE)
+    trade.initial_stop=trade.stop=98 if side=="LONG" else 102
+    trade.targets=prices
+    trade.realized_pnl=-100*trade.initial_quantity*FEE_RATE
+    initial=trade.initial_quantity
+    for i,price in enumerate(prices,1):
+        book=(price,price+.01,i,i) if side=="LONG" else (price-.01,price,i,i)
+        events=execute_quote(trade,book,i)
+        assert events[0]["type"]==f"TP{i}"
+        if i<len(prices):
+            assert trade.remaining_quantity==pytest.approx(initial*(.5 if i==1 else .25))
+            assert trade.status=="ACTIVE"
+        else:
+            assert trade.remaining_quantity==pytest.approx(0)
+            assert trade.status=="TARGET HIT"
+            assert events[-1]["type"]=="TRADE_CLOSED"
+    assert trade.realized_pnl>0
