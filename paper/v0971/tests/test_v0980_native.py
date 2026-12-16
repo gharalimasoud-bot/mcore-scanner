@@ -166,3 +166,36 @@ def test_native_slots():
     assert slot_allocation(bullish)["long_slots"]==3
     assert slot_allocation(bullish)["short_slots"]==1
     assert slot_allocation({})["long_slots"]==2
+
+
+def test_main_full_lifecycle_persistence(fresh,monkeypatch):
+    from app.trading.native_execution import process_native_books
+    from app.trading import native_execution as execution
+    pending()
+    add("15m",END)
+    native.confirm_hourly(END+M)
+    stamp=END+M+2
+    monkeypatch.setattr(service,"get_evaluation_for_source",lambda *a:{"long_score":70,"long_breakdown":{}})
+    monkeypatch.setattr(service,"btc_snapshot",lambda *a:{"intervals":{tf:{"status":"VALID"} for tf in ("1h","4h","1d")},"long_slots":3,"short_slots":1})
+    monkeypatch.setattr(execution,"structural_plan",lambda *a:((98, [104,108,112], 5.9),None))
+    prev={SYMBOL:(99.4,99.5,stamp-1,stamp-1)}
+    curr={SYMBOL:(100.1,100.2,stamp,stamp)}
+    process_native_books(curr,prev,stamp,False,.15)
+    assert service.list_v093_trades()==[]
+    process_native_books(curr,prev,stamp,True,.15)
+    rows=service.list_v093_trades()
+    assert len(rows)==1 and rows[0]["status"]=="ACTIVE"
+    assert rows[0]["margin_usd"]==pytest.approx(50)
+    assert rows[0]["entry_price"]==100.2
+    process_native_books(curr,prev,stamp,True,.15)
+    assert len(service.list_v093_trades())==1
+    for i,price in enumerate((104,108,112),1):
+        q={SYMBOL:(price,price+.1,stamp+i,stamp+i)}
+        process_native_books(q,{},stamp+i,True,.15)
+    rows=service.list_v093_trades()
+    assert len(rows)==1 and rows[0]["status"]=="TARGET HIT"
+    assert rows[0]["remaining_quantity"]==0 and rows[0]["net_realized_pnl"]>0
+    assert [e["event_type"] for e in rows[0]["events"] if e["event_type"].startswith("TP")]==["TP1","TP2","TP3"]
+    assert setup_row()["status"]=="TARGET HIT"
+    assert service.signal_score_gate(60,60)[0]
+    assert not service.signal_score_gate(59.99,90)[0]

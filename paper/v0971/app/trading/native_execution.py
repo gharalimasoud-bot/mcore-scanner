@@ -6,6 +6,7 @@ Paper fills use executable bid/ask quotes. The account is selected by caller.
 from math import isfinite, isclose
 import json
 import uuid
+import time
 from app.strategy import ob_hybrid as structure
 from app.trading import v093_service as ledger
 from app.trading.native_setups import closed_source, HOUR, M15, PENDING
@@ -186,7 +187,7 @@ def trail_active(now):
                 ledger._save_trade(trade,event["timestamp"],[event])
 
 
-def _activate(db,setup,price,book,now,risk_fraction):
+def _activate(db,setup,price,book,now,risk_fraction,live=False):
     """Native admission and insertion into the existing v093 tables."""
     stamp=book[2]
     qualified,_=ledger.signal_score_gate(setup["score"],setup["direction_score"])
@@ -216,6 +217,8 @@ def _activate(db,setup,price,book,now,risk_fraction):
     ob=ledger._ob_from_row(setup)
     plan,reason=structural_plan(setup["symbol"],ob,price,stamp,margin,risk_fraction)
     if plan is None:
+        return False
+    if live and not quote_valid(book,time.time_ns()//1_000_000):
         return False
     stop,targets,risk=plan
     sign=sign_of(direction)
@@ -250,11 +253,12 @@ def _activate(db,setup,price,book,now,risk_fraction):
     return True
 
 
-def process_native_books(books, previous, now, entry_enabled, risk_fraction, lab=False):
+def process_native_books(books, previous, now, entry_enabled, risk_fraction, lab=False, live=False):
     if not books:
         return
     symbols=json.dumps(list(books))
     with ledger.get_db() as db:
+        db.execute("BEGIN IMMEDIATE")
         active=db.execute("""SELECT trade_id,symbol,opened_at_ms FROM v093_trades
             WHERE status='ACTIVE' AND symbol IN (SELECT value FROM json_each(?))""",(symbols,)).fetchall()
         waiting=db.execute("""SELECT * FROM ob_setups WHERE status=?
@@ -262,7 +266,6 @@ def process_native_books(books, previous, now, entry_enabled, risk_fraction, lab
             AND symbol IN (SELECT value FROM json_each(?))""",(PENDING,symbols)).fetchall() if entry_enabled else []
         if not active and not waiting:
             return
-        db.execute("BEGIN IMMEDIATE")
         for row in active:
             book=books[row["symbol"]]
             if book[2]<=row["opened_at_ms"]:
@@ -271,15 +274,15 @@ def process_native_books(books, previous, now, entry_enabled, risk_fraction, lab
             last=db.execute("SELECT MAX(timestamp_ms) FROM v093_trade_events WHERE trade_id=?",(trade.trade_id,)).fetchone()[0]
             if last is not None and book[2]<=last:
                 continue
-            events=execute_quote(trade,book,now)
+            events=execute_quote(trade,book,time.time_ns()//1_000_000 if live else now)
             if events:
                 ledger._save_trade(trade,book[2],events)
         for row in waiting:
             setup=dict(row)
             book=books[setup["symbol"]]
-            price=entry_quote(setup,previous.get(setup["symbol"]),book,now,lab=lab)
+            price=entry_quote(setup,previous.get(setup["symbol"]),book,time.time_ns()//1_000_000 if live else now,lab=lab)
             if price is None:
                 continue
             current=db.execute("SELECT status FROM ob_setups WHERE ob_id=?",(setup["ob_id"],)).fetchone()
             if current and current["status"]==PENDING:
-                _activate(db,setup,price,book,now,risk_fraction)
+                _activate(db,setup,price,book,time.time_ns()//1_000_000 if live else now,risk_fraction,live=live)

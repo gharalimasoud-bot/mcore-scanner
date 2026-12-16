@@ -64,7 +64,7 @@ from app.trading.paper_risk import (
 MAX_OPEN_TRADES = 4 if NATIVE else 10
 SETUP_TTL_MS = SIGNAL_TTL_MS
 BASE_STRATEGY_REVISION = "v0.980" if NATIVE else "v0.971"
-STRATEGY_REVISION = "v0.980-native-setup-preview" if NATIVE else "v0.971-bos-retest-live-entry-hard-loss-reweighted-sl05-recovery"
+STRATEGY_REVISION = "v0.980-native-main" if NATIVE else "v0.971-bos-retest-live-entry-hard-loss-reweighted-sl05-recovery"
 HARD_LOSS_MARGIN_FRACTION = 0.25
 QUOTE_MAX_AGE_MS = 30_000
 SIGNAL_MIN_OB_SCORE = 60.0
@@ -108,7 +108,7 @@ def signal_score_gate(ob_score: float | None, direction_score: float | None) -> 
         return False, f"OB_SCORE_BELOW_{SIGNAL_MIN_OB_SCORE:g}"
     if direction_value < SIGNAL_MIN_DIRECTION_SCORE:
         return False, f"DIRECTION_SCORE_BELOW_{SIGNAL_MIN_DIRECTION_SCORE:g}"
-    if ob_value + direction_value < SIGNAL_MIN_TOTAL_SCORE:
+    if (ob_value + direction_value <= SIGNAL_MIN_TOTAL_SCORE if NATIVE else ob_value + direction_value < SIGNAL_MIN_TOTAL_SCORE):
         return False, "TOTAL_SCORE_BELOW_100"
     return True, None
 

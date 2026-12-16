@@ -106,7 +106,7 @@ class DataEngine:
         self.api = ToobitClient()
         self.native_boot_ms = time.time_ns() // 1_000_000
         self.native_symbols = None
-        self.native_admission = False  # intentionally blocked until account/Lab integration is verified
+        self.native_admission = NATIVE and os.environ.get("MCORE_NATIVE_ADMISSION", "0") == "1"
         self.native_risk_fraction = 0.15
         if NATIVE:
             markets = json.loads(Path(os.environ["MCORE_MARKETS_FILE"]).read_text())
@@ -167,7 +167,7 @@ class DataEngine:
                     if NATIVE and symbol not in self.native_symbols:
                         continue
                     bid, ask = float(item.get("b") or 0), float(item.get("a") or 0)
-                    event_ms = int(item.get("E") or payload.get("sendTime") or now_ms)
+                    event_ms = int(item.get("E") or payload.get("sendTime") or (0 if NATIVE else now_ms))
                 except (AttributeError, TypeError, ValueError):
                     continue
                 if (not isinstance(symbol, str) or not isfinite(bid) or not isfinite(ask)
@@ -183,7 +183,7 @@ class DataEngine:
                 if NATIVE:
                     from app.trading.native_execution import process_native_books
                     await asyncio.to_thread(process_native_books, books, previous, now_ms,
-                                            self.native_admission, self.native_risk_fraction)
+                                            self.native_admission, self.native_risk_fraction, live=True)
                 else:
                     await asyncio.to_thread(process_hard_loss_quotes, books)
         elif topic == "wholeRealTime":

@@ -84,7 +84,7 @@ async def shutdown():
 def health():
     with get_db() as db:
         db.execute("SELECT 1").fetchone()
-    return {"status": "OK", "service": "M-CORE v0.971"}
+    return {"status": "OK", "service": "M-CORE v0.980" if NATIVE else "M-CORE v0.971"}
 
 
 @app.get("/api/engine/status")
@@ -95,14 +95,15 @@ def engine_status():
     return {"running": bool(task and not task.done() and engine and engine.running),
             "paper_only": True,
             "native_hourly": NATIVE,
-            "entry_enabled": not NATIVE,
+            "entry_enabled": bool(engine and engine.native_admission) if NATIVE else True,
+            "real_orders": False,
             "strategy_revision": STRATEGY_REVISION,
             "execution_rules": {
-                "entry": "closed_5m_bos_then_closed_1m_inside_ob_then_live_edge_cross",
+                "entry": ("closed_1h_bos_then_closed_15m_inside_ob_then_live_edge_cross" if NATIVE else "closed_5m_bos_then_closed_1m_inside_ob_then_live_edge_cross"),
                 "hard_loss_margin_fraction": HARD_LOSS_MARGIN_FRACTION,
                 "hard_loss_quote": "bid_for_long_ask_for_short",
-                "recovery_target_margin_fraction": TARGET_MARGIN_FRACTION,
-                "recovery_hard_loss_margin_fraction": LOSS_MARGIN_FRACTION,
+                "recovery_target_margin_fraction": None if NATIVE else TARGET_MARGIN_FRACTION,
+                "recovery_hard_loss_margin_fraction": None if NATIVE else LOSS_MARGIN_FRACTION,
             },
             "fresh_book_symbols": sum(
                 0 <= now_ms - stamp <= 30_000 for stamp in engine.book_event_times.values()
