@@ -67,7 +67,7 @@ async def update_candle_cache(
         raise ValueError(f"Unsupported interval: {interval}")
 
     duration = INTERVAL_MS[interval]
-    last_timestamp = get_last_timestamp(symbol, interval)
+    last_timestamp = await asyncio.to_thread(get_last_timestamp,symbol,interval)
 
     owns_api = api is None
 
@@ -228,7 +228,7 @@ async def update_candle_cache(
             "pages": pages,
             "received": total_received,
             "inserted": total_inserted,
-            "last_timestamp": get_last_timestamp(symbol, interval),
+            "last_timestamp": await asyncio.to_thread(get_last_timestamp,symbol,interval),
             "latest_receipt_ms": latest_receipt_ms,
         }
 

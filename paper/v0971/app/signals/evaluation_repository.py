@@ -49,12 +49,27 @@ def get_evaluation_for_source(symbol, source_timestamp):
     if not isinstance(source_timestamp, int) or source_timestamp < 0:
         raise ValueError("Invalid source_timestamp")
 
-    key = symbol, source_timestamp
+    cached = cached_evaluation(symbol,source_timestamp)
+    if cached is not None:
+        return cached
+    return publish_evaluation(symbol,source_timestamp,compute_evaluation(symbol,source_timestamp))
+
+
+def cached_evaluation(symbol,source_timestamp):
+    key=symbol,source_timestamp
     with _lock:
         if key in _cache:
             _cache.move_to_end(key)
             return deepcopy(_cache[key])
+    return None
 
+
+def compute_evaluation(symbol,source_timestamp,db_path=None):
+    """Pure evaluation, callable in a spawned worker; no ledger writes."""
+    if db_path is not None:
+        from pathlib import Path
+        from app.core import database
+        database.DB_PATH=Path(db_path)
     # The source open determines the as-of time for every timeframe and BTC.
     # A scheduler delay or restart must not introduce subsequent candles.
     close_time = source_timestamp + SOURCE_INTERVAL_MS
@@ -76,6 +91,16 @@ def get_evaluation_for_source(symbol, source_timestamp):
         evaluation[f"{direction}_score"] = result[direction].get("score")
         evaluation[f"{direction}_breakdown"] = result[direction].get("breakdown", {})
 
+    return evaluation
+
+
+def publish_evaluation(symbol,source_timestamp,evaluation):
+    """Share the exact same first successful result with execution and UI."""
+    if evaluation is None:
+        return None
+    if evaluation.get("symbol")!=symbol or evaluation.get("source_timestamp")!=source_timestamp:
+        raise ValueError("Evaluation source mismatch")
+    key=symbol,source_timestamp
     with _lock:
         evaluation = _cache.setdefault(key, evaluation)
         _cache.move_to_end(key)

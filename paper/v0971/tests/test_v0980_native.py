@@ -494,3 +494,22 @@ def test_native_due_query_matches_original(fresh):
     now=END+H
     assert er.get_due_evaluation_symbols([SYMBOL,SYMBOL,"UNKNOWN"],server_time=now)==[(SYMBOL,END)]
     assert er.get_due_evaluation_symbols([SYMBOL],attempted={SYMBOL:END},server_time=now)==[]
+
+
+def test_native_spawned_evaluation_parity(fresh):
+    from concurrent.futures import ProcessPoolExecutor
+    from multiprocessing import get_context
+    from app.signals import evaluation_repository as er
+    history()
+    source=END-H
+    expected=er.compute_evaluation(SYMBOL,source)
+    assert expected is not None
+    with ProcessPoolExecutor(max_workers=1,mp_context=get_context("spawn")) as pool:
+        actual=pool.submit(er.compute_evaluation,SYMBOL,source,str(database.DB_PATH)).result(timeout=30)
+    assert actual==expected
+    assert er.publish_evaluation(SYMBOL,source,actual)==er.get_evaluation_for_source(SYMBOL,source)
+
+def test_native_publish_rejects_wrong_source():
+    from app.signals import evaluation_repository as er
+    with pytest.raises(ValueError):
+        er.publish_evaluation(SYMBOL,END,{"symbol":SYMBOL,"source_timestamp":END-H})

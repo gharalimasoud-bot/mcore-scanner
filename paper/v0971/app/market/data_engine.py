@@ -1,6 +1,8 @@
 import asyncio
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
+import multiprocessing
 import json
 import logging
 import os
@@ -17,6 +19,7 @@ from app.strategy.native_mode import NATIVE, REQUIRED_TFS
 from app.market.candle_repository import load_closed_candles_after
 from app.signals.evaluation_repository import (
     get_due_evaluation_symbols, get_evaluation_for_source,
+    cached_evaluation, compute_evaluation, publish_evaluation,
 )
 
 
@@ -161,6 +164,11 @@ class DataEngine:
         self.lag_task = None
         self.bulk_task = None
         self.bulk_server_time = None
+        self.evaluation_pool = None
+        self.evaluation_process_jobs = 0
+        self.evaluation_process_errors = 0
+        self.performance_samples['evaluation_worker_ms'] = deque(maxlen=4096)
+        self.performance_samples['quote_write_ms'] = deque(maxlen=4096)
 
     def performance_snapshot(self):
         result = {}
@@ -344,7 +352,9 @@ class DataEngine:
                 continue
             self.pending_prices, self.pending_books, self.pending_klines = {}, {}, {}
             try:
+                started=time.perf_counter()
                 await asyncio.to_thread(self._persist_quotes, prices, books, klines)
+                self.performance_samples['quote_write_ms'].append((time.perf_counter()-started)*1000)
                 if prices:
                     self.price_flush_ms = time.time_ns() // 1_000_000 - min(row[-1] for row in prices.values())
                     self.performance_samples['price_flush_ms'].append(self.price_flush_ms)
@@ -373,6 +383,9 @@ class DataEngine:
             self.bulk_task.cancel()
             await asyncio.gather(self.bulk_task, return_exceptions=True)
             self.bulk_task = None
+        if self.evaluation_pool is not None:
+            pool,self.evaluation_pool=self.evaluation_pool,None
+            await asyncio.to_thread(pool.shutdown,wait=True,cancel_futures=True)
         if self.execution_task:
             await self.execution_queue.put(None)
             await self.execution_task
@@ -575,14 +588,34 @@ class DataEngine:
             len(due),
         )
 
-        semaphore = asyncio.Semaphore(EVALUATION_CONCURRENCY)
+        if NATIVE and self.evaluation_pool is None:
+            # Two-vCPU host: reserve one independent process for scoring.
+            self.evaluation_pool=ProcessPoolExecutor(max_workers=1,mp_context=multiprocessing.get_context('spawn'))
+        errors_before=self.evaluation_process_errors
+        semaphore = asyncio.Semaphore(2 if NATIVE else EVALUATION_CONCURRENCY)
 
         async def evaluate_one(symbol, source_timestamp):
             async with semaphore:
                 try:
-                    result = await asyncio.to_thread(
-                        get_evaluation_for_source, symbol, source_timestamp
-                    )
+                    if NATIVE:
+                        from app.core import database
+                        result=cached_evaluation(symbol,source_timestamp)
+                        if result is None:
+                            started=time.perf_counter()
+                            try:
+                                computed=await asyncio.get_running_loop().run_in_executor(
+                                    self.evaluation_pool,compute_evaluation,symbol,source_timestamp,str(database.DB_PATH))
+                                self.evaluation_process_jobs+=1
+                                result=publish_evaluation(symbol,source_timestamp,computed)
+                                self.performance_samples['evaluation_worker_ms'].append((time.perf_counter()-started)*1000)
+                            except BrokenProcessPool:
+                                self.evaluation_process_errors+=1
+                                # Retry on next cycle; never publish an invented score.
+                                return "ERROR"
+                    else:
+                        result = await asyncio.to_thread(
+                            get_evaluation_for_source, symbol, source_timestamp
+                        )
                     if result is None:
                         return "SKIPPED"
                     self.evaluation_attempted[symbol] = source_timestamp
@@ -601,6 +634,9 @@ class DataEngine:
         ])
 
         self.performance_samples["evaluation_ms"].append((time.perf_counter()-started)*1000)
+        if NATIVE and self.evaluation_pool is not None and self.evaluation_process_errors>errors_before:
+            pool,self.evaluation_pool=self.evaluation_pool,None
+            await asyncio.to_thread(pool.shutdown,wait=True,cancel_futures=True)
         evaluated = results.count("EVALUATED")
         logger.info(
             "Market evaluation completed | evaluated=%s | skipped=%s | errors=%s",
