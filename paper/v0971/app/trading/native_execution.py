@@ -237,14 +237,15 @@ def _activate(db,setup,price,book,now,risk_fraction,live=False):
     if not direction_still_dominant(evaluation,direction):
         return _entry_reject(db,setup,"DIRECTION_NOT_DOMINANT" if evaluation else "EVALUATION_MISSING",stamp,{"long":(evaluation or {}).get("long_score"),"short":(evaluation or {}).get("short_score")})
     active=db.execute("SELECT * FROM v093_trades WHERE status='ACTIVE'").fetchall()
-    if len(active)>=MAX_POSITIONS:
+    used=[r for r in active if not ledger.native_capacity_released(r["direction"],r["entry_price"],r["stop_loss"],r["target_index"])]
+    if len(used)>=MAX_POSITIONS:
         return _entry_reject(db,setup,"MAX_POSITIONS",stamp)
     if any(r["symbol"]==setup["symbol"] for r in active):
         return _entry_reject(db,setup,"SYMBOL_ALREADY_ACTIVE",stamp)
     slots=ledger.btc_snapshot(db,stamp)
     if any(v.get("status")!="VALID" for v in slots["intervals"].values()):
         return _entry_reject(db,setup,"BTC_ALIGNMENT_UNAVAILABLE",stamp)
-    if sum(r["direction"]==direction for r in active)>=slots[direction.lower()+"_slots"]:
+    if sum(r["direction"]==direction for r in used)>=slots[direction.lower()+"_slots"]:
         return _entry_reject(db,setup,"DIRECTION_CAPACITY_FULL",stamp)
     for row in active:
         quote=db.execute("SELECT updated_at_ms,bid,ask FROM market_tickers WHERE symbol=?",(row["symbol"],)).fetchone()
@@ -252,7 +253,7 @@ def _activate(db,setup,price,book,now,risk_fraction,live=False):
             return _entry_reject(db,setup,"ACTIVE_QUOTE_STALE",stamp)
     equity=sum(ledger.account_values())
     margin=equity*MARGIN_FRACTION
-    if margin<=0 or sum(r["margin_usd"] for r in active)+margin>equity*MAX_MARGIN_FRACTION:
+    if margin<=0 or sum(ledger.remaining_margin_usd(r) for r in active)+margin>equity*MAX_MARGIN_FRACTION:
         return _entry_reject(db,setup,"MARGIN_CAPACITY",stamp)
     ob=ledger._ob_from_row(setup)
     plan,reason=structural_plan(setup["symbol"],ob,price,stamp,margin,risk_fraction)

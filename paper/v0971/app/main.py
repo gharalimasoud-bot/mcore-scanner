@@ -268,7 +268,7 @@ def v093_overview():
     unrealized = sum(float(t.get("unrealized_pnl") or 0) for t in active)
     if NATIVE:
         _, realized, unrealized = account_values()
-    margin = sum(float(t["margin_usd"] or 0) for t in active)
+    margin = sum(float(t["remaining_margin_usd"] if NATIVE else t["margin_usd"] or 0) for t in active)
     open_long = sum(1 for t in active if t.get("direction") == "LONG")
     open_short = sum(1 for t in active if t.get("direction") == "SHORT")
 

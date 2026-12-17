@@ -187,11 +187,17 @@ def test_main_full_lifecycle_persistence(fresh,monkeypatch):
     assert len(rows)==1 and rows[0]["status"]=="ACTIVE"
     assert rows[0]["margin_usd"]==pytest.approx(50)
     assert rows[0]["entry_price"]==100.2
+    assert rows[0]["remaining_margin_usd"]==pytest.approx(50)
+    assert not rows[0]["capacity_released"]
     process_native_books(curr,prev,stamp,True,.15)
     assert len(service.list_v093_trades())==1
     for i,price in enumerate((104,108,112),1):
         q={SYMBOL:(price,price+.1,stamp+i,stamp+i)}
         process_native_books(q,{},stamp+i,True,.15)
+        current=service.list_v093_trades()[0]
+        assert current["remaining_margin_usd"]==pytest.approx({1:25,2:12.5,3:0}[i])
+        if i<3:
+            assert current["capacity_released"]==1
     rows=service.list_v093_trades()
     assert len(rows)==1 and rows[0]["status"]=="TARGET HIT"
     assert rows[0]["remaining_quantity"]==0 and rows[0]["net_realized_pnl"]>0
@@ -361,3 +367,12 @@ def test_native_wide_stop_is_capped(monkeypatch,side,entry,lo,hi,target):
     assert risk==pytest.approx(12.5)
     assert targets==[target]
     assert -50*e.LEVERAGE/entry*e.net_per_unit(entry,stop,e.sign_of(side))<=12.5+1e-10
+
+
+@pytest.mark.parametrize("side,stop,index,expected",[
+    ("LONG",98,0,False),("LONG",100,1,False),("LONG",100.2,1,True),
+    ("SHORT",102,0,False),("SHORT",100,1,False),("SHORT",99.8,1,True),
+    ("SHORT",None,2,False),
+])
+def test_native_capacity_requires_secured_stop(side,stop,index,expected):
+    assert service.native_capacity_released(side,100,stop,index) is expected

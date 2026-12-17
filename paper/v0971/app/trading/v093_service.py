@@ -824,6 +824,23 @@ def _load_trade(trade_id: str) -> Trade:
     return trade
 
 
+def native_capacity_released(direction, entry, stop, target_index):
+    """Release only after TP1 and a protective fee-adjusted break-even stop."""
+    if not target_index or stop is None or entry is None or direction not in ("LONG", "SHORT"):
+        return False
+    sign = 1 if direction == "LONG" else -1
+    be = entry * (sign + FEE_RATE) / (sign - FEE_RATE)
+    return sign * (stop - be) >= 0 or isclose(stop, be, rel_tol=1e-12, abs_tol=0)
+
+
+def remaining_margin_usd(row):
+    """Original reserved margin proportional to unclosed entry quantity."""
+    initial = float(row["initial_quantity"] or 0)
+    if row["status"] != "ACTIVE" or initial <= 0:
+        return 0.0
+    return float(row["margin_usd"]) * max(0.0, min(1.0, float(row["remaining_quantity"]) / initial))
+
+
 def _save_trade(trade: Trade, timestamp: int, events: list[dict]) -> None:
     with get_db() as db:
         db.execute("""UPDATE v093_trades SET remaining_quantity=?,initial_stop=?,stop_loss=?,
@@ -838,7 +855,8 @@ def _save_trade(trade: Trade, timestamp: int, events: list[dict]) -> None:
              timestamp if trade.status != "ACTIVE" else None, trade.stop_pending_since,
              json.dumps(trade.stop_updates),
              trade.cycle_number, trade.cycle_entry_price, trade.cycle_pending_since_ms, trade.recovery_activated_at_ms,
-             1 if not NATIVE and any(e.get("type") == "TP1" for e in events) else 0,
+             1 if (native_capacity_released(trade.direction, trade.entry, trade.stop, trade.target_index) if NATIVE
+                   else any(e.get("type") == "TP1" for e in events)) else 0,
              trade.trade_id))
         for event in events:
             db.execute("""INSERT INTO v093_trade_events(trade_id,event_type,timestamp_ms,price,pnl,details_json)
@@ -1140,6 +1158,9 @@ def _serialize_setup_rows(rows) -> list[dict]:
     result = []
     for r in rows:
         d = dict(r)
+        if NATIVE:
+            d["capacity_released"] = int(native_capacity_released(d["direction"], d["entry_price"], d["stop_loss"], d["target_index"]))
+            d["remaining_margin_usd"] = remaining_margin_usd(d)
         d["strategy_revision"] = BASE_STRATEGY_REVISION
         d.pop("leverage", None)
         d["score_parts"] = json.loads(d.pop("score_json") or "{}")
