@@ -431,3 +431,31 @@ def test_native_stale_other_quote_does_not_block(fresh,monkeypatch):
             VALUES('OTHER',100,100.1,100,?,?)""",(END,END))
     e.process_native_books({SYMBOL:(100.1,100.2,stamp,stamp)},{SYMBOL:(99.4,99.5,stamp-1,stamp-1)},stamp,True,.25)
     assert setup_row()["status"]=="ACTIVE"
+
+
+def test_native_performance_snapshot_is_bounded():
+    from app.market.data_engine import DataEngine
+    engine=DataEngine()
+    try:
+        samples=engine.performance_samples["book_processing_ms"]
+        samples.extend(range(5000))
+        r=engine.performance_snapshot()["book_processing_ms"]
+        assert r["count"]==4096 and r["max"]==4999
+        assert r["p50"]<=r["p95"]<=r["p99"]
+    finally:
+        import asyncio
+        asyncio.run(engine.api.close())
+
+def test_native_irrelevant_book_has_no_writer_lock(fresh,monkeypatch):
+    from app.trading.native_execution import process_native_books
+    from contextlib import contextmanager
+    original=service.get_db
+    statements=[]
+    @contextmanager
+    def observed():
+        with original() as db:
+            db.set_trace_callback(statements.append)
+            yield db
+    monkeypatch.setattr(service,"get_db",observed)
+    process_native_books({"UNRELATED":(1,1.01,END,END)},{},END,True,.25)
+    assert not any("BEGIN IMMEDIATE" in sql.upper() for sql in statements)

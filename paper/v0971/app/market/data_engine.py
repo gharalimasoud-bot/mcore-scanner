@@ -1,4 +1,5 @@
 import asyncio
+from collections import deque
 import json
 import logging
 import os
@@ -139,6 +140,20 @@ class DataEngine:
         self.flush_task = None
         self.equity_task = None
         self.price_flush_ms = None
+        self.performance_samples = {name: deque(maxlen=4096) for name in (
+            'book_processing_ms','book_receipt_to_done_ms','book_venue_to_receipt_ms',
+            'price_flush_ms','bulk_ms','priority_15m_ms','evaluation_ms')}
+        self.last_priority_check = 0.0
+
+    def performance_snapshot(self):
+        result = {}
+        for name, samples in self.performance_samples.items():
+            ordered = sorted(samples)
+            if ordered:
+                result[name] = {"count":len(ordered),
+                    **{f"p{p}":round(ordered[int((len(ordered)-1)*p/100)],2) for p in (50,95,99)},
+                    "max":round(ordered[-1],2)}
+        return result
 
     def _on_ws_connection(self, connected):
         self.live_prices.set_connected(connected)
@@ -176,9 +191,13 @@ class DataEngine:
                 self.execution_books.update(books)
                 if NATIVE:
                     from app.trading.native_execution import process_native_books
+                    started = time.perf_counter()
                     await asyncio.to_thread(process_native_books, books, previous, now_ms,
                                             self.native_admission, self.native_risk_fraction, live=True,
                                             eligible_symbols=self.native_symbols)
+                    self.performance_samples["book_processing_ms"].append((time.perf_counter()-started)*1000)
+                    self.performance_samples["book_receipt_to_done_ms"].append(time.time_ns()/1_000_000-now_ms)
+                    self.performance_samples["book_venue_to_receipt_ms"].append(max(now_ms-book[2] for book in books.values()))
                 else:
                     await asyncio.to_thread(process_hard_loss_quotes, books)
         elif topic == "wholeRealTime":
@@ -241,7 +260,7 @@ class DataEngine:
 
     async def flush_quotes(self):
         while self.running:
-            await asyncio.sleep(0.10)
+            await asyncio.sleep(0.025 if NATIVE else 0.10)
             prices, books, klines = self.pending_prices, self.pending_books, self.pending_klines
             if not (prices or books or klines):
                 continue
@@ -250,6 +269,7 @@ class DataEngine:
                 await asyncio.to_thread(self._persist_quotes, prices, books, klines)
                 if prices:
                     self.price_flush_ms = time.time_ns() // 1_000_000 - min(row[-1] for row in prices.values())
+                    self.performance_samples['price_flush_ms'].append(self.price_flush_ms)
             except Exception:
                 logger.exception("Could not persist live quotes")
                 self.pending_prices = prices | self.pending_prices
@@ -381,7 +401,7 @@ class DataEngine:
         return tasks
 
     async def update_bulk_data(self, server_time):
-        queues = self.build_bulk_queue(server_time)
+        queues = await asyncio.to_thread(self.build_bulk_queue, server_time) if NATIVE else self.build_bulk_queue(server_time)
         tasks = self.select_bulk_tasks(queues)
 
         if not tasks:
@@ -392,6 +412,7 @@ class DataEngine:
             len(tasks),
         )
 
+        started = time.perf_counter()
         results = await asyncio.gather(
             *[
                 self.update_one(symbol, interval, server_time)
@@ -399,6 +420,7 @@ class DataEngine:
             ]
         )
 
+        self.performance_samples['bulk_ms'].append((time.perf_counter()-started)*1000)
         successful = sum(
             result is not None for result in results
         )
@@ -409,6 +431,20 @@ class DataEngine:
             len(tasks),
         )
 
+
+    async def native_priority_15m(self, server_time):
+        """Refresh held/armed markets ahead of the large universe batch."""
+        from app.trading.native_setups import confirm_hourly
+        from app.trading.native_execution import trail_active
+        started = time.perf_counter()
+        symbols = await asyncio.to_thread(get_waiting_symbols)
+        stale = await asyncio.to_thread(get_stale_symbols, "15m", symbols,
+                                         server_time, dict(self.retry_after), time.monotonic())
+        if stale:
+            await asyncio.gather(*(self.update_one(symbol,"15m",server_time) for symbol in stale))
+        await asyncio.to_thread(confirm_hourly, server_time)
+        await asyncio.to_thread(trail_active, server_time)
+        self.performance_samples["priority_15m_ms"].append((time.perf_counter()-started)*1000)
 
     async def evaluate_due_symbols(self, server_time):
         symbols = [item["symbol"] for item in self.contracts]
@@ -450,11 +486,13 @@ class DataEngine:
                     )
                     return "ERROR"
 
+        started = time.perf_counter()
         results = await asyncio.gather(*[
             evaluate_one(symbol, timestamp)
             for symbol, timestamp in due
         ])
 
+        self.performance_samples["evaluation_ms"].append((time.perf_counter()-started)*1000)
         evaluated = results.count("EVALUATED")
         logger.info(
             "Market evaluation completed | evaluated=%s | skipped=%s | errors=%s",
@@ -784,6 +822,9 @@ class DataEngine:
 
         if NATIVE:
             from app.trading.native_setups import scan_hourly, confirm_hourly
+            if time.monotonic()-self.last_priority_check>=1:
+                self.last_priority_check=time.monotonic()
+                await self.native_priority_15m(server_time)
             await self.update_bulk_data(server_time)
             if time.monotonic() - self.last_v093_strategy_cycle >= 5:
                 self.last_v093_strategy_cycle = time.monotonic()

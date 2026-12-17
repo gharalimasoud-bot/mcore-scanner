@@ -112,6 +112,7 @@ def engine_status():
                 0 <= now_ms - stamp <= 30_000 for stamp in engine.book_event_times.values()
             ) if engine else 0,
             "price_flush_ms": engine.price_flush_ms if engine else None,
+            "performance": engine.performance_snapshot() if engine else {},
             "contracts": len(engine.contracts) if engine else 0,
             "websocket_connected": bool(ws and ws.connected),
             "websocket_stale": bool(not ws or not ws.last_message_ms or int(time.time()*1000)-ws.last_message_ms>30_000),

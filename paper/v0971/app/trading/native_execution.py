@@ -321,6 +321,17 @@ def process_native_books(books, previous, now, entry_enabled, risk_fraction, lab
     if not books:
         return
     symbols=json.dumps(list(books))
+    # No writer lock for irrelevant market batches. Re-read all candidates
+    # inside the original transaction when any active/armed symbol matches.
+    with ledger.get_db() as db:
+        relevant=db.execute("""SELECT 1 FROM v093_trades WHERE status='ACTIVE'
+            AND symbol IN (SELECT value FROM json_each(?)) LIMIT 1""",(symbols,)).fetchone()
+        if not relevant and entry_enabled:
+            relevant=db.execute("""SELECT 1 FROM ob_setups WHERE status=?
+                AND retest_confirmed_at_ms IS NOT NULL AND native_confirmation_cursor_ms IS NOT NULL
+                AND symbol IN (SELECT value FROM json_each(?)) LIMIT 1""",(PENDING,symbols)).fetchone()
+    if not relevant:
+        return
     with ledger.get_db() as db:
         db.execute("BEGIN IMMEDIATE")
         active=db.execute("""SELECT trade_id,symbol,opened_at_ms FROM v093_trades
