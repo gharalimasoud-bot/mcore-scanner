@@ -70,75 +70,39 @@ function start() {
   let overlayRequest=0, overlayKey=null, baseMarkers=[];
   const controls=element("indicator-controls"), snapshot=element("indicator-snapshot");
   const enabled=name=>!!controls.querySelector('input[value="'+name+'"]')?.checked;
-  const rsiPlot=element("rsi-plot"), rsiPanel=element("rsi-panel");
-  let rsiChart=null,rsiSeries=[],syncing=false;
-  // Price chart owns the viewport. The RSI pane follows its spacing and
-  // right edge without feeding back a second visible-range resize.
-  function syncRsiRange(){
-    if(!rsiChart||rsiPanel.hidden||syncing)return;
-    const source=chart.timeScale(),target=rsiChart.timeScale();
-    const range=source.getVisibleRange();
-    if(!range)return;
-    syncing=true;
-    try{
-      const opt=source.options();
-      target.applyOptions({barSpacing:opt.barSpacing,rightOffset:opt.rightOffset});
-      target.setVisibleRange(range);
-    }catch{}finally{syncing=false}
-  }
-  chart.timeScale().subscribeVisibleLogicalRangeChange(syncRsiRange);
+  const rsiPanel=element("rsi-panel");
+  let rsiSeries=[];
+  // A native Lightweight Charts pane shares the candle time scale, scroll,
+  // zoom and crosshair. No second chart or range synchronization is needed.
   function wheelPan(event){
-    // Trackpad horizontal scrolling and ordinary wheel scrolling pan.
-    // Ctrl/Meta + wheel remains deliberate zoom.
     if(event.ctrlKey||event.metaKey){
       event.preventDefault();
       const scale=chart.timeScale(),old=scale.options().barSpacing;
       scale.applyOptions({barSpacing:Math.max(.5,Math.min(100,old*Math.exp(-event.deltaY*.002)))});
-      syncRsiRange();return;
+      return;
     }
     const delta=Math.abs(event.deltaX)>Math.abs(event.deltaY)?event.deltaX:event.deltaY;
     if(!delta)return;
     event.preventDefault();
     const scale=chart.timeScale(),unit=event.deltaMode===1?16:event.deltaMode===2?plot.clientWidth:1;
     scale.scrollToPosition(scale.scrollPosition()-delta*unit/Math.max(.5,scale.options().barSpacing),false);
-    syncRsiRange();
   }
   plot.addEventListener("wheel",wheelPan,{passive:false});
-  rsiPlot.addEventListener("wheel",wheelPan,{passive:false});
-  let rsiDrag=null;
-  rsiPlot.addEventListener("pointerdown",event=>{
-    if(event.pointerType==="touch"||event.button!==0)return;
-    rsiDrag={id:event.pointerId,x:event.clientX,position:chart.timeScale().scrollPosition()};
-    rsiPlot.setPointerCapture(event.pointerId);
-  });
-  rsiPlot.addEventListener("pointermove",event=>{
-    if(!rsiDrag||rsiDrag.id!==event.pointerId)return;
-    const scale=chart.timeScale();
-    scale.scrollToPosition(rsiDrag.position+(event.clientX-rsiDrag.x)/Math.max(.5,scale.options().barSpacing),false);
-    syncRsiRange();
-  });
-  for(const name of ["pointerup","pointercancel","lostpointercapture"])rsiPlot.addEventListener(name,()=>{rsiDrag=null});
   function showRsi(show){
-    const changed=rsiPanel.hidden===show;
     rsiPanel.hidden=!show;
-    rsiPanel.closest("main").classList.toggle("rsi-open",show);
-    chart.applyOptions({timeScale:{visible:!show}});
-    if(show&&!rsiChart){
-      rsiChart=library.createChart(rsiPlot,{
-        autoSize:true,layout:{background:{color:"#10151d"},textColor:"#d6e2f0",fontSize:12},
-        rightPriceScale:{borderColor:"#344458",minimumWidth:76,scaleMargins:{top:.05,bottom:.05},autoScale:true},
-        timeScale:{timeVisible:true,borderColor:"#344458"},
-        grid:{vertLines:{color:"#202b3b"},horzLines:{color:"#293747"}},
-        handleScroll:false,handleScale:false,
-      });
-    }
-    if(changed&&show)requestAnimationFrame(syncRsiRange);
+    plot.closest("main").classList.toggle("rsi-open",show);
+    if(!show&&chart.panes().length>1)chart.removePane(1);
+  }
+  function sizeRsiPane(){
+    const pane=chart.panes()[1];
+    if(!pane)return;
+    pane.setHeight(Math.max(180,Math.round(plot.clientHeight*.31)));
   }
   function clearOverlays(){
     for(const s of overlaySeries)chart.removeSeries(s);
     for(const l of overlayLines)candles.removePriceLine(l);
     overlaySeries=[];overlayLines=[];overlayMarkers=[];overlayZones=[];overlayProfile=null;
-    if(rsiChart)for(const s of rsiSeries)rsiChart.removeSeries(s);rsiSeries=[];
+    for(const s of rsiSeries)chart.removeSeries(s);rsiSeries=[];
   }
   const ON="#38bdf8", OFF="#f1f5f9";
   let signalEvidence=null, signalEvidencePending=false, titlePrice=null, titleFresh=false;
@@ -178,9 +142,9 @@ function start() {
     const symbol=String(state.symbol||"").replace(/-SWAP-USDT$/i,"");
     document.title=symbol+" · "+(known(titlePrice)?decimal(titlePrice):"—")+(titleFresh?"":" · STALE");
   }
-  function line(points,color,title,curved=false){
+  function line(points,color,title,curved=false,style=0){
     if(points.length<2)return;
-    const series=chart.addSeries(library.LineSeries,{color,lineWidth:curved?2:1,title,priceLineVisible:false,lastValueVisible:false,lineType:curved?2:0,crosshairMarkerVisible:false});
+    const series=chart.addSeries(library.LineSeries,{color,lineWidth:curved?2:1,title,priceLineVisible:false,lastValueVisible:false,lineType:curved?2:0,lineStyle:style,crosshairMarkerVisible:false});
     series.setData(points);overlaySeries.push(series);
   }
   function level(value,title,color){
@@ -205,7 +169,8 @@ function start() {
       if(durations[tf]<durations[interval])continue;
       const available=new Set([...bars.keys(),...(live?[live.time]:[])]);
       const data=sortedPoints(pts).filter(p=>available.has(p.time));
-      line(data,tint(aligned("sma_"+tf)),"SMA50 "+tf.toUpperCase(),true);
+      const color=aligned("sma_"+tf)?({"1h":"#38bdf8","4h":"#60a5fa","1d":"#818cf8"}[tf]):({"1h":"#f1f5f9","4h":"#bfc9d9","1d":"#94a3b8"}[tf]);
+      line(data,color,"SMA50 "+tf.toUpperCase(),true,{"1h":0,"4h":2,"1d":3}[tf]);
     }
     if(enabled("daily")&&o.daily){for(const k of ["pdh","pdl","pdm"])level(o.daily[k],k.toUpperCase(),tint(earned("daily_levels")))}
     if(enabled("premium")&&o.premium){
@@ -235,10 +200,10 @@ function start() {
         const scored=intervalEarned("rsi_divergence",tf), color=tint(scored);
         const points=sortedPoints(r.points);
         if(!points.length)continue;
-        const s=rsiChart.addSeries(library.LineSeries,{color,lineWidth:2,lineStyle:tf==="4h"?2:0,
+        const s=chart.addSeries(library.LineSeries,{color,lineWidth:2,lineStyle:tf==="4h"?2:0,
           title:"RSI14 "+tf.toUpperCase(),priceLineVisible:false,lastValueVisible:true,
           priceFormat:{type:"price",precision:2,minMove:.01},
-          autoscaleInfoProvider:()=>({priceRange:{minValue:0,maxValue:100}})});
+          autoscaleInfoProvider:()=>({priceRange:{minValue:0,maxValue:100}})},1);
         const byTime=new Map(points.map(p=>[p.time,p]));
         for(const t of seriesTimes)if(!byTime.has(t))byTime.set(t,{time:t});
         s.setData([...byTime.values()].sort((a,b)=>a.time-b.time));rsiSeries.push(s);
@@ -252,7 +217,7 @@ function start() {
           mark(d.confirmed,"RSI "+d.side+" "+tf,c);
           const divPoints=sortedPoints(d.points.filter(p=>known(p.rsi)).map(p=>({time:p.time,value:p.rsi})));
           if(divPoints.length>=2){
-            const div=rsiChart.addSeries(library.LineSeries,{color:c,lineWidth:2,lineStyle:2,priceLineVisible:false,lastValueVisible:false,crosshairMarkerVisible:false});
+            const div=chart.addSeries(library.LineSeries,{color:c,lineWidth:2,lineStyle:2,priceLineVisible:false,lastValueVisible:false,crosshairMarkerVisible:false},1);
             div.setData(divPoints);rsiSeries.push(div);
           }
         }
@@ -260,7 +225,8 @@ function start() {
       if(rsiSeries.length){
         for(const v of [30,45,50,55,70])rsiSeries[0].createPriceLine({price:v,color:v===50?"#a7b6cc":v===30||v===70?"#829fc5":"#536273",lineWidth:1,lineStyle:v===50?0:2,axisLabelVisible:true,title:v===70?"Overbought":v===30?"Oversold":String(v)});
         element("rsi-note").textContent="0–100 · 1H solid / 4H dashed · closed candles";
-        requestAnimationFrame(()=>syncRsiRange());
+        chart.priceScale("right",1).applyOptions({autoScale:true,scaleMargins:{top:.05,bottom:.05}});
+        requestAnimationFrame(sizeRsiPane);
       }else element("rsi-note").textContent="RSI evidence unavailable";
     }
     markers.setMarkers([...baseMarkers,...overlayMarkers].sort((a,b)=>a.time-b.time));
@@ -331,7 +297,7 @@ function start() {
     cancelAnimationFrame(frame);
     frame = requestAnimationFrame(() => {
       const ratio = devicePixelRatio;
-      const width = chart.timeScale().width(), height = chart.paneSize().height;
+      const width = chart.timeScale().width(), height = chart.paneSize(0).height;
       canvas.width = width * ratio;
       canvas.height = height * ratio;
       canvas.style.width = width + "px";

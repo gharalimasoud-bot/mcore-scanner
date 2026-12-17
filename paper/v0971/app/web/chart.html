@@ -15,7 +15,7 @@
     #status,#context{color:#a7b6cc} #plot{position:relative;height:clamp(340px,64vh,760px)}
     select,button{font:inherit;color:inherit;background:#1a2534;border:1px solid #344458;border-radius:4px;padding:5px 8px}
     @media(max-width:600px){main{padding:10px}header{gap:8px}#metrics span,li{padding:5px 7px}}
-    #indicator-controls{display:flex;flex-wrap:wrap;gap:10px;align-items:center;padding:10px 0;font-size:12px} #indicator-controls label{white-space:nowrap} #indicator-summary{font-size:12px;color:#a7b6cc;line-height:1.6} #rsi-panel{border:1px solid #344458;border-radius:6px;margin-top:6px;overflow:hidden;background:#10151d} #rsi-panel[hidden]{display:none} #rsi-header{display:flex;align-items:center;flex-wrap:wrap;gap:12px;padding:8px 12px;font-size:12px;border-bottom:1px solid #344458} #rsi-legend{display:flex;gap:16px;flex-wrap:wrap} #rsi-plot{height:clamp(210px,29vh,330px)} main.rsi-open #plot{height:clamp(260px,43vh,530px)} #rsi-note{color:#a7b6cc;font-size:11px} @media(max-width:600px){main.rsi-open #plot{height:clamp(230px,39vh,400px)} #rsi-plot{height:220px}} #shade{position:absolute;inset:0;pointer-events:none;z-index:2}
+    #indicator-controls{display:flex;flex-wrap:wrap;gap:10px;align-items:center;padding:10px 0;font-size:12px} #indicator-controls label{white-space:nowrap} #indicator-summary{font-size:12px;color:#a7b6cc;line-height:1.6} #rsi-panel{border:1px solid #344458;border-radius:6px;margin-top:6px;overflow:hidden;background:#10151d} #rsi-panel[hidden]{display:none} #rsi-header{display:flex;align-items:center;flex-wrap:wrap;gap:12px;padding:8px 12px;font-size:12px;border-bottom:1px solid #344458} #rsi-legend{display:flex;gap:16px;flex-wrap:wrap} main.rsi-open #plot{height:clamp(530px,78vh,950px)} #rsi-note{color:#a7b6cc;font-size:11px} @media(max-width:600px){main.rsi-open #plot{height:clamp(480px,78vh,720px)}} #shade{position:absolute;inset:0;pointer-events:none;z-index:2}
     #metrics{display:flex;flex-wrap:wrap;gap:8px;margin:14px 0}
     #metrics span,li{padding:7px 10px;background:#1a2534;border-radius:4px}
     ul{list-style:none;padding:0;display:grid;gap:4px}
@@ -23,7 +23,7 @@
       #indicator-controls .score-lit,#indicator-lights .score-lit{color:#38bdf8;text-shadow:0 0 7px #38bdf888;font-weight:600} #indicator-controls .score-unlit,#indicator-lights .score-unlit{color:#f1f5f9} #indicator-lights{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0;font-size:11px} #indicator-lights span{border:1px solid currentColor;padding:3px 7px;border-radius:4px} #indicator-light-note{font-size:11px;color:#a7b6cc}
   </style>
   <script defer src="/chart/lightweight-charts-5.2.0.js"></script>
-  <script defer src="/chart/chart.js?v=pan-sma-3"></script>
+  <script defer src="/chart/chart.js?v=unified-pane-4"></script>
 </head>
 <body>
   <main>
@@ -47,7 +47,7 @@
     </div><div id="indicator-summary" role="status"></div><div id="indicator-lights"></div><div id="indicator-light-note"></div>
     <p id="status" role="status">Loading Toobit data…</p>
     <div id="plot"><canvas id="shade" aria-hidden="true"></canvas></div>
-    <div id="rsi-panel" hidden><div id="rsi-header"><b>RSI (14)</b><span id="rsi-legend"></span><span id="rsi-note">Closed-candle scoring evidence</span></div><div id="rsi-plot"></div></div>
+    <div id="rsi-panel" hidden><div id="rsi-header"><b>RSI (14)</b><span id="rsi-legend"></span><span id="rsi-note">Closed-candle scoring evidence</span></div></div>
     <div id="metrics"></div>
     <section>
       <div><h2>Position levels</h2><ul id="levels"></ul></div>
