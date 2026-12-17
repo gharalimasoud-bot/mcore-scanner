@@ -137,6 +137,7 @@ class DataEngine:
         self.execution_books = {}
         self.pending_klines = {}
         self.flush_task = None
+        self.equity_task = None
         self.price_flush_ms = None
 
     def _on_ws_connection(self, connected):
@@ -255,8 +256,20 @@ class DataEngine:
                 self.pending_books = books | self.pending_books
                 self.pending_klines = klines | self.pending_klines
 
+    async def native_equity_loop(self):
+        from app.trading.v093_service import record_native_live_equity
+        while self.running:
+            try:
+                await asyncio.to_thread(record_native_live_equity)
+            except Exception:
+                logger.exception('Live equity snapshot failed')
+            await asyncio.sleep(.8)
+
     async def close(self):
         self.running = False
+        if self.equity_task:
+            await asyncio.gather(self.equity_task, return_exceptions=True)
+            self.equity_task = None
         if self.ws_task and not self.ws_task.done():
             self.ws_client.stop()
             self.ws_task.cancel()
@@ -779,9 +792,7 @@ class DataEngine:
                 await asyncio.to_thread(scan_hourly, symbols, server_time, self.native_boot_ms)
                 await asyncio.to_thread(confirm_hourly, server_time)
                 from app.trading.native_execution import trail_active
-                from app.trading.v093_service import record_equity_snapshot
                 await asyncio.to_thread(trail_active, server_time)
-                await asyncio.to_thread(record_equity_snapshot, server_time)
             return
         await self.prepare_live_rollover(server_time)
         await self.update_bulk_data(server_time)
@@ -828,7 +839,9 @@ class DataEngine:
     async def run_forever(self):
         self.running = True
         self.flush_task = asyncio.create_task(self.flush_quotes())
-        if not NATIVE:
+        if NATIVE:
+            self.equity_task = asyncio.create_task(self.native_equity_loop())
+        else:
             self.minute_task = asyncio.create_task(self.live_minute_loop())
         logger.info("M-CORE DATA ENGINE STARTED")
 

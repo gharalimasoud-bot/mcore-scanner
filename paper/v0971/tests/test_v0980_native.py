@@ -322,3 +322,22 @@ def test_native_entry_direction_dominance(direction,long_score,short_score,allow
     from app.trading.native_execution import direction_still_dominant
     assert direction_still_dominant({"long_score":long_score,"short_score":short_score},direction) is allowed
     assert not direction_still_dominant(None,direction)
+
+
+def test_native_equity_hourly_live_then_frozen(fresh,monkeypatch):
+    values=[1000.,0.,1.]
+    monkeypatch.setattr(service,"account_values",lambda:tuple(values))
+    assert service.record_native_live_equity(END+1000)
+    values[2]=3.
+    assert service.record_native_live_equity(END+H-1)
+    assert service.list_equity_snapshots()[-1]["equity_usd"]==1003.
+    assert not service.record_native_live_equity(END+H-1)
+    values[1]=2.; values[2]=4.
+    assert service.record_native_live_equity(END+H)
+    values[2]=5.
+    assert service.record_native_live_equity(END+H+1000)
+    points=service.list_equity_snapshots()
+    assert [p["timestamp_ms"] for p in points]==[END,END+H]
+    assert [p["equity_usd"] for p in points]==[1003.,1007.]
+    assert not service.record_native_live_equity(END+100)
+    assert service.list_equity_snapshots()==points

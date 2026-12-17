@@ -17,7 +17,7 @@ from app.signals.evaluation_repository import SIGNAL_TTL_MS, evaluation_counts, 
 from app.trading.v093_service import (
     HARD_LOSS_MARGIN_FRACTION, STRATEGY_REVISION, expire_unactivated_setups, init_v093_schema, list_v093_setups, page_v093_setup_history, list_v093_trades,
     RECONSTRUCTED_EQUITY_CUTOFF_KEY, close_v093_trade, list_equity_snapshots, record_equity_snapshot, btc_snapshot,
-    BASE_STRATEGY_REVISION, STRATEGY_REVISION, SIGNAL_MIN_OB_SCORE,
+    BASE_STRATEGY_REVISION, STRATEGY_REVISION, SIGNAL_MIN_OB_SCORE, account_values,
     SIGNAL_MIN_DIRECTION_SCORE, SIGNAL_MIN_TOTAL_SCORE,
 )
 
@@ -64,7 +64,8 @@ async def startup():
         init_native_setup_schema()
     now_ms = time.time_ns() // 1_000_000
     expire_unactivated_setups(now_ms)
-    record_equity_snapshot(now_ms)
+    if not NATIVE:
+        record_equity_snapshot(now_ms)
     ENGINE_RUNTIME["shutting_down"] = False
     ENGINE_RUNTIME["task"] = asyncio.create_task(engine_supervisor())
     logger.info("M-CORE v0.971 startup complete; fresh strategy database initialized")
@@ -265,6 +266,8 @@ def v093_overview():
     closed = [t for t in trades if t["status"] != "ACTIVE"]
     realized = sum(float(t["realized_pnl"] or 0) for t in trades)
     unrealized = sum(float(t.get("unrealized_pnl") or 0) for t in active)
+    if NATIVE:
+        _, realized, unrealized = account_values()
     margin = sum(float(t["margin_usd"] or 0) for t in active)
     open_long = sum(1 for t in active if t.get("direction") == "LONG")
     open_short = sum(1 for t in active if t.get("direction") == "SHORT")
@@ -351,6 +354,18 @@ def v093_overview():
         "best_trade": best,
         "worst_trade": worst,
     }
+
+
+@app.get("/api/v093/equity-live")
+def v093_equity_live():
+    now = time.time_ns() // 1_000_000
+    with get_db() as db:
+        rows=db.execute("""SELECT timestamp_ms,initial_equity_usd,equity_usd,
+            realized_pnl_usd,unrealized_pnl_usd,change_percent
+            FROM v093_equity_snapshots ORDER BY timestamp_ms DESC LIMIT 2""").fetchall()
+    return {"snapshots":[dict(row,hour_start_ms=row["timestamp_ms"]) for row in reversed(rows)],
+            "current_hour_ms":now//3_600_000*3_600_000,
+            "server_ms":now}
 
 
 @app.get("/api/v093/equity-history")

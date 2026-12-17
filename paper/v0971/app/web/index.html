@@ -384,6 +384,38 @@ const revisionSummaries={
 };
 const equityCanvas=$("equityChart"),equityTooltip=$("equityRevisionTooltip");
 let equityMarkerHits=[],equityPointer=null,equityView=null;
+let liveEquityPoints=[],liveEquityHour=null,liveEquityServerMs=0,liveEquityBusy=false;
+function mergeEquityPoints(points){
+ const merged=new Map(points.map(p=>[p.timestamp_ms,p]));
+ for(const p of liveEquityPoints)merged.set(p.timestamp_ms,{...merged.get(p.timestamp_ms),...p});
+ return [...merged.values()].sort((a,b)=>a.timestamp_ms-b.timestamp_ms).map(p=>({...p,live:p.timestamp_ms===liveEquityHour}));
+}
+function showLiveEquity(){
+ if(!equityView)return;
+ equityView=[mergeEquityPoints(equityView[0]),equityView[1]];
+ const points=equityView[0],last=points.at(-1);
+ if(!last)return;
+ drawEquityChart(...equityView);
+ const v=last.change_percent;
+ $("equityCurrent").textContent=(v>0?"+":"")+v.toFixed(2)+"%";
+ $("equityCurrent").className="equity-current "+(v>=0?"positive":"negative");
+ for(const [id,value] of [["overviewUpnl",last.unrealized_pnl_usd],["overviewRpnl",last.realized_pnl_usd]]){
+  $(id).textContent=usd(value);$(id).className=moneyClass(value);
+ }
+ $("equityMeta").textContent=points.length+" hourly points · "+(last.live?"LIVE · current UTC hour":"Awaiting current hour")+" · First: "+new Date(points[0].timestamp_ms).toLocaleString()+" · Latest: "+new Date(last.timestamp_ms).toLocaleString()+(points.some(p=>p.reconstructed)?" · Includes reconstructed ledger history":"");
+}
+async function pollLiveEquity(){
+ if(liveEquityBusy||document.visibilityState!=="visible")return;
+ liveEquityBusy=true;
+ try{
+  const d=await api("/api/v093/equity-live");
+  if(d.server_ms<liveEquityServerMs)return;
+  liveEquityServerMs=d.server_ms;liveEquityHour=d.current_hour_ms;liveEquityPoints=d.snapshots||[];
+  if(!equityView)equityView=[[],[]];
+  showLiveEquity();
+ }catch{if(equityView)$("equityMeta").textContent="STALE · last equity point retained";}
+ finally{liveEquityBusy=false;}
+}
 function updateEquityTooltip(){
  equityTooltip.hidden=true;
  if(!equityPointer)return;
@@ -452,8 +484,10 @@ function drawEquityChart(points,activations){
  ctx.fillStyle="#7eb6ff";
  for(const point of points){
   ctx.beginPath();
-  ctx.arc(x(point.timestamp_ms),y(point.change_percent),point===last?4:2,0,Math.PI*2);
-  ctx.fill();
+  ctx.fillStyle=point.live?"#38bdf8":"#7eb6ff";
+  if(point.live){ctx.shadowColor="#38bdf8";ctx.shadowBlur=10;}
+  ctx.arc(x(point.timestamp_ms),y(point.change_percent),point.live?5:point===last?4:2,0,Math.PI*2);
+  ctx.fill();ctx.shadowBlur=0;
  }
  const firstDate=new Date(start),lastDate=new Date(Math.max(...times));
  ctx.fillStyle="#9aabba";ctx.fillText(firstDate.toLocaleString(),left,h-8);
@@ -463,7 +497,7 @@ function drawEquityChart(points,activations){
 window.addEventListener("resize",()=>{if(equityView)drawEquityChart(...equityView)});
 let lastEquityRefresh=0;
 async function loadEquityHistory(){
- const d=await api("/api/v093/equity-history?hourly=true"),points=d.snapshots||[];
+ const d=await api("/api/v093/equity-history?hourly=true"),points=mergeEquityPoints(d.snapshots||[]);
  const activations=d.activations||[];
  equityView=[points,activations];
  drawEquityChart(...equityView);
@@ -482,6 +516,7 @@ async function loadEquityHistory(){
  }else{
   $("equityCurrent").textContent="—";$("equityMeta").textContent="No hourly equity snapshots yet.";
  }
+ if(liveEquityPoints.length)showLiveEquity();
 }
 function updateUtcClock(){
  const el=$("utcClock");
@@ -522,8 +557,8 @@ async function loadOverview(){
    </div>
   </section>`;
  const upnl=Number(d.unrealized_pnl_usd||0),rpnl=Number(d.realized_pnl_usd||0);
- $("overviewUpnl").textContent=usd(upnl);$("overviewUpnl").className=moneyClass(upnl);
- $("overviewRpnl").textContent=usd(rpnl);$("overviewRpnl").className=moneyClass(rpnl);
+ if(!liveEquityPoints.length){$("overviewUpnl").textContent=usd(upnl);$("overviewUpnl").className=moneyClass(upnl);
+ $("overviewRpnl").textContent=usd(rpnl);$("overviewRpnl").className=moneyClass(rpnl);}
  const best=d.best_trade,worst=d.worst_trade;
  $("bestSummary").textContent=best?`${String(best.symbol||"").replace(/-SWAP-USDT$/i,"")} · ${usd(best.realized_pnl_usd)}`:"No closed trades yet";
  $("worstSummary").textContent=worst?`${String(worst.symbol||"").replace(/-SWAP-USDT$/i,"")} · ${usd(worst.realized_pnl_usd)}`:"No closed trades yet";
@@ -874,5 +909,5 @@ $("tabs").addEventListener("click",e=>{const b=e.target.closest("[data-page]");i
 $("refresh").onclick=()=>refresh(true);$("signalReload").onclick=()=>loadSignals().then(()=>{lastSignalsRefresh=Date.now();});$("activeReload").onclick=()=>loadTrades();$("historyReload").onclick=()=>{loadHistory();};
 $("historyDownload").onclick=()=>{const params=new URLSearchParams();const from=$("historyStart").value;const to=$("historyEnd").value;if(from)params.set("start_ms",String(new Date(from).getTime()));if(to)params.set("end_ms",String(new Date(to).getTime()));if(from&&to&&new Date(to)<new Date(from)){alert("End date must be after start date.");return;}window.location.href="/api/v961/history/export"+(params.toString()?"?"+params.toString():"");};
 updateUtcClock();setInterval(updateUtcClock,1000);
-refresh(true);setInterval(()=>{if(document.visibilityState!=="visible")return;refresh();},1000);
+refresh(true);pollLiveEquity();setInterval(pollLiveEquity,1000);setInterval(()=>{if(document.visibilityState!=="visible")return;refresh();},1000);
 </script></body></html>

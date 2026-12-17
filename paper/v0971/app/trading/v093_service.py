@@ -325,6 +325,45 @@ def record_equity_snapshot(timestamp_ms: int) -> bool:
     return True
 
 
+def record_native_live_equity(timestamp_ms: int | None = None) -> bool:
+    """Update only the current UTC hour. Previous hourly points are immutable.
+
+    Production calls use the clock before and after the sample, so a sample
+    spanning an hour boundary is discarded instead of mislabelled.
+    """
+    sampled_at = time.time_ns() // 1_000_000 if timestamp_ms is None else timestamp_ms
+    bucket = sampled_at // 3_600_000 * 3_600_000
+    with get_db() as db:
+        initial, realized, unrealized = account_values()
+        equity = initial + realized + unrealized
+        if initial <= 0 or not all(isfinite(x) for x in (initial,realized,unrealized,equity)):
+            return False
+        cutoff = db.execute("SELECT value FROM trading_meta WHERE key=?", (RECONSTRUCTED_EQUITY_CUTOFF_KEY,)).fetchone()
+        if cutoff and bucket <= int(cutoff[0]):
+            return False
+        last = db.execute("SELECT timestamp_ms FROM v093_equity_snapshots ORDER BY timestamp_ms DESC LIMIT 1").fetchone()
+        if last and bucket < int(last[0]):
+            return False
+        if timestamp_ms is None and time.time_ns() // 1_000_000 // 3_600_000 * 3_600_000 != bucket:
+            return False
+        change = (equity/initial-1)*100
+        cursor = db.execute("""
+            INSERT INTO v093_equity_snapshots
+            (timestamp_ms,initial_equity_usd,equity_usd,realized_pnl_usd,unrealized_pnl_usd,change_percent)
+            VALUES(?,?,?,?,?,?)
+            ON CONFLICT(timestamp_ms) DO UPDATE SET
+                initial_equity_usd=excluded.initial_equity_usd,
+                equity_usd=excluded.equity_usd,
+                realized_pnl_usd=excluded.realized_pnl_usd,
+                unrealized_pnl_usd=excluded.unrealized_pnl_usd,
+                change_percent=excluded.change_percent
+            WHERE v093_equity_snapshots.realized_pnl_usd!=excluded.realized_pnl_usd
+               OR v093_equity_snapshots.unrealized_pnl_usd!=excluded.unrealized_pnl_usd
+               OR v093_equity_snapshots.initial_equity_usd!=excluded.initial_equity_usd
+        """,(bucket,initial,equity,realized,unrealized,change))
+        return cursor.rowcount>0
+
+
 def list_equity_snapshots() -> list[dict]:
     with get_db() as db:
         rows = db.execute("""
