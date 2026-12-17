@@ -86,6 +86,7 @@ def compute_evaluation(symbol,source_timestamp,db_path=None):
         "coverage_percent": result["coverage_percent"],
         "scoring_version": result["scoring_version"],
         "evidence": result["evidence"],
+        "target_profile": result.get("target_profile"),
     }
     for direction in ("long", "short"):
         evaluation[f"{direction}_score"] = result[direction].get("score")

@@ -36,7 +36,7 @@ def net_per_unit(entry, target, sign):
     return sign*(target-entry)-FEE_RATE*(entry+target)
 
 
-def structural_plan(symbol, ob, entry, now, margin, risk_fraction):
+def structural_plan(symbol, ob, entry, now, margin, risk_fraction, target_context=None):
     """Existing confirmed pivots and ATR, never historical or fictitious fills."""
     if not 0<risk_fraction<=HARD_LOSS:
         raise ValueError("risk fraction must be in (0,0.25]")
@@ -70,6 +70,16 @@ def structural_plan(symbol, ob, entry, now, margin, risk_fraction):
     risk=-quantity*net_per_unit(entry,stop,sign)
     if not 0<risk<=budget+1e-10:
         return None,"INVALID_RISK_PLAN"
+    if target_context is not None:
+        from app.trading.smart_targets import choose_targets
+        from app.market.candle_repository import load_closed_candles
+        daily=load_closed_candles(symbol,"1d",now,limit=30)
+        targets,details=choose_targets(m15,h1,h4,daily,target_context.get("profile"),entry,sign,
+                                       quantity,risk,target_context["gap"],now)
+        target_context["details"]=details
+        if not targets:
+            return None,"NO_C1_QUALIFIED_TP1"
+        return (stop,targets,risk),None
     levels=[]
     for rows,tf in ((h1,"1h"),(h4,"4h")):
         for pivot in structure.confirmed_pivots(rows,tf):
@@ -279,7 +289,14 @@ def _activate(db,setup,price,book,now,risk_fraction,live=False):
     if margin<=0 or sum(ledger.remaining_margin_usd(r) for r in active)+margin>equity*MAX_MARGIN_FRACTION:
         return _entry_reject(db,setup,"MARGIN_CAPACITY",stamp)
     ob=ledger._ob_from_row(setup)
-    plan,reason=structural_plan(setup["symbol"],ob,price,stamp,margin,risk_fraction)
+    import os
+    target_context=None
+    if os.environ.get("MCORE_TARGET_ENGINE","LEGACY")=="C1":
+        same=evaluation.get(direction.lower()+"_score")
+        other=evaluation.get(("short" if direction=="LONG" else "long")+"_score")
+        target_context={"gap":same-other,"profile":evaluation.get("target_profile")}
+    args=(setup["symbol"],ob,price,stamp,margin,risk_fraction)
+    plan,reason=structural_plan(*args,target_context) if target_context is not None else structural_plan(*args)
     if plan is None:
         return _entry_reject(db,setup,reason or "PLAN_UNAVAILABLE",stamp,{"entry":price})
     if live and not quote_valid(book,time.time_ns()//1_000_000):
@@ -311,7 +328,9 @@ def _activate(db,setup,price,book,now,risk_fraction,live=False):
         (stamp,margin,trade.trade_id,stop,stamp,json.dumps(targets),setup["ob_id"]))
     ledger._record_setup_event(setup["ob_id"],"TRADE_ACTIVATED",stamp,
         {"trade_id":trade.trade_id,"entry":price,"margin_usd":margin,"initial_risk":risk,
-         "targets":targets,"stop":stop,"execution_quote":"ASK" if sign==1 else "BID"})
+         "targets":targets,"stop":stop,"execution_quote":"ASK" if sign==1 else "BID",
+         "target_engine":"C1" if target_context is not None else "LEGACY",
+         "target_details":target_context.get("details",[]) if target_context is not None else []})
     ledger._save_trade(trade,stamp,[{"type":"INITIAL_STOP_SET","timestamp":stamp,"stop":stop,
         "risk":risk},{"type":"ENTRY","timestamp":stamp,"price":price}])
     return True

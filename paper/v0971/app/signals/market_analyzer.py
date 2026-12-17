@@ -199,5 +199,6 @@ def analyze_symbol(symbol, server_time, config=None):
         "source_timestamp": timestamps["multi_timeframe"],
         "candle_counts": counts,
         "btc_bias": btc_bias,
+        "target_profile": {"poc":frvp["poc"]["price"],"vah":frvp["vah"],"val":frvp["val"]} if frvp else None,
         **result,
     }
