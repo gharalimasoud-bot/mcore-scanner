@@ -132,7 +132,11 @@ def engine_status():
             "contracts": len(engine.contracts) if engine else 0,
             "websocket_connected": bool(ws and ws.connected),
             "websocket_stale": bool(not ws or not ws.last_message_ms or int(time.time()*1000)-ws.last_message_ms>30_000),
-            "websocket_last_message_ms": ws.last_message_ms if ws else None}
+            "websocket_last_message_ms": ws.last_message_ms if ws else None,
+            "websocket_reconnects": ws.reconnects if ws else 0,
+            "websocket_receive_timeouts": ws.receive_timeouts if ws else 0,
+            "websocket_heartbeat_errors": ws.heartbeat_errors if ws else 0,
+            "websocket_last_disconnect_reason": ws.last_disconnect_reason if ws else None}
 
 
 @app.get("/api/market/prices/stream")

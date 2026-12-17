@@ -20,17 +20,22 @@ class ToobitMarketWebSocket:
         self.running = False
         self.connected = False
         self.last_message_ms = None
+        self.reconnects = 0
+        self.receive_timeouts = 0
+        self.heartbeat_errors = 0
+        self.last_disconnect_reason = None
 
     async def run_forever(self):
         self.running = True
         delay = 1
         while self.running:
             try:
-                async with websockets.connect(WS_URL, ping_interval=None, close_timeout=2, max_size=8*1024*1024, ssl=ssl.create_default_context(cafile=certifi.where())) as ws:
+                async with websockets.connect(WS_URL, ping_interval=None, open_timeout=10, close_timeout=2, max_size=8*1024*1024, ssl=ssl.create_default_context(cafile=certifi.where())) as ws:
                     self.connected = True
                     if self.on_connection:
                         self.on_connection(True)
-                    delay = 1
+                    connected_at = time.monotonic()
+                    self.last_message_ms = None
                     await ws.send(json.dumps({"topic":"wholeBookTicker","event":"sub"}))
                     await ws.send(json.dumps({"topic":"wholeRealTime","event":"sub"}))
                     symbols = self.symbols_provider()
@@ -42,8 +47,17 @@ class ToobitMarketWebSocket:
                                 "topic":topic,"event":"sub","params":{"binary":"false"}}))
                     heartbeat = asyncio.create_task(self._heartbeat(ws))
                     try:
-                        while True:
-                            raw = await asyncio.wait_for(ws.recv(), timeout=45)
+                        while self.running:
+                            if heartbeat.done():
+                                heartbeat.result()
+                                raise ConnectionError("Heartbeat terminated")
+                            try:
+                                raw = await asyncio.wait_for(ws.recv(), timeout=45)
+                            except asyncio.TimeoutError:
+                                self.receive_timeouts += 1
+                                raise
+                            if time.monotonic()-connected_at>=60:
+                                delay=1
                             try:
                                 self.last_message_ms = time.time_ns() // 1_000_000
                                 payload = json.loads(raw)
@@ -59,19 +73,30 @@ class ToobitMarketWebSocket:
                         await asyncio.gather(heartbeat, return_exceptions=True)
             except asyncio.CancelledError:
                 raise
-            except Exception:
-                log.exception("Toobit WS disconnected; reconnecting")
+            except Exception as exc:
+                self.last_disconnect_reason=type(exc).__name__+": "+str(exc)
+                if self.running:
+                    self.reconnects+=1
+                    log.warning("Toobit WS disconnected; retry in %ss: %s",delay,self.last_disconnect_reason)
             finally:
                 if self.connected and self.on_connection:
                     self.on_connection(False)
                 self.connected = False
+            if not self.running:
+                break
             await asyncio.sleep(delay)
             delay = min(delay * 2, 30)
 
     async def _heartbeat(self, ws):
         while True:
             await asyncio.sleep(25)
-            await ws.send(json.dumps({"ping": int(time.time()*1000)}))
+            try:
+                await asyncio.wait_for(ws.send(json.dumps({"ping": int(time.time()*1000)})),timeout=5)
+            except Exception:
+                self.heartbeat_errors+=1
+                # Closing unblocks the receiver and triggers a new subscription.
+                await ws.close()
+                raise
 
     def stop(self):
         self.running = False

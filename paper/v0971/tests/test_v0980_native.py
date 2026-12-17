@@ -595,3 +595,21 @@ def test_native_book_coverage_distinguishes_ages():
             e.execution_pool.shutdown(wait=True)
             await e.api.close()
     asyncio.run(run())
+
+
+def test_websocket_stop_interrupts_retry(monkeypatch):
+    import asyncio
+    from app.exchange import toobit_ws as mod
+    async def run():
+        client=mod.ToobitMarketWebSocket(lambda:[],lambda p:None)
+        class Failed:
+            async def __aenter__(self):
+                client.stop()
+                raise TimeoutError("test")
+            async def __aexit__(self,*args):
+                return False
+        monkeypatch.setattr(mod.websockets,"connect",lambda *a,**k:Failed())
+        await asyncio.wait_for(client.run_forever(),timeout=.5)
+        assert not client.connected
+        assert "TimeoutError" in client.last_disconnect_reason
+    asyncio.run(run())

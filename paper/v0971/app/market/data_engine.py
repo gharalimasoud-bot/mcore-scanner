@@ -387,7 +387,9 @@ class DataEngine:
             await asyncio.sleep(.8)
 
     async def close(self):
+        started=time.monotonic()
         self.running = False
+        logger.info("Engine shutdown started")
         if self.ws_task and not self.ws_task.done():
             self.ws_client.stop()
             self.ws_task.cancel()
@@ -396,9 +398,8 @@ class DataEngine:
             self.bulk_task.cancel()
             await asyncio.gather(self.bulk_task, return_exceptions=True)
             self.bulk_task = None
-        if self.evaluation_pool is not None:
-            pool,self.evaluation_pool=self.evaluation_pool,None
-            await asyncio.to_thread(pool.shutdown,wait=True,cancel_futures=True)
+        # Drain execution before waiting for the read-only scoring process.
+        # No queued entry may open after running is cleared.
         if self.execution_task:
             await self.execution_queue.put(None)
             await self.execution_task
@@ -406,6 +407,9 @@ class DataEngine:
         if self.execution_pool:
             self.execution_pool.shutdown(wait=True)
             self.execution_pool = None
+        if self.evaluation_pool is not None:
+            pool,self.evaluation_pool=self.evaluation_pool,None
+            await asyncio.to_thread(pool.shutdown,wait=True,cancel_futures=True)
         if self.equity_task:
             await asyncio.gather(self.equity_task, return_exceptions=True)
             self.equity_task = None
@@ -421,6 +425,7 @@ class DataEngine:
         if self.pending_prices or self.pending_books or self.pending_klines:
             await asyncio.to_thread(self._persist_quotes,self.pending_prices,self.pending_books,self.pending_klines)
         await self.api.close()
+        logger.info("Engine shutdown completed | elapsed_ms=%.1f",(time.monotonic()-started)*1000)
 
     async def fetch_market(self, server_time):
         snapshot = await market_snapshot(
