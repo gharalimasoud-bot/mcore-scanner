@@ -376,3 +376,10 @@ def test_native_wide_stop_is_capped(monkeypatch,side,entry,lo,hi,target):
 ])
 def test_native_capacity_requires_secured_stop(side,stop,index,expected):
     assert service.native_capacity_released(side,100,stop,index) is expected
+
+
+def test_native_pending_setup_serialization(fresh):
+    pending()
+    rows=service._serialize_setup_rows([setup_row()])
+    assert rows[0]["status"]==native.PENDING
+    assert "remaining_margin_usd" not in rows[0]

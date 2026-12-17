@@ -1158,9 +1158,6 @@ def _serialize_setup_rows(rows) -> list[dict]:
     result = []
     for r in rows:
         d = dict(r)
-        if NATIVE:
-            d["capacity_released"] = int(native_capacity_released(d["direction"], d["entry_price"], d["stop_loss"], d["target_index"]))
-            d["remaining_margin_usd"] = remaining_margin_usd(d)
         d["strategy_revision"] = BASE_STRATEGY_REVISION
         d.pop("leverage", None)
         d["score_parts"] = json.loads(d.pop("score_json") or "{}")
@@ -1246,6 +1243,9 @@ def list_v093_trades(status: str | None = None, *, include_marks: bool = True) -
     result = []
     for r in rows:
         d = dict(r)
+        if NATIVE:
+            d["capacity_released"] = int(native_capacity_released(d["direction"], d["entry_price"], d["stop_loss"], d["target_index"]))
+            d["remaining_margin_usd"] = remaining_margin_usd(d)
         d["strategy_revision"] = BASE_STRATEGY_REVISION
         d["entry_fee"] = d["entry_price"] * d["initial_quantity"] * FEE_RATE
         d["total_fees"] = d["entry_fee"] + d["exit_fees"]
