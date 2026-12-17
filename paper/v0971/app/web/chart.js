@@ -137,12 +137,13 @@ function start() {
       paintLights();renderOverlays();
     }catch{paintLights()}finally{signalEvidencePending=false;}
   }
-  const countdown=element("candle-countdown"), countdownPrice=element("countdown-price"), countdownTimes=element("countdown-times");
+  const countdown=element("candle-countdown"), countdownTimes=element("countdown-times");
   let clockOffset=null, clockSampleAt=0, countdownSecond=-1, countdownInterval="";
   const countdownRows=["1d","4h","1h","15m"].map(tf=>{
     const label=document.createElement("span"), value=document.createElement("span");
     label.textContent=tf.toUpperCase();value.className="clock";
-    countdownTimes.append(label,value);return {tf,label,value};
+    const pair=document.createElement("span");pair.className="timer-pair";
+    pair.append(label,value);countdownTimes.append(pair);return {tf,label,value};
   });
   function observeServerClock(sent){
     if(!known(sent)||sent<=0)return;
@@ -153,7 +154,7 @@ function start() {
     }
   }
   function updateCountdown(){
-    if(!state||!known(titlePrice)){countdown.hidden=true;return;}
+    if(!state){countdown.hidden=true;return;}
     const now=Date.now()-(clockOffset??0);
     const second=Math.floor(now/1000);
     if(second!==countdownSecond||interval!==countdownInterval){
@@ -166,14 +167,7 @@ function start() {
         label.classList.toggle("selected",tf===interval);value.classList.toggle("selected",tf===interval);
       }
     }
-    countdownPrice.textContent=decimal(titlePrice)+(titleFresh?"":" · STALE");
-    countdown.classList.toggle("stale",!titleFresh);
     countdown.hidden=false;
-    const height=chart.paneSize(0).height;
-    const y=candles.priceToCoordinate(titlePrice);
-    // Keep the entire label inside the price pane, even when price is off-screen.
-    const top=known(y)?y+12:8;
-    countdown.style.top=Math.max(4,Math.min(top,Math.max(4,height-countdown.offsetHeight-4)))+"px";
   }
   setInterval(updateCountdown,250);
   document.addEventListener("visibilitychange",()=>{if(!document.hidden)updateCountdown();});
