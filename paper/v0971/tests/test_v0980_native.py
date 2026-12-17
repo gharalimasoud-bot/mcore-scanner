@@ -383,3 +383,51 @@ def test_native_pending_setup_serialization(fresh):
     rows=service._serialize_setup_rows([setup_row()])
     assert rows[0]["status"]==native.PENDING
     assert "remaining_margin_usd" not in rows[0]
+
+
+@pytest.mark.parametrize("side,stop,wick,close,breach",[
+    ("LONG",99,98,99.5,98.8),
+    ("SHORT",101,102,100.5,101.2),
+])
+def test_native_stop_waits_for_closed_15m(fresh,side,stop,wick,close,breach):
+    from app.trading.native_execution import confirmed_stop_close
+    t=Trade("confirm",SYMBOL,side,100,50,LEVERAGE)
+    t.initial_stop=t.stop=stop
+    t.targets=[110] if side=="LONG" else [90]
+    t.realized_pnl=-100*t.initial_quantity*FEE_RATE
+    t.stop_updates=[{"timestamp":END+1,"stop":stop}]
+    book=lambda price,ts:(price,price+.01,ts,ts) if side=="LONG" else (price-.01,price,ts,ts)
+    assert execute_quote(t,book(wick,END+2),END+2)==[]
+    add("15m",END,close=close,high=max(102,close),low=min(98,close),op=100)
+    with database.get_db() as db:
+        assert confirmed_stop_close(db,t,END+1,END+M) is None
+    add("15m",END+M,close=breach,high=103,low=97,op=100)
+    with database.get_db() as db:
+        assert confirmed_stop_close(db,t,END+1,END+2*M-1) is None
+        confirmed=confirmed_stop_close(db,t,END+1,END+2*M)
+    assert confirmed["confirmed_at_ms"]==END+2*M
+    events=execute_quote(t,book(breach,END+2*M+1),END+2*M+1,confirmed)
+    assert events[0]["type"]=="STOP_LOSS"
+    assert t.status=="STOPPED OUT"
+    assert events[0]["confirmation_15m"]["candle_close"]==breach
+
+def test_native_stale_other_quote_does_not_block(fresh,monkeypatch):
+    from app.trading import native_execution as e
+    pending()
+    add("15m",END)
+    native.confirm_hourly(END+M)
+    stamp=END+M+2
+    monkeypatch.setattr(service,"get_evaluation_for_source",lambda *a:{"long_score":70,"short_score":20})
+    monkeypatch.setattr(service,"btc_snapshot",lambda *a:{"intervals":{tf:{"status":"VALID"} for tf in ("1h","4h","1d")},"long_slots":3,"short_slots":1})
+    monkeypatch.setattr(e,"structural_plan",lambda *a:((98,[104],5),None))
+    # Insert another valid trade and a deliberately old executable mark.
+    with database.get_db() as db:
+        db.execute("""INSERT INTO ob_setups(ob_id,symbol,direction,ob_high,ob_low,entry,score,score_json,created_at_ms,bos_swing_price,status)
+            VALUES('other','OTHER','LONG',100,98,100,70,'{}',?,105,'ACTIVE')""",(END,))
+        db.execute("""INSERT INTO v093_trades(trade_id,ob_id,symbol,direction,entry_price,margin_usd,leverage,
+            initial_quantity,remaining_quantity,initial_stop,stop_loss,targets_json,target_index,realized_pnl,status,opened_at_ms,stop_updates_json)
+            VALUES('other','other','OTHER','LONG',100,50,5,2.5,2.5,98,98,'[104]',0,-.2,'ACTIVE',?,'[]')""",(END,))
+        db.execute("""INSERT INTO market_tickers(symbol,bid,ask,last_price,event_time_ms,updated_at_ms)
+            VALUES('OTHER',100,100.1,100,?,?)""",(END,END))
+    e.process_native_books({SYMBOL:(100.1,100.2,stamp,stamp)},{SYMBOL:(99.4,99.5,stamp-1,stamp-1)},stamp,True,.25)
+    assert setup_row()["status"]=="ACTIVE"

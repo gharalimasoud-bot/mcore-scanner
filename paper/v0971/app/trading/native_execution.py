@@ -139,7 +139,23 @@ def _tighten(trade,stop,stamp,reason):
     return {"type":"STOP_UPDATED",**update}
 
 
-def execute_quote(trade, book, now):
+def confirmed_stop_close(db, trade, opened_at, as_of):
+    """First closed 15m breach after the current stop became effective."""
+    if trade.stop is None:
+        return None
+    effective=max(opened_at, max((u.get("timestamp", opened_at) for u in trade.stop_updates), default=opened_at))
+    comparator="<" if trade.direction=="LONG" else ">"
+    row=db.execute(f"""SELECT timestamp,close FROM candles
+        WHERE symbol=? AND interval='15m' AND timestamp>=?
+        AND timestamp<=? AND close {comparator} ?
+        ORDER BY timestamp LIMIT 1""",
+        (trade.symbol,effective//M15*M15,as_of//M15*M15-M15,trade.stop)).fetchone()
+    if row is None:
+        return None
+    return {"confirmed_at_ms":row["timestamp"]+M15,"candle_close":row["close"],"stop":trade.stop}
+
+
+def execute_quote(trade, book, now, confirmed_stop=None):
     """Modify the existing Trade instance; caller persists events atomically."""
     if trade.status!="ACTIVE" or trade.stop is None or not quote_valid(book,now):
         return []
@@ -148,11 +164,12 @@ def execute_quote(trade, book, now):
     price=bid if sign==1 else ask
     net=net_liquidation_pnl(trade.entry,sign,trade.remaining_quantity,trade.realized_pnl,price)
     hard=net<=-HARD_LOSS*trade.margin_usd
-    if hard or sign*(price-trade.stop)<=0:
+    if hard or (confirmed_stop is not None and confirmed_stop["confirmed_at_ms"]<=stamp):
         pnl=trade._close_fraction(1,price)
         trade.status="STOPPED OUT"
         return [{"type":"HARD_LOSS_25_PERCENT_MARGIN" if hard else "STOP_LOSS",
-                 "timestamp":stamp,"price":price,"pnl":pnl,"net_pnl":trade.realized_pnl}]
+                 "timestamp":stamp,"price":price,"pnl":pnl,"net_pnl":trade.realized_pnl,
+                 **({"confirmation_15m":confirmed_stop} if not hard else {})}]
     events=[]
     while trade.target_index<len(trade.targets) and sign*(price-trade.targets[trade.target_index])>=0:
         i=trade.target_index
@@ -182,6 +199,8 @@ def trail_active(now):
             WHERE status='ACTIVE' AND target_index>=2 AND stop_loss IS NOT NULL""").fetchall()
         for row in rows:
             trade=ledger._load_trade(row["trade_id"])
+            if confirmed_stop_close(db,trade,row["opened_at_ms"],now) is not None:
+                continue  # Do not replace a breached stop before the next executable quote.
             candles=closed_source(row["symbol"],"15m",now,M15)
             if not candles:
                 continue
@@ -247,10 +266,14 @@ def _activate(db,setup,price,book,now,risk_fraction,live=False):
         return _entry_reject(db,setup,"BTC_ALIGNMENT_UNAVAILABLE",stamp)
     if sum(r["direction"]==direction for r in used)>=slots[direction.lower()+"_slots"]:
         return _entry_reject(db,setup,"DIRECTION_CAPACITY_FULL",stamp)
+    # Other held markets may be quiet. Their last valid executable marks
+    # remain available for equity; the entry market itself must be fresh.
+    if not quote_valid(book,now):
+        return _entry_reject(db,setup,"ENTRY_QUOTE_STALE",stamp)
     for row in active:
-        quote=db.execute("SELECT updated_at_ms,bid,ask FROM market_tickers WHERE symbol=?",(row["symbol"],)).fetchone()
-        if not quote or not 0<=now-quote["updated_at_ms"]<=QUOTE_AGE or not quote["bid"] or not quote["ask"]:
-            return _entry_reject(db,setup,"ACTIVE_QUOTE_STALE",stamp)
+        quote=db.execute("SELECT bid,ask FROM market_tickers WHERE symbol=?",(row["symbol"],)).fetchone()
+        if not quote or not all(v is not None and isfinite(v) and v>0 for v in quote) or quote["bid"]>quote["ask"]:
+            return _entry_reject(db,setup,"ACTIVE_QUOTE_MISSING",stamp,{"symbol":row["symbol"]})
     equity=sum(ledger.account_values())
     margin=equity*MARGIN_FRACTION
     if margin<=0 or sum(ledger.remaining_margin_usd(r) for r in active)+margin>equity*MAX_MARGIN_FRACTION:
@@ -315,7 +338,8 @@ def process_native_books(books, previous, now, entry_enabled, risk_fraction, lab
             last=db.execute("SELECT MAX(timestamp_ms) FROM v093_trade_events WHERE trade_id=?",(trade.trade_id,)).fetchone()[0]
             if last is not None and book[2]<=last:
                 continue
-            events=execute_quote(trade,book,time.time_ns()//1_000_000 if live else now)
+            confirmation=confirmed_stop_close(db,trade,row["opened_at_ms"],book[2])
+            events=execute_quote(trade,book,time.time_ns()//1_000_000 if live else now,confirmation)
             if events:
                 ledger._save_trade(trade,book[2],events)
         for row in waiting:
