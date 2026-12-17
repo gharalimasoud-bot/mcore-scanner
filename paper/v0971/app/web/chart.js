@@ -42,6 +42,8 @@ function start() {
     grid:{vertLines:{color:"#202b3b"}, horzLines:{color:"#202b3b"}},
     rightPriceScale:{borderColor:"#344458",minimumWidth:76},
     timeScale:{timeVisible:true, secondsVisible:false, borderColor:"#344458"},
+    handleScroll:{mouseWheel:false,pressedMouseMove:true,horzTouchDrag:true,vertTouchDrag:false},
+    handleScale:{mouseWheel:false,pinch:true,axisPressedMouseMove:{time:true,price:true}},
   });
   const candles = chart.addSeries(library.CandlestickSeries, {
     upColor:colors.reward, downColor:colors.risk, borderVisible:false,
@@ -70,12 +72,52 @@ function start() {
   const enabled=name=>!!controls.querySelector('input[value="'+name+'"]')?.checked;
   const rsiPlot=element("rsi-plot"), rsiPanel=element("rsi-panel");
   let rsiChart=null,rsiSeries=[],syncing=false;
-  function syncRsiRange(range=chart.timeScale().getVisibleRange()){
-    if(!rsiChart||rsiPanel.hidden||!range||syncing)return;
+  // Price chart owns the viewport. The RSI pane follows its spacing and
+  // right edge without feeding back a second visible-range resize.
+  function syncRsiRange(){
+    if(!rsiChart||rsiPanel.hidden||syncing)return;
+    const source=chart.timeScale(),target=rsiChart.timeScale();
+    const range=source.getVisibleRange();
+    if(!range)return;
     syncing=true;
-    try{rsiChart.timeScale().setVisibleRange(range)}catch{}finally{syncing=false}
+    try{
+      const opt=source.options();
+      target.applyOptions({barSpacing:opt.barSpacing,rightOffset:opt.rightOffset});
+      target.setVisibleRange(range);
+    }catch{}finally{syncing=false}
   }
-  chart.timeScale().subscribeVisibleTimeRangeChange(syncRsiRange);
+  chart.timeScale().subscribeVisibleLogicalRangeChange(syncRsiRange);
+  function wheelPan(event){
+    // Trackpad horizontal scrolling and ordinary wheel scrolling pan.
+    // Ctrl/Meta + wheel remains deliberate zoom.
+    if(event.ctrlKey||event.metaKey){
+      event.preventDefault();
+      const scale=chart.timeScale(),old=scale.options().barSpacing;
+      scale.applyOptions({barSpacing:Math.max(.5,Math.min(100,old*Math.exp(-event.deltaY*.002)))});
+      syncRsiRange();return;
+    }
+    const delta=Math.abs(event.deltaX)>Math.abs(event.deltaY)?event.deltaX:event.deltaY;
+    if(!delta)return;
+    event.preventDefault();
+    const scale=chart.timeScale(),unit=event.deltaMode===1?16:event.deltaMode===2?plot.clientWidth:1;
+    scale.scrollToPosition(scale.scrollPosition()-delta*unit/Math.max(.5,scale.options().barSpacing),false);
+    syncRsiRange();
+  }
+  plot.addEventListener("wheel",wheelPan,{passive:false});
+  rsiPlot.addEventListener("wheel",wheelPan,{passive:false});
+  let rsiDrag=null;
+  rsiPlot.addEventListener("pointerdown",event=>{
+    if(event.pointerType==="touch"||event.button!==0)return;
+    rsiDrag={id:event.pointerId,x:event.clientX,position:chart.timeScale().scrollPosition()};
+    rsiPlot.setPointerCapture(event.pointerId);
+  });
+  rsiPlot.addEventListener("pointermove",event=>{
+    if(!rsiDrag||rsiDrag.id!==event.pointerId)return;
+    const scale=chart.timeScale();
+    scale.scrollToPosition(rsiDrag.position+(event.clientX-rsiDrag.x)/Math.max(.5,scale.options().barSpacing),false);
+    syncRsiRange();
+  });
+  for(const name of ["pointerup","pointercancel","lostpointercapture"])rsiPlot.addEventListener(name,()=>{rsiDrag=null});
   function showRsi(show){
     const changed=rsiPanel.hidden===show;
     rsiPanel.hidden=!show;
@@ -87,14 +129,10 @@ function start() {
         rightPriceScale:{borderColor:"#344458",minimumWidth:76,scaleMargins:{top:.05,bottom:.05},autoScale:true},
         timeScale:{timeVisible:true,borderColor:"#344458"},
         grid:{vertLines:{color:"#202b3b"},horzLines:{color:"#293747"}},
-        handleScale:{axisPressedMouseMove:{time:true,price:false},mouseWheel:true,pinch:true},
-      });
-      rsiChart.timeScale().subscribeVisibleTimeRangeChange(range=>{
-        if(!range||syncing||rsiPanel.hidden)return;
-        syncing=true;try{chart.timeScale().setVisibleRange(range)}catch{}finally{syncing=false}
+        handleScroll:false,handleScale:false,
       });
     }
-    if(changed&&show)requestAnimationFrame(()=>syncRsiRange());
+    if(changed&&show)requestAnimationFrame(syncRsiRange);
   }
   function clearOverlays(){
     for(const s of overlaySeries)chart.removeSeries(s);
@@ -140,9 +178,9 @@ function start() {
     const symbol=String(state.symbol||"").replace(/-SWAP-USDT$/i,"");
     document.title=symbol+" · "+(known(titlePrice)?decimal(titlePrice):"—")+(titleFresh?"":" · STALE");
   }
-  function line(points,color,title,step=false){
+  function line(points,color,title,curved=false){
     if(points.length<2)return;
-    const series=chart.addSeries(library.LineSeries,{color,lineWidth:1,title,priceLineVisible:false,lastValueVisible:false,lineType:step?1:0,crosshairMarkerVisible:false});
+    const series=chart.addSeries(library.LineSeries,{color,lineWidth:curved?2:1,title,priceLineVisible:false,lastValueVisible:false,lineType:curved?2:0,crosshairMarkerVisible:false});
     series.setData(points);overlaySeries.push(series);
   }
   function level(value,title,color){
@@ -161,16 +199,13 @@ function start() {
     if(!overlays){markers.setMarkers(baseMarkers);redraw();return;}
     const o=overlays, mapTime=t=>time(t*1000);
     const sortedPoints=pts=>[...new Map(pts.map(p=>[mapTime(p.time),{time:mapTime(p.time),value:p.value}])).values()].sort((a,b)=>a.time-b.time);
-    // SMA values become available at the source candle close, never earlier.
+    // Draw the actual closed-source SMA samples, not repeated stair-step
+    // values on every lower-timeframe candle. Curves are visual only.
     if(enabled("sma"))for(const [tf,pts] of Object.entries(o.sma)){
-      const d=durations[interval], source=durations[tf];
-      if(source<d)continue;
-      let j=0,last=null;const data=[];
-      for(const t of [...bars.keys(),...(live?[live.time]:[])]){
-        while(j<pts.length&&pts[j].time<=t){last=pts[j++].value}
-        if(last!==null)data.push({time:t,value:last});
-      }
-      line(data,tint(aligned("sma_"+tf)),"SMA50 "+tf,true);
+      if(durations[tf]<durations[interval])continue;
+      const available=new Set([...bars.keys(),...(live?[live.time]:[])]);
+      const data=sortedPoints(pts).filter(p=>available.has(p.time));
+      line(data,tint(aligned("sma_"+tf)),"SMA50 "+tf.toUpperCase(),true);
     }
     if(enabled("daily")&&o.daily){for(const k of ["pdh","pdl","pdm"])level(o.daily[k],k.toUpperCase(),tint(earned("daily_levels")))}
     if(enabled("premium")&&o.premium){
