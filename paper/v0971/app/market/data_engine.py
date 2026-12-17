@@ -1,5 +1,6 @@
 import asyncio
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
 import os
@@ -127,6 +128,7 @@ class DataEngine:
         self.last_v093_strategy_cycle = 0.0
 
         self.retry_after = {}
+        self.inflight_updates = set()
         self.evaluation_attempted = {}
         self.running = False
         self.ws_client = None
@@ -144,20 +146,64 @@ class DataEngine:
             'book_processing_ms','book_receipt_to_done_ms','book_venue_to_receipt_ms',
             'price_flush_ms','bulk_ms','priority_15m_ms','evaluation_ms')}
         self.last_priority_check = 0.0
+        self.execution_queue = asyncio.Queue(maxsize=256)
+        self.execution_task = None
+        self.execution_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mcore-execution") if NATIVE else None
+        self.execution_backpressure = 0
+        self.execution_errors = 0
+        self.connection_generation = 0
+        self.performance_samples["execution_queue_ms"] = deque(maxlen=4096)
+        self.performance_samples["event_loop_lag_ms"] = deque(maxlen=4096)
+        self.lag_task = None
+        self.bulk_task = None
+        self.bulk_server_time = None
 
     def performance_snapshot(self):
         result = {}
         for name, samples in self.performance_samples.items():
-            ordered = sorted(samples)
+            ordered = sorted(tuple(samples))
             if ordered:
                 result[name] = {"count":len(ordered),
                     **{f"p{p}":round(ordered[int((len(ordered)-1)*p/100)],2) for p in (50,95,99)},
                     "max":round(ordered[-1],2)}
         return result
 
+    async def monitor_loop_lag(self):
+        while self.running:
+            start = time.monotonic()
+            await asyncio.sleep(.2)
+            self.performance_samples["event_loop_lag_ms"].append(max(0,(time.monotonic()-start-.2)*1000))
+
+    async def native_execution_worker(self):
+        from app.trading.native_execution import process_native_books
+        from functools import partial
+        loop = asyncio.get_running_loop()
+        while True:
+            item = await self.execution_queue.get()
+            try:
+                if item is None:
+                    return
+                books, previous, received, generation = item
+                started = time.perf_counter()
+                self.performance_samples["execution_queue_ms"].append(max(0,time.time_ns()/1_000_000-received))
+                # An old connection's queued quotes must not create new entries.
+                allow = self.native_admission and generation == self.connection_generation and self.running
+                await loop.run_in_executor(self.execution_pool, partial(
+                    process_native_books, books, previous, received,
+                    allow, self.native_risk_fraction, live=True,
+                    eligible_symbols=self.native_symbols))
+                self.performance_samples["book_processing_ms"].append((time.perf_counter()-started)*1000)
+                self.performance_samples["book_receipt_to_done_ms"].append(time.time_ns()/1_000_000-received)
+            except Exception:
+                self.execution_errors += 1
+                logger.exception("Native execution batch failed")
+            finally:
+                self.execution_queue.task_done()
+
     def _on_ws_connection(self, connected):
         self.live_prices.set_connected(connected)
         if not connected:
+            self.connection_generation += 1
             self.book_event_times.clear()
             self.execution_books.clear()
 
@@ -190,14 +236,11 @@ class DataEngine:
                 previous = {symbol:self.execution_books.get(symbol) for symbol in books}
                 self.execution_books.update(books)
                 if NATIVE:
-                    from app.trading.native_execution import process_native_books
-                    started = time.perf_counter()
-                    await asyncio.to_thread(process_native_books, books, previous, now_ms,
-                                            self.native_admission, self.native_risk_fraction, live=True,
-                                            eligible_symbols=self.native_symbols)
-                    self.performance_samples["book_processing_ms"].append((time.perf_counter()-started)*1000)
-                    self.performance_samples["book_receipt_to_done_ms"].append(time.time_ns()/1_000_000-now_ms)
                     self.performance_samples["book_venue_to_receipt_ms"].append(max(now_ms-book[2] for book in books.values()))
+                    if self.execution_queue.full():
+                        self.execution_backpressure += 1
+                    # FIFO, bounded backpressure, no tick conflation or silent dropping.
+                    await self.execution_queue.put((books, previous, now_ms, self.connection_generation))
                 else:
                     await asyncio.to_thread(process_hard_loss_quotes, books)
         elif topic == "wholeRealTime":
@@ -287,18 +330,35 @@ class DataEngine:
 
     async def close(self):
         self.running = False
-        if self.equity_task:
-            await asyncio.gather(self.equity_task, return_exceptions=True)
-            self.equity_task = None
         if self.ws_task and not self.ws_task.done():
             self.ws_client.stop()
             self.ws_task.cancel()
             await asyncio.gather(self.ws_task, return_exceptions=True)
+        if self.bulk_task:
+            self.bulk_task.cancel()
+            await asyncio.gather(self.bulk_task, return_exceptions=True)
+            self.bulk_task = None
+        if self.execution_task:
+            await self.execution_queue.put(None)
+            await self.execution_task
+            self.execution_task = None
+        if self.execution_pool:
+            self.execution_pool.shutdown(wait=True)
+            self.execution_pool = None
+        if self.equity_task:
+            await asyncio.gather(self.equity_task, return_exceptions=True)
+            self.equity_task = None
+        if self.lag_task:
+            self.lag_task.cancel()
+            await asyncio.gather(self.lag_task, return_exceptions=True)
+            self.lag_task = None
         if self.minute_task:
             self.minute_task.cancel()
             await asyncio.gather(self.minute_task, return_exceptions=True)
         if self.flush_task:
             await self.flush_task
+        if self.pending_prices or self.pending_books or self.pending_klines:
+            await asyncio.to_thread(self._persist_quotes,self.pending_prices,self.pending_books,self.pending_klines)
         await self.api.close()
 
     async def fetch_market(self, server_time):
@@ -329,6 +389,16 @@ class DataEngine:
         )
 
     async def update_one(self, symbol, interval, server_time):
+        key = (symbol, interval)
+        if key in self.inflight_updates:
+            return None
+        self.inflight_updates.add(key)
+        try:
+            return await self._update_one_impl(symbol, interval, server_time)
+        finally:
+            self.inflight_updates.discard(key)
+
+    async def _update_one_impl(self, symbol, interval, server_time):
         key = (symbol, interval)
 
         if self.retry_after.get(key, 0) > time.monotonic():
@@ -413,12 +483,14 @@ class DataEngine:
         )
 
         started = time.perf_counter()
-        results = await asyncio.gather(
-            *[
-                self.update_one(symbol, interval, server_time)
-                for symbol, interval in tasks
-            ]
-        )
+        results = []
+        batch_size = CONCURRENCY if NATIVE else len(tasks)
+        for offset in range(0,len(tasks),batch_size):
+            results.extend(await asyncio.gather(*(
+                self.update_one(symbol,interval,server_time)
+                for symbol,interval in tasks[offset:offset+batch_size])))
+            if NATIVE:
+                await asyncio.sleep(0)
 
         self.performance_samples['bulk_ms'].append((time.perf_counter()-started)*1000)
         successful = sum(
@@ -825,15 +897,11 @@ class DataEngine:
             if time.monotonic()-self.last_priority_check>=1:
                 self.last_priority_check=time.monotonic()
                 await self.native_priority_15m(server_time)
-            await self.update_bulk_data(server_time)
-            if time.monotonic() - self.last_v093_strategy_cycle >= 5:
-                self.last_v093_strategy_cycle = time.monotonic()
-                await self.evaluate_due_symbols(server_time)
-                symbols = [item["symbol"] for item in self.contracts]
-                await asyncio.to_thread(scan_hourly, symbols, server_time, self.native_boot_ms)
-                await asyncio.to_thread(confirm_hourly, server_time)
-                from app.trading.native_execution import trail_active
-                await asyncio.to_thread(trail_active, server_time)
+            if self.bulk_task is None or self.bulk_task.done():
+                if self.bulk_task is not None:
+                    self.bulk_task.result()
+                self.bulk_server_time = server_time
+                self.bulk_task = asyncio.create_task(self.native_bulk_cycle(server_time))
             return
         await self.prepare_live_rollover(server_time)
         await self.update_bulk_data(server_time)
@@ -877,10 +945,24 @@ class DataEngine:
             await self.advance_minutes(server_time)
             await asyncio.to_thread(record_equity_snapshot, server_time)
 
+    async def native_bulk_cycle(self, server_time):
+        from app.trading.native_setups import scan_hourly, confirm_hourly
+        from app.trading.native_execution import trail_active
+        await self.update_bulk_data(server_time)
+        if time.monotonic()-self.last_v093_strategy_cycle>=5:
+            self.last_v093_strategy_cycle=time.monotonic()
+            await self.evaluate_due_symbols(server_time)
+            symbols=[item["symbol"] for item in self.contracts]
+            await asyncio.to_thread(scan_hourly,symbols,server_time,self.native_boot_ms)
+            await asyncio.to_thread(confirm_hourly,server_time)
+            await asyncio.to_thread(trail_active,server_time)
+
     async def run_forever(self):
         self.running = True
         self.flush_task = asyncio.create_task(self.flush_quotes())
         if NATIVE:
+            self.execution_task = asyncio.create_task(self.native_execution_worker())
+            self.lag_task = asyncio.create_task(self.monitor_loop_lag())
             self.equity_task = asyncio.create_task(self.native_equity_loop())
         else:
             self.minute_task = asyncio.create_task(self.live_minute_loop())

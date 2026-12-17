@@ -78,7 +78,11 @@ async def shutdown():
     if engine:
         engine.running = False
     if task and not task.done():
-        await task
+        if NATIVE:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        else:
+            await task
     ENGINE_RUNTIME["engine"] = None
     ENGINE_RUNTIME["task"] = None
 
@@ -113,6 +117,10 @@ def engine_status():
             ) if engine else 0,
             "price_flush_ms": engine.price_flush_ms if engine else None,
             "performance": engine.performance_snapshot() if engine else {},
+            "execution_queue_depth": engine.execution_queue.qsize() if engine else 0,
+            "execution_backpressure": engine.execution_backpressure if engine else 0,
+            "execution_errors": engine.execution_errors if engine else 0,
+            "fresh_book_symbols_5s": sum(0<=now_ms-stamp<=5000 for stamp in tuple(engine.book_event_times.values())) if engine else 0,
             "contracts": len(engine.contracts) if engine else 0,
             "websocket_connected": bool(ws and ws.connected),
             "websocket_stale": bool(not ws or not ws.last_message_ms or int(time.time()*1000)-ws.last_message_ms>30_000),

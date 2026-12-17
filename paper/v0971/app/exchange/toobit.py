@@ -77,7 +77,7 @@ class ToobitClient:
                     self.next_request_at = now + min_interval
                     return
 
-                await asyncio.sleep(delay)
+            await asyncio.sleep(delay)
 
     async def get(self, path: str, params: dict | None = None):
         await self._wait_rate_limit()

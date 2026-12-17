@@ -459,3 +459,27 @@ def test_native_irrelevant_book_has_no_writer_lock(fresh,monkeypatch):
     monkeypatch.setattr(service,"get_db",observed)
     process_native_books({"UNRELATED":(1,1.01,END,END)},{},END,True,.25)
     assert not any("BEGIN IMMEDIATE" in sql.upper() for sql in statements)
+
+
+def test_native_execution_fifo(fresh,monkeypatch):
+    import asyncio
+    from app.market.data_engine import DataEngine
+    from app.trading import native_execution
+    seen=[]
+    monkeypatch.setattr(native_execution,"process_native_books",lambda books,previous,now,*a,**k:seen.append(now))
+    async def run():
+        engine=DataEngine()
+        engine.running=True
+        worker=asyncio.create_task(engine.native_execution_worker())
+        try:
+            for i in range(5):
+                await engine.execution_queue.put(({SYMBOL:(1,1.01,END+i,END+i)},{},END+i,0))
+            await engine.execution_queue.put(None)
+            await worker
+            assert seen==list(range(END,END+5))
+            assert engine.execution_queue.empty()
+            assert engine.execution_errors==0
+        finally:
+            engine.execution_pool.shutdown(wait=True)
+            await engine.api.close()
+    asyncio.run(run())

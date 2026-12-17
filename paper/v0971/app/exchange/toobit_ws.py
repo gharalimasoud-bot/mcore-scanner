@@ -26,7 +26,7 @@ class ToobitMarketWebSocket:
         delay = 1
         while self.running:
             try:
-                async with websockets.connect(WS_URL, ping_interval=None, close_timeout=5, max_size=8*1024*1024, ssl=ssl.create_default_context(cafile=certifi.where())) as ws:
+                async with websockets.connect(WS_URL, ping_interval=None, close_timeout=2, max_size=8*1024*1024, ssl=ssl.create_default_context(cafile=certifi.where())) as ws:
                     self.connected = True
                     if self.on_connection:
                         self.on_connection(True)
