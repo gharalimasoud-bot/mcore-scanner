@@ -552,3 +552,46 @@ def test_native_btc_cache_content_invalidation(fresh):
     assert a._btc_bias_cached(*changed)==analyze_btc_bias(rows)["bias"]
     assert a._btc_bias_cached.cache_info().misses==2
     a._btc_bias_cached.cache_clear()
+
+
+def test_closed_bundle_matches_single_reads(fresh):
+    from app.market.candle_repository import load_closed_bundle,load_closed_candles
+    history()
+    requests=[(SYMBOL,tf) for tf in ("15m","1h","4h","1d")]+[(SYMBOL,"1h"),("UNKNOWN","1h")]
+    add("1h",END)
+    bundle=load_closed_bundle(requests,END,limit=80)
+    for symbol,tf in requests:
+        assert bundle[symbol,tf]==load_closed_candles(symbol,tf,END,limit=80)
+    assert bundle[SYMBOL,"1h"][-1].timestamp==END-H
+
+def test_native_higher_cache_parity(fresh,monkeypatch):
+    from app.signals import market_analyzer as a
+    history()
+    a._higher_tf_cached.cache_clear()
+    original=a.analyze_symbol(SYMBOL,END)
+    assert a.analyze_symbol(SYMBOL,END)==original
+    assert a._higher_tf_cached.cache_info().hits>=3
+    monkeypatch.setattr(a,"_component",lambda kind,tf,rows:
+        a.calculate_indicators(rows) if kind=="indicators" else
+        a.analyze_elliott_waves(rows,tf) if kind=="elliott" else
+        a.calculate_previous_day_levels(rows))
+    assert a.analyze_symbol(SYMBOL,END)==original
+    a._higher_tf_cached.cache_clear()
+
+def test_native_book_coverage_distinguishes_ages():
+    import asyncio
+    from app.market.data_engine import DataEngine
+    async def run():
+        e=DataEngine()
+        try:
+            e.native_symbols=frozenset(("A","B","C","D","E","F"))
+            now=200000
+            e.book_event_times={"A":now-100,"B":now-6000,"C":now-31000,"D":now-121000,"E":now+1}
+            e.execution_books={"A":(1,1.1,now-100,now-10)}
+            r=e.book_coverage_snapshot(now)
+            assert r["eligible"]==6
+            assert all(r[k]==1 for k in ("never_seen_since_connect","venue_age_0_5s","venue_age_5_30s","venue_age_30_120s","venue_age_over_120s","future_venue_timestamp","receipt_fresh_5s"))
+        finally:
+            e.execution_pool.shutdown(wait=True)
+            await e.api.close()
+    asyncio.run(run())

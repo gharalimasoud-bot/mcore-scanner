@@ -1,5 +1,6 @@
 from functools import lru_cache
-from app.market.candle_repository import load_closed_candles
+from copy import deepcopy
+from app.market.candle_repository import load_closed_candles, load_closed_bundle
 from app.market.candles import Candle
 from app.strategy.multi_timeframe import analyze_multi_timeframe
 from app.strategy.liquidity import analyze_liquidity
@@ -29,16 +30,40 @@ def _btc_bias_cached(h1,h4):
     return analyze_btc_bias(rows)["bias"] if min(len(h1),len(h4))>=MIN_ANALYSIS_CANDLES else "MIXED"
 
 
+@lru_cache(maxsize=512)
+def _higher_tf_cached(kind,interval,key):
+    rows=[Candle(*r) for r in key]
+    if kind=="indicators":
+        return calculate_indicators(rows)
+    if kind=="elliott":
+        return analyze_elliott_waves(rows,interval)
+    if kind=="daily":
+        return calculate_previous_day_levels(rows)
+    raise ValueError("Unknown cache component")
+
+
+def _component(kind,interval,rows):
+    # Copy results because the evaluator receives mutable dicts/arrays.
+    if NATIVE and interval in ("4h","1d"):
+        return deepcopy(_higher_tf_cached(kind,interval,_candle_key(rows)))
+    if kind=="indicators":
+        return calculate_indicators(rows)
+    if kind=="elliott":
+        return analyze_elliott_waves(rows,interval)
+    return calculate_previous_day_levels(rows)
+
+
 def analyze_symbol(symbol, server_time, config=None):
     if not isinstance(server_time, int) or isinstance(server_time, bool) or server_time <= 0:
         raise ValueError("Invalid UTC server_time")
 
-    candles = {
-        interval: load_closed_candles(
-            symbol, interval, server_time, limit=200
-        )
-        for interval in REQUIRED_INTERVALS
-    }
+    if NATIVE:
+        bundle=load_closed_bundle(
+            [(symbol,tf) for tf in REQUIRED_INTERVALS]+[("BTC-SWAP-USDT",tf) for tf in ("1h","4h")],
+            server_time,limit=200)
+        candles={tf:bundle[symbol,tf] for tf in REQUIRED_INTERVALS}
+    else:
+        candles={tf:load_closed_candles(symbol,tf,server_time,limit=200) for tf in REQUIRED_INTERVALS}
 
     if NATIVE:
         # A latest contiguous suffix only. Missing evidence cannot be scored
@@ -84,7 +109,7 @@ def analyze_symbol(symbol, server_time, config=None):
         liquidity = analyze_liquidity(highs, lows, closes)
 
     indicators = {
-        interval: calculate_indicators(candles[interval])
+        interval: _component('indicators',interval,candles[interval])
         for interval in RSI_TFS
         if len(candles[interval]) >= MIN_ANALYSIS_CANDLES
     }
@@ -97,7 +122,7 @@ def analyze_symbol(symbol, server_time, config=None):
 
     # Previous-day levels need two daily candles, not SMA50 history.
     daily_levels = (
-        calculate_previous_day_levels(candles["1d"])
+        _component('daily','1d',candles['1d'])
         if len(candles["1d"]) >= 2
         else None
     )
@@ -109,17 +134,13 @@ def analyze_symbol(symbol, server_time, config=None):
     )
 
     elliott = {
-        interval: analyze_elliott_waves(candles[interval], interval)
+        interval: _component('elliott',interval,candles[interval])
         for interval in ELLIOTT_TFS
         if len(candles[interval]) >= MIN_ANALYSIS_CANDLES
     }
 
-    btc_candles = {
-        interval: load_closed_candles(
-            "BTC-SWAP-USDT", interval, server_time, limit=200
-        )
-        for interval in ("1h", "4h")
-    }
+    btc_candles={tf:bundle["BTC-SWAP-USDT",tf] if NATIVE else load_closed_candles(
+        "BTC-SWAP-USDT",tf,server_time,limit=200) for tf in ("1h","4h")}
 
     btc_bias = _btc_bias_cached(_candle_key(btc_candles["1h"]),_candle_key(btc_candles["4h"])) if NATIVE else (
         analyze_btc_bias(btc_candles)["bias"]

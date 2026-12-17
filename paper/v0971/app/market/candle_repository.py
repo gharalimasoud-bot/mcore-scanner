@@ -100,3 +100,24 @@ def load_closed_candles_after(
         )
         for row in rows
     ]
+
+
+def load_closed_bundle(requests, server_time, limit=200):
+    """Read several exact closed series using one consistent SQLite snapshot."""
+    if not isinstance(server_time,int) or server_time<=0:
+        raise ValueError("Invalid server_time")
+    if not isinstance(limit,int) or isinstance(limit,bool) or limit<=0:
+        raise ValueError("Invalid limit")
+    result={}
+    with get_db() as db:
+        db.execute("BEGIN")
+        for symbol,interval in dict.fromkeys(requests):
+            if interval not in INTERVAL_MS or not isinstance(symbol,str) or not symbol:
+                raise ValueError("Invalid candle request")
+            duration=INTERVAL_MS[interval]
+            cutoff=server_time//duration*duration-duration
+            rows=db.execute("""SELECT timestamp,open,high,low,close,volume,quote_volume,trades
+                FROM candles WHERE symbol=? AND interval=? AND timestamp<=?
+                ORDER BY timestamp DESC LIMIT ?""",(symbol,interval,cutoff,limit)).fetchall()
+            result[symbol,interval]=[Candle(*row) for row in reversed(rows)]
+    return result

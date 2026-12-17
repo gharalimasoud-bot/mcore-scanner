@@ -170,6 +170,19 @@ class DataEngine:
         self.performance_samples['evaluation_worker_ms'] = deque(maxlen=4096)
         self.performance_samples['quote_write_ms'] = deque(maxlen=4096)
 
+    def book_coverage_snapshot(self, now):
+        symbols=set(self.native_symbols)
+        stamps=dict(self.book_event_times)
+        received=dict(self.execution_books)
+        ages=[now-stamps[s] for s in symbols if s in stamps]
+        return {"eligible":len(symbols),"never_seen_since_connect":sum(s not in stamps for s in symbols),
+                "venue_age_0_5s":sum(0<=age<=5000 for age in ages),
+                "venue_age_5_30s":sum(5000<age<=30000 for age in ages),
+                "venue_age_30_120s":sum(30000<age<=120000 for age in ages),
+                "venue_age_over_120s":sum(age>120000 for age in ages),
+                "future_venue_timestamp":sum(age<0 for age in ages),
+                "receipt_fresh_5s":sum(s in received and 0<=now-received[s][3]<=5000 for s in symbols)}
+
     def performance_snapshot(self):
         result = {}
         for name, samples in self.performance_samples.items():

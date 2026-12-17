@@ -117,6 +117,7 @@ def engine_status():
             ) if engine else 0,
             "price_flush_ms": engine.price_flush_ms if engine else None,
             "performance": engine.performance_snapshot() if engine else {},
+            "book_coverage": engine.book_coverage_snapshot(now_ms) if engine and NATIVE else {},
             "execution_queue_depth": engine.execution_queue.qsize() if engine else 0,
             "execution_backpressure": engine.execution_backpressure if engine else 0,
             "execution_errors": engine.execution_errors if engine else 0,
