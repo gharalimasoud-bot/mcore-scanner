@@ -137,10 +137,51 @@ function start() {
       paintLights();renderOverlays();
     }catch{paintLights()}finally{signalEvidencePending=false;}
   }
+  const countdown=element("candle-countdown"), countdownPrice=element("countdown-price"), countdownTimes=element("countdown-times");
+  let clockOffset=null, clockSampleAt=0, countdownSecond=-1, countdownInterval="";
+  const countdownRows=["1d","4h","1h","15m"].map(tf=>{
+    const label=document.createElement("span"), value=document.createElement("span");
+    label.textContent=tf.toUpperCase();value.className="clock";
+    countdownTimes.append(label,value);return {tf,label,value};
+  });
+  function observeServerClock(sent){
+    if(!known(sent)||sent<=0)return;
+    const local=Date.now(),offset=local-sent;
+    // Prefer the lowest recent transit delay; periodically renew the baseline.
+    if(clockOffset===null||local-clockSampleAt>60000||offset<clockOffset){
+      clockOffset=offset;clockSampleAt=local;
+    }
+  }
+  function updateCountdown(){
+    if(!state||!known(titlePrice)){countdown.hidden=true;return;}
+    const now=Date.now()-(clockOffset??0);
+    const second=Math.floor(now/1000);
+    if(second!==countdownSecond||interval!==countdownInterval){
+      countdownSecond=second;countdownInterval=interval;
+      for(const {tf,label,value} of countdownRows){
+        const span=durations[tf],remaining=span-((second%span+span)%span);
+        const hours=Math.floor(remaining/3600),minutes=Math.floor(remaining%3600/60),seconds=remaining%60;
+        const pad=n=>String(n).padStart(2,"0");
+        value.textContent=hours||span>3600?hours+":"+pad(minutes)+":"+pad(seconds):minutes+":"+pad(seconds);
+        label.classList.toggle("selected",tf===interval);value.classList.toggle("selected",tf===interval);
+      }
+    }
+    countdownPrice.textContent=decimal(titlePrice)+(titleFresh?"":" · STALE");
+    countdown.classList.toggle("stale",!titleFresh);
+    countdown.hidden=false;
+    const height=chart.paneSize(0).height;
+    const y=candles.priceToCoordinate(titlePrice);
+    // Keep the entire label inside the price pane, even when price is off-screen.
+    const top=known(y)?y+12:8;
+    countdown.style.top=Math.max(4,Math.min(top,Math.max(4,height-countdown.offsetHeight-4)))+"px";
+  }
+  setInterval(updateCountdown,250);
+  document.addEventListener("visibilitychange",()=>{if(!document.hidden)updateCountdown();});
   function updateTitle(){
     if(!state)return;
     const symbol=String(state.symbol||"").replace(/-SWAP-USDT$/i,"");
     document.title=symbol+" · "+(known(titlePrice)?decimal(titlePrice):"—")+(titleFresh?"":" · STALE");
+    updateCountdown();
   }
   function line(points,color,title,curved=false,style=0){
     if(points.length<2)return;
@@ -278,6 +319,7 @@ function start() {
       if(stream!==source)return;
       try{
         const frame=JSON.parse(e.data), quote=frame.quotes?.[streamSymbol];
+        observeServerClock(frame.sent_ms);
         if(!frame.connected || quote===null){feedFresh=false;titleFresh=false;updateTitle();showFeed();return;}
         if(!Array.isArray(quote))return;
         const [price,venue,received]=quote, stamp=venue??received;
@@ -297,6 +339,7 @@ function start() {
     cancelAnimationFrame(frame);
     frame = requestAnimationFrame(() => {
       const ratio = devicePixelRatio;
+      updateCountdown();
       const width = chart.timeScale().width(), height = chart.paneSize(0).height;
       canvas.width = width * ratio;
       canvas.height = height * ratio;
