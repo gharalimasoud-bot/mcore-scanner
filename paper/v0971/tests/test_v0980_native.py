@@ -303,11 +303,11 @@ def test_native_structural_risk_25_percent(fresh,monkeypatch):
     monkeypatch.setattr(e.structure,"detect_recent_bos",lambda *a:None)
     # Provide candle attributes used by the unswept-level filter.
     monkeypatch.setattr(e,"closed_source",lambda *a:[SimpleNamespace(timestamp=END,high=.0044,low=.0037)])
-    assert e.structural_plan(SYMBOL,ob,.004127,END,50,.15)[1]=="INITIAL_RISK_TOO_HIGH"
+    assert e.structural_plan(SYMBOL,ob,.004127,END,50,.15)[0][2]==pytest.approx(7.5)
     plan,reason=e.structural_plan(SYMBOL,ob,.004127,END,50,.25)
     assert reason is None
     assert 7.5<plan[2]<=12.5
-    assert e.structural_plan(SYMBOL,ob,.0040,END,50,.25)[1]=="INITIAL_RISK_TOO_HIGH"
+    assert e.structural_plan(SYMBOL,ob,.0040,END,50,.25)[1]=="NO_STRUCTURAL_TARGET_AT_1_5R"
 
 
 @pytest.mark.parametrize("direction,long_score,short_score,allowed",[
@@ -341,3 +341,23 @@ def test_native_equity_hourly_live_then_frozen(fresh,monkeypatch):
     assert [p["equity_usd"] for p in points]==[1003.,1007.]
     assert not service.record_native_live_equity(END+100)
     assert service.list_equity_snapshots()==points
+
+
+@pytest.mark.parametrize("side,entry,lo,hi,target",[
+    ("SHORT",.11761,.11761,.13459,.10),
+    ("LONG",100.,80.,100.,110.),
+])
+def test_native_wide_stop_is_capped(monkeypatch,side,entry,lo,hi,target):
+    from types import SimpleNamespace
+    from app.trading import native_execution as e
+    ob=SimpleNamespace(direction=side,high=hi,low=lo,created_at=END)
+    monkeypatch.setattr(e,"closed_source",lambda *a:[SimpleNamespace(timestamp=END,high=hi,low=lo)])
+    monkeypatch.setattr(e.structure,"atr",lambda *a:entry*.01)
+    monkeypatch.setattr(e.structure,"confirmed_pivots",lambda rows,tf:[] if tf=="15m" else [SimpleNamespace(kind="LOW" if side=="SHORT" else "HIGH",price=target,pivot_timestamp=END)])
+    monkeypatch.setattr(e.structure,"detect_recent_bos",lambda *a:None)
+    plan,reason=e.structural_plan(SYMBOL,ob,entry,END,50,.25)
+    assert reason is None
+    stop,targets,risk=plan
+    assert risk==pytest.approx(12.5)
+    assert targets==[target]
+    assert -50*e.LEVERAGE/entry*e.net_per_unit(entry,stop,e.sign_of(side))<=12.5+1e-10

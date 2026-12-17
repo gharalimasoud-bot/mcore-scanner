@@ -3,7 +3,7 @@
 This module does not own market connections, API routes or database files.
 Paper fills use executable bid/ask quotes. The account is selected by caller.
 """
-from math import isfinite, isclose
+from math import isfinite, isclose, nextafter
 import json
 import uuid
 import time
@@ -57,13 +57,19 @@ def structural_plan(symbol, ob, entry, now, margin, risk_fraction):
     if pivots:
         edge=max(pivots,key=lambda x:x.pivot_timestamp).price
     stop=edge-sign*.2*average
+    quantity=margin*LEVERAGE/entry
+    budget=margin*risk_fraction
+    # Solve net loss including both fees at the stop; never widen a
+    # protective structural stop. One ULP inward avoids rounding overshoot.
+    capped=(entry*(sign+FEE_RATE)-budget/quantity)/(sign-FEE_RATE)
+    if sign*(stop-capped)<0:
+        stop=nextafter(capped,entry)
     distance=ledger.initial_stop_distance(entry,stop,ob.direction)
     if not ledger.initial_stop_meets_minimum(distance):
         return None,"INVALID_OR_TOO_CLOSE_STOP"
-    quantity=margin*LEVERAGE/entry
     risk=-quantity*net_per_unit(entry,stop,sign)
-    if not 0<risk<=margin*risk_fraction:
-        return None,"INITIAL_RISK_TOO_HIGH"
+    if not 0<risk<=budget+1e-10:
+        return None,"INVALID_RISK_PLAN"
     levels=[]
     for rows,tf in ((h1,"1h"),(h4,"4h")):
         for pivot in structure.confirmed_pivots(rows,tf):
@@ -208,51 +214,64 @@ def direction_still_dominant(evaluation,direction):
     return same>opposite
 
 
+def _entry_reject(db,setup,reason,stamp,details=None):
+    """Persist only changes of blocker; do not write an event per tick."""
+    if setup.get("native_entry_reason")==reason:
+        return False
+    db.execute("UPDATE ob_setups SET native_entry_reason=?,native_entry_reason_at_ms=? WHERE ob_id=?",
+               (reason,stamp,setup["ob_id"]))
+    ledger._record_setup_event(setup["ob_id"],"ENTRY_REJECTED",stamp,
+                               {"reason":reason,**(details or {})})
+    return False
+
+
 def _activate(db,setup,price,book,now,risk_fraction,live=False):
     """Native admission and insertion into the existing v093 tables."""
     stamp=book[2]
-    qualified,_=ledger.signal_score_gate(setup["score"],setup["direction_score"])
+    qualified,initial_reason=ledger.signal_score_gate(setup["score"],setup["direction_score"])
     if not qualified:
-        return False
+        return _entry_reject(db,setup,initial_reason or "INITIAL_SCORE_GATE",stamp)
     latest=stamp//HOUR*HOUR-HOUR
     evaluation=ledger.get_evaluation_for_source(setup["symbol"],latest)
     direction=setup["direction"]
     if not direction_still_dominant(evaluation,direction):
-        return False
+        return _entry_reject(db,setup,"DIRECTION_NOT_DOMINANT" if evaluation else "EVALUATION_MISSING",stamp,{"long":(evaluation or {}).get("long_score"),"short":(evaluation or {}).get("short_score")})
     active=db.execute("SELECT * FROM v093_trades WHERE status='ACTIVE'").fetchall()
-    if len(active)>=MAX_POSITIONS or any(r["symbol"]==setup["symbol"] for r in active):
-        return False
+    if len(active)>=MAX_POSITIONS:
+        return _entry_reject(db,setup,"MAX_POSITIONS",stamp)
+    if any(r["symbol"]==setup["symbol"] for r in active):
+        return _entry_reject(db,setup,"SYMBOL_ALREADY_ACTIVE",stamp)
     slots=ledger.btc_snapshot(db,stamp)
     if any(v.get("status")!="VALID" for v in slots["intervals"].values()):
-        return False
+        return _entry_reject(db,setup,"BTC_ALIGNMENT_UNAVAILABLE",stamp)
     if sum(r["direction"]==direction for r in active)>=slots[direction.lower()+"_slots"]:
-        return False
+        return _entry_reject(db,setup,"DIRECTION_CAPACITY_FULL",stamp)
     for row in active:
         quote=db.execute("SELECT updated_at_ms,bid,ask FROM market_tickers WHERE symbol=?",(row["symbol"],)).fetchone()
         if not quote or not 0<=now-quote["updated_at_ms"]<=QUOTE_AGE or not quote["bid"] or not quote["ask"]:
-            return False
+            return _entry_reject(db,setup,"ACTIVE_QUOTE_STALE",stamp)
     equity=sum(ledger.account_values())
     margin=equity*MARGIN_FRACTION
     if margin<=0 or sum(r["margin_usd"] for r in active)+margin>equity*MAX_MARGIN_FRACTION:
-        return False
+        return _entry_reject(db,setup,"MARGIN_CAPACITY",stamp)
     ob=ledger._ob_from_row(setup)
     plan,reason=structural_plan(setup["symbol"],ob,price,stamp,margin,risk_fraction)
     if plan is None:
-        return False
+        return _entry_reject(db,setup,reason or "PLAN_UNAVAILABLE",stamp,{"entry":price})
     if live and not quote_valid(book,time.time_ns()//1_000_000):
-        return False
+        return _entry_reject(db,setup,"QUOTE_EXPIRED_DURING_CHECK",stamp)
     stop,targets,risk=plan
     sign=sign_of(direction)
     mark=book[0] if sign==1 else book[1]
     if sign*(mark-stop)<=0:
-        return False
+        return _entry_reject(db,setup,"SPREAD_BEYOND_STOP",stamp)
     trade=structure.Trade(uuid.uuid4().hex,setup["symbol"],direction,price,margin,LEVERAGE)
     trade.initial_stop=trade.stop=stop
     trade.targets=targets
     trade.realized_pnl=-price*trade.initial_quantity*FEE_RATE
     trade.stop_updates=[{"timestamp":stamp,"stop":stop,"reason":"native_structural_initial_stop","reference_price":price}]
     if net_liquidation_pnl(price,sign,trade.remaining_quantity,trade.realized_pnl,mark)<=-HARD_LOSS*margin:
-        return False
+        return _entry_reject(db,setup,"SPREAD_EXCEEDS_RISK",stamp)
     db.execute("""INSERT INTO v093_trades(trade_id,ob_id,symbol,direction,entry_price,
         margin_usd,leverage,initial_quantity,remaining_quantity,initial_stop,stop_loss,
         targets_json,target_index,realized_pnl,status,opened_at_ms,stop_updates_json,
@@ -264,7 +283,7 @@ def _activate(db,setup,price,book,now,risk_fraction,live=False):
          evaluation.get(direction.lower()+"_score"),json.dumps(evaluation.get(direction.lower()+"_breakdown") or {}),
          json.dumps(slots),price))
     db.execute("""UPDATE ob_setups SET status='ACTIVE',entry_activated_at_ms=?,margin_usd=?,
-        trade_id=?,initial_stop=?,stop_set_at_ms=?,targets_json=? WHERE ob_id=?""",
+        trade_id=?,initial_stop=?,stop_set_at_ms=?,targets_json=?,native_entry_reason=NULL,native_entry_reason_at_ms=NULL WHERE ob_id=?""",
         (stamp,margin,trade.trade_id,stop,stamp,json.dumps(targets),setup["ob_id"]))
     ledger._record_setup_event(setup["ob_id"],"TRADE_ACTIVATED",stamp,
         {"trade_id":trade.trade_id,"entry":price,"margin_usd":margin,"initial_risk":risk,

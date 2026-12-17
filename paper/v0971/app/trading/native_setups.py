@@ -21,6 +21,9 @@ def init_native_setup_schema():
         for field in ("native_confirmation_cursor_ms", "native_mss_at_ms"):
             if field not in fields:
                 db.execute(f"ALTER TABLE ob_setups ADD COLUMN {field} INTEGER")
+        for field,kind in (("native_entry_reason","TEXT"),("native_entry_reason_at_ms","INTEGER")):
+            if field not in fields:
+                db.execute(f"ALTER TABLE ob_setups ADD COLUMN {field} {kind}")
         if "native_mss_level" not in fields:
             db.execute("ALTER TABLE ob_setups ADD COLUMN native_mss_level REAL")
 
