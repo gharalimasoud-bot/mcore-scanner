@@ -40,7 +40,7 @@ function start() {
     autoSize:true,
     layout:{background:{color:"#10151d"}, textColor:"#b7c8de", attributionLogo:true, fontSize:compact.matches ? 10 : 12},
     grid:{vertLines:{color:"#202b3b"}, horzLines:{color:"#202b3b"}},
-    rightPriceScale:{borderColor:"#344458"},
+    rightPriceScale:{borderColor:"#344458",minimumWidth:76},
     timeScale:{timeVisible:true, secondsVisible:false, borderColor:"#344458"},
   });
   const candles = chart.addSeries(library.CandlestickSeries, {
@@ -68,17 +68,40 @@ function start() {
   let overlayRequest=0, overlayKey=null, baseMarkers=[];
   const controls=element("indicator-controls"), snapshot=element("indicator-snapshot");
   const enabled=name=>!!controls.querySelector('input[value="'+name+'"]')?.checked;
-  const rsiPlot=element("rsi-plot");
-  const rsiChart=library.createChart(rsiPlot,{autoSize:true,layout:{background:{color:"#10151d"},textColor:"#b7c8de"},rightPriceScale:{borderColor:"#344458"},timeScale:{timeVisible:true},grid:{vertLines:{color:"#202b3b"},horzLines:{color:"#202b3b"}}});
-  let syncing=false;
-  chart.timeScale().subscribeVisibleTimeRangeChange(range=>{if(range&&!syncing){syncing=true;try{rsiChart.timeScale().setVisibleRange(range)}catch{}finally{syncing=false}}});
+  const rsiPlot=element("rsi-plot"), rsiPanel=element("rsi-panel");
+  let rsiChart=null,rsiSeries=[],syncing=false;
+  function syncRsiRange(range=chart.timeScale().getVisibleRange()){
+    if(!rsiChart||rsiPanel.hidden||!range||syncing)return;
+    syncing=true;
+    try{rsiChart.timeScale().setVisibleRange(range)}catch{}finally{syncing=false}
+  }
+  chart.timeScale().subscribeVisibleTimeRangeChange(syncRsiRange);
+  function showRsi(show){
+    const changed=rsiPanel.hidden===show;
+    rsiPanel.hidden=!show;
+    rsiPanel.closest("main").classList.toggle("rsi-open",show);
+    chart.applyOptions({timeScale:{visible:!show}});
+    if(show&&!rsiChart){
+      rsiChart=library.createChart(rsiPlot,{
+        autoSize:true,layout:{background:{color:"#10151d"},textColor:"#d6e2f0",fontSize:12},
+        rightPriceScale:{borderColor:"#344458",minimumWidth:76,scaleMargins:{top:.05,bottom:.05},autoScale:true},
+        timeScale:{timeVisible:true,borderColor:"#344458"},
+        grid:{vertLines:{color:"#202b3b"},horzLines:{color:"#293747"}},
+        handleScale:{axisPressedMouseMove:{time:true,price:false},mouseWheel:true,pinch:true},
+      });
+      rsiChart.timeScale().subscribeVisibleTimeRangeChange(range=>{
+        if(!range||syncing||rsiPanel.hidden)return;
+        syncing=true;try{chart.timeScale().setVisibleRange(range)}catch{}finally{syncing=false}
+      });
+    }
+    if(changed&&show)requestAnimationFrame(()=>syncRsiRange());
+  }
   function clearOverlays(){
     for(const s of overlaySeries)chart.removeSeries(s);
     for(const l of overlayLines)candles.removePriceLine(l);
     overlaySeries=[];overlayLines=[];overlayMarkers=[];overlayZones=[];overlayProfile=null;
-    for(const s of rsiSeries)rsiChart.removeSeries(s);rsiSeries=[];
+    if(rsiChart)for(const s of rsiSeries)rsiChart.removeSeries(s);rsiSeries=[];
   }
-  let rsiSeries=[];
   const ON="#38bdf8", OFF="#f1f5f9";
   let signalEvidence=null, signalEvidencePending=false, titlePrice=null, titleFresh=false;
   const signalParts=()=>{const s=signalEvidence?.scores;return (state?.direction==="LONG"?s?.long_breakdown:s?.short_breakdown)||{}};
@@ -133,7 +156,8 @@ function start() {
   function renderOverlays(){
     clearOverlays();
     paintLights();
-    rsiPlot.hidden=!enabled("rsi");
+    showRsi(enabled("rsi"));
+    element("rsi-legend").replaceChildren();
     if(!overlays){markers.setMarkers(baseMarkers);redraw();return;}
     const o=overlays, mapTime=t=>time(t*1000);
     const sortedPoints=pts=>[...new Map(pts.map(p=>[mapTime(p.time),{time:mapTime(p.time),value:p.value}])).values()].sort((a,b)=>a.time-b.time);
@@ -169,14 +193,40 @@ function start() {
       for(const p of e.points)mark(p.time,"W"+p.label+" "+tf,tint(intervalEarned("elliott_wave",tf)));
     }
     if(enabled("rsi")){
+      const legend=element("rsi-legend");
+      const seriesTimes=[...bars.keys(),...(live?[live.time]:[])].sort((a,b)=>a-b);
+      // White-space points preserve a common timeline without inventing RSI values.
       for(const [tf,r] of Object.entries(o.rsi)){
-        if(durations[tf]<durations[interval])continue;
-        const s=rsiChart.addSeries(library.LineSeries,{color:tint(intervalEarned("rsi_divergence",tf)),lineWidth:1,title:"RSI14 "+tf,priceLineVisible:false,autoscaleInfoProvider:()=>({priceRange:{minValue:0,maxValue:100}})});
-        s.setData(sortedPoints(r.points));rsiSeries.push(s);
-        for(const d of r.divergences){line(sortedPoints(d.points),tint(intervalEarned("rsi_divergence",tf)&&d.side===(state.direction==="LONG"?"bullish":"bearish")),"RSI "+d.kind+" "+tf);mark(d.confirmed,"RSI "+d.side+" "+tf,tint(intervalEarned("rsi_divergence",tf)&&d.side===(state.direction==="LONG"?"bullish":"bearish")))}
+        const scored=intervalEarned("rsi_divergence",tf), color=tint(scored);
+        const points=sortedPoints(r.points);
+        if(!points.length)continue;
+        const s=rsiChart.addSeries(library.LineSeries,{color,lineWidth:2,lineStyle:tf==="4h"?2:0,
+          title:"RSI14 "+tf.toUpperCase(),priceLineVisible:false,lastValueVisible:true,
+          priceFormat:{type:"price",precision:2,minMove:.01},
+          autoscaleInfoProvider:()=>({priceRange:{minValue:0,maxValue:100}})});
+        const byTime=new Map(points.map(p=>[p.time,p]));
+        for(const t of seriesTimes)if(!byTime.has(t))byTime.set(t,{time:t});
+        s.setData([...byTime.values()].sort((a,b)=>a.time-b.time));rsiSeries.push(s);
+        const label=document.createElement("span");
+        label.style.color=color;
+        label.textContent=(tf==="4h"?"┄ ":"━ ")+"RSI "+tf.toUpperCase()+" · "+points.at(-1).value.toFixed(2);
+        legend.append(label);
+        for(const d of r.divergences){
+          const c=tint(scored&&d.side===(state.direction==="LONG"?"bullish":"bearish"));
+          line(sortedPoints(d.points),c,"RSI "+d.kind+" "+tf);
+          mark(d.confirmed,"RSI "+d.side+" "+tf,c);
+          const divPoints=sortedPoints(d.points.filter(p=>known(p.rsi)).map(p=>({time:p.time,value:p.rsi})));
+          if(divPoints.length>=2){
+            const div=rsiChart.addSeries(library.LineSeries,{color:c,lineWidth:2,lineStyle:2,priceLineVisible:false,lastValueVisible:false,crosshairMarkerVisible:false});
+            div.setData(divPoints);rsiSeries.push(div);
+          }
+        }
       }
-      if(rsiSeries.length)for(const v of [30,45,50,55,70])rsiSeries[0].createPriceLine({price:v,color:"#64748b",lineWidth:1,lineStyle:2,axisLabelVisible:true,title:String(v)});
-      const range=chart.timeScale().getVisibleRange();if(range)try{rsiChart.timeScale().setVisibleRange(range)}catch{}
+      if(rsiSeries.length){
+        for(const v of [30,45,50,55,70])rsiSeries[0].createPriceLine({price:v,color:v===50?"#a7b6cc":v===30||v===70?"#829fc5":"#536273",lineWidth:1,lineStyle:v===50?0:2,axisLabelVisible:true,title:v===70?"Overbought":v===30?"Oversold":String(v)});
+        element("rsi-note").textContent="0–100 · 1H solid / 4H dashed · closed candles";
+        requestAnimationFrame(()=>syncRsiRange());
+      }else element("rsi-note").textContent="RSI evidence unavailable";
     }
     markers.setMarkers([...baseMarkers,...overlayMarkers].sort((a,b)=>a.time-b.time));
     redraw();
