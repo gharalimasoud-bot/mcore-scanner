@@ -513,3 +513,42 @@ def test_native_publish_rejects_wrong_source():
     from app.signals import evaluation_repository as er
     with pytest.raises(ValueError):
         er.publish_evaluation(SYMBOL,END,{"symbol":SYMBOL,"source_timestamp":END-H})
+
+
+@pytest.mark.parametrize("left,right",[(1,1),(3,3),(2,5),(5,2)])
+def test_vectorized_swings_match_reference(left,right):
+    import numpy as np
+    from app.strategy.indicators import swing_points
+    rng=np.random.default_rng(42)
+    for n in (0,1,6,7,200,250):
+        highs=rng.integers(10,30,n).astype(float)
+        lows=highs-rng.integers(0,10,n)
+        expected_h=np.zeros(n,dtype=bool)
+        expected_l=np.zeros(n,dtype=bool)
+        for j in range(left,n-right):
+            hw=highs[j-left:j+right+1]
+            lw=lows[j-left:j+right+1]
+            expected_h[j]=highs[j]==hw.max() and np.count_nonzero(hw==highs[j])==1
+            expected_l[j]=lows[j]==lw.min() and np.count_nonzero(lw==lows[j])==1
+        h,l=swing_points(highs,lows,left,right)
+        np.testing.assert_array_equal(h,expected_h)
+        np.testing.assert_array_equal(l,expected_l)
+
+
+def test_native_btc_cache_content_invalidation(fresh):
+    from app.signals import market_analyzer as a
+    from app.strategy.btc_bias import analyze_btc_bias
+    from app.market.candle_repository import load_closed_candles
+    history()
+    a._btc_bias_cached.cache_clear()
+    rows={tf:load_closed_candles(SYMBOL,tf,END,limit=200) for tf in ("1h","4h")}
+    keys=[a._candle_key(rows[tf]) for tf in ("1h","4h")]
+    expected=analyze_btc_bias(rows)["bias"]
+    assert a._btc_bias_cached(*keys)==expected
+    assert a._btc_bias_cached(*keys)==expected
+    assert a._btc_bias_cached.cache_info().hits==1
+    rows["1h"][-1].close*=.99
+    changed=[a._candle_key(rows[tf]) for tf in ("1h","4h")]
+    assert a._btc_bias_cached(*changed)==analyze_btc_bias(rows)["bias"]
+    assert a._btc_bias_cached.cache_info().misses==2
+    a._btc_bias_cached.cache_clear()

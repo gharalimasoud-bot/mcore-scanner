@@ -1,4 +1,6 @@
+from functools import lru_cache
 from app.market.candle_repository import load_closed_candles
+from app.market.candles import Candle
 from app.strategy.multi_timeframe import analyze_multi_timeframe
 from app.strategy.liquidity import analyze_liquidity
 from app.strategy.indicators import calculate_indicators
@@ -14,6 +16,17 @@ from app.market.candles import INTERVAL_MS
 
 REQUIRED_INTERVALS = REQUIRED_TFS
 MIN_ANALYSIS_CANDLES = 50
+
+
+def _candle_key(rows):
+    return tuple((c.timestamp,c.open,c.high,c.low,c.close,c.volume,c.quote_volume,c.trades) for c in rows)
+
+
+@lru_cache(maxsize=32)
+def _btc_bias_cached(h1,h4):
+    # All fields participate in the key: repairs and late data invalidate naturally.
+    rows={"1h":[Candle(*r) for r in h1],"4h":[Candle(*r) for r in h4]}
+    return analyze_btc_bias(rows)["bias"] if min(len(h1),len(h4))>=MIN_ANALYSIS_CANDLES else "MIXED"
 
 
 def analyze_symbol(symbol, server_time, config=None):
@@ -108,12 +121,9 @@ def analyze_symbol(symbol, server_time, config=None):
         for interval in ("1h", "4h")
     }
 
-    btc_bias = (
+    btc_bias = _btc_bias_cached(_candle_key(btc_candles["1h"]),_candle_key(btc_candles["4h"])) if NATIVE else (
         analyze_btc_bias(btc_candles)["bias"]
-        if all(
-            len(items) >= MIN_ANALYSIS_CANDLES
-            for items in btc_candles.values()
-        )
+        if all(len(items)>=MIN_ANALYSIS_CANDLES for items in btc_candles.values())
         else "MIXED"
     )
 

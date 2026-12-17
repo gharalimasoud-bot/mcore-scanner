@@ -109,18 +109,14 @@ def swing_points(highs, lows, left=3, right=3):
     swing_high = np.zeros(len(highs), dtype=bool)
     swing_low = np.zeros(len(lows), dtype=bool)
 
-    for i in range(left, len(highs) - right):
-        hw = highs[i-left:i+right+1]
-        lw = lows[i-left:i+right+1]
-
-        swing_high[i] = (
-            highs[i] == np.max(hw)
-            and np.count_nonzero(hw == highs[i]) == 1
-        )
-        swing_low[i] = (
-            lows[i] == np.min(lw)
-            and np.count_nonzero(lw == lows[i]) == 1
-        )
+    width=left+right+1
+    if len(highs)>=width:
+        hw=np.lib.stride_tricks.sliding_window_view(highs,width)
+        lw=np.lib.stride_tricks.sliding_window_view(lows,width)
+        hc=hw[:,left,None]
+        lc=lw[:,left,None]
+        swing_high[left:len(highs)-right]=(hc[:,0]==hw.max(axis=1)) & ((hw==hc).sum(axis=1)==1)
+        swing_low[left:len(lows)-right]=(lc[:,0]==lw.min(axis=1)) & ((lw==lc).sum(axis=1)==1)
 
     return swing_high, swing_low
 
