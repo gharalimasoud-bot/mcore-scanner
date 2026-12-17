@@ -151,6 +151,10 @@ class DataEngine:
         self.execution_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mcore-execution") if NATIVE else None
         self.execution_backpressure = 0
         self.execution_errors = 0
+        self.execution_batches = 0
+        self.execution_messages = 0
+        self.execution_expired_messages = 0
+        self.execution_queue_high_water = 0
         self.connection_generation = 0
         self.performance_samples["execution_queue_ms"] = deque(maxlen=4096)
         self.performance_samples["event_loop_lag_ms"] = deque(maxlen=4096)
@@ -174,31 +178,61 @@ class DataEngine:
             await asyncio.sleep(.2)
             self.performance_samples["event_loop_lag_ms"].append(max(0,(time.monotonic()-start-.2)*1000))
 
-    async def native_execution_worker(self):
+    def _execute_fifo_batch(self, items):
+        """One executor dispatch, sequential original messages, no conflation."""
         from app.trading.native_execution import process_native_books
-        from functools import partial
-        loop = asyncio.get_running_loop()
-        while True:
-            item = await self.execution_queue.get()
+        results=[]
+        for books, previous, received, generation in items:
+            started=time.perf_counter()
+            queued=max(0,time.time_ns()/1_000_000-received)
+            allow=self.native_admission and generation==self.connection_generation and self.running
+            expired=all(not 0<=time.time_ns()/1_000_000-book[3]<=5000 for book in books.values())
+            error=False
             try:
-                if item is None:
-                    return
-                books, previous, received, generation = item
-                started = time.perf_counter()
-                self.performance_samples["execution_queue_ms"].append(max(0,time.time_ns()/1_000_000-received))
-                # An old connection's queued quotes must not create new entries.
-                allow = self.native_admission and generation == self.connection_generation and self.running
-                await loop.run_in_executor(self.execution_pool, partial(
-                    process_native_books, books, previous, received,
-                    allow, self.native_risk_fraction, live=True,
-                    eligible_symbols=self.native_symbols))
-                self.performance_samples["book_processing_ms"].append((time.perf_counter()-started)*1000)
-                self.performance_samples["book_receipt_to_done_ms"].append(time.time_ns()/1_000_000-received)
+                process_native_books(books,previous,received,allow,self.native_risk_fraction,
+                                     live=True,eligible_symbols=self.native_symbols)
             except Exception:
-                self.execution_errors += 1
+                error=True
                 logger.exception("Native execution batch failed")
-            finally:
+            results.append((queued,(time.perf_counter()-started)*1000,
+                            time.time_ns()/1_000_000-received,error,expired))
+        return results
+
+    async def native_execution_worker(self):
+        loop=asyncio.get_running_loop()
+        while True:
+            first=await self.execution_queue.get()
+            if first is None:
                 self.execution_queue.task_done()
+                return
+            items=[first]
+            stopping=False
+            for _ in range(31):
+                try:
+                    item=self.execution_queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+                if item is None:
+                    stopping=True
+                    break
+                items.append(item)
+            try:
+                results=await loop.run_in_executor(self.execution_pool,self._execute_fifo_batch,items)
+                self.execution_batches+=1
+                self.execution_messages+=len(items)
+                for queued,processing,done,error,expired in results:
+                    self.execution_errors+=int(error)
+                    self.execution_expired_messages+=int(expired)
+                    self.performance_samples["execution_queue_ms"].append(queued)
+                    self.performance_samples["book_processing_ms"].append(processing)
+                    self.performance_samples["book_receipt_to_done_ms"].append(done)
+            finally:
+                for _ in items:
+                    self.execution_queue.task_done()
+                if stopping:
+                    self.execution_queue.task_done()
+            if stopping:
+                return
 
     def _on_ws_connection(self, connected):
         self.live_prices.set_connected(connected)
@@ -241,6 +275,7 @@ class DataEngine:
                         self.execution_backpressure += 1
                     # FIFO, bounded backpressure, no tick conflation or silent dropping.
                     await self.execution_queue.put((books, previous, now_ms, self.connection_generation))
+                    self.execution_queue_high_water=max(self.execution_queue_high_water,self.execution_queue.qsize())
                 else:
                     await asyncio.to_thread(process_hard_loss_quotes, books)
         elif topic == "wholeRealTime":
@@ -525,14 +560,15 @@ class DataEngine:
             symbol: source for symbol, source in self.evaluation_attempted.items()
             if symbol in active_symbols
         }
-        due = get_due_evaluation_symbols(
-            symbols,
-            attempted=self.evaluation_attempted,
-            server_time=server_time,
-        )
+        due = await asyncio.to_thread(get_due_evaluation_symbols, symbols,
+            attempted=dict(self.evaluation_attempted), server_time=server_time)
 
         if not due:
             return
+        if NATIVE:
+            priority=set(await asyncio.to_thread(get_waiting_symbols))
+            priority.add("BTC-SWAP-USDT")
+            due.sort(key=lambda pair: pair[0] not in priority)
 
         logger.info(
             "Market evaluation started | due_symbols=%s",

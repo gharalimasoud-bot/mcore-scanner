@@ -479,7 +479,18 @@ def test_native_execution_fifo(fresh,monkeypatch):
             assert seen==list(range(END,END+5))
             assert engine.execution_queue.empty()
             assert engine.execution_errors==0
+            assert engine.execution_messages==5
+            assert engine.execution_batches==1
         finally:
             engine.execution_pool.shutdown(wait=True)
             await engine.api.close()
     asyncio.run(run())
+
+
+def test_native_due_query_matches_original(fresh):
+    from app.signals import evaluation_repository as er
+    add("1h",END-H)
+    add("1h",END)
+    now=END+H
+    assert er.get_due_evaluation_symbols([SYMBOL,SYMBOL,"UNKNOWN"],server_time=now)==[(SYMBOL,END)]
+    assert er.get_due_evaluation_symbols([SYMBOL],attempted={SYMBOL:END},server_time=now)==[]

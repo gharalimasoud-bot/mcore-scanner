@@ -26,16 +26,18 @@ def get_due_evaluation_symbols(symbols, attempted=None, server_time=None):
 
     attempted = attempted or {}
     latest_closed = (server_time // SOURCE_INTERVAL_MS - 1) * SOURCE_INTERVAL_MS
-    placeholders = ",".join("?" for _ in symbols)
+    import json
     with get_db() as db:
-        rows = db.execute(f"""
-            SELECT symbol, MAX(timestamp) AS source_timestamp
-            FROM candles
-            WHERE interval=? AND timestamp BETWEEN ? AND ?
-              AND symbol IN ({placeholders})
-            GROUP BY symbol ORDER BY source_timestamp, symbol
-        """, (SOURCE_TF, server_time - SIGNAL_TTL_MS - SOURCE_INTERVAL_MS + 1,
-              latest_closed, *symbols)).fetchall()
+        rows = db.execute("""
+            WITH requested AS (SELECT DISTINCT value AS symbol FROM json_each(?))
+            SELECT symbol, (SELECT timestamp FROM candles
+                WHERE candles.symbol=requested.symbol AND interval=?
+                  AND timestamp BETWEEN ? AND ?
+                ORDER BY timestamp DESC LIMIT 1) AS source_timestamp
+            FROM requested WHERE source_timestamp IS NOT NULL
+            ORDER BY source_timestamp,symbol
+        """, (json.dumps(symbols),SOURCE_TF,server_time-SIGNAL_TTL_MS-SOURCE_INTERVAL_MS+1,
+              latest_closed)).fetchall()
 
     return [(row["symbol"], row["source_timestamp"]) for row in rows
             if attempted.get(row["symbol"]) != row["source_timestamp"]]

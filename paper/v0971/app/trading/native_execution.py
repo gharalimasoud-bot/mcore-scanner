@@ -330,9 +330,8 @@ def process_native_books(books, previous, now, entry_enabled, risk_fraction, lab
             relevant=db.execute("""SELECT 1 FROM ob_setups WHERE status=?
                 AND retest_confirmed_at_ms IS NOT NULL AND native_confirmation_cursor_ms IS NOT NULL
                 AND symbol IN (SELECT value FROM json_each(?)) LIMIT 1""",(PENDING,symbols)).fetchone()
-    if not relevant:
-        return
-    with ledger.get_db() as db:
+        if not relevant:
+            return
         db.execute("BEGIN IMMEDIATE")
         active=db.execute("""SELECT trade_id,symbol,opened_at_ms FROM v093_trades
             WHERE status='ACTIVE' AND symbol IN (SELECT value FROM json_each(?))""",(symbols,)).fetchall()
