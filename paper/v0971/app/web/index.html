@@ -236,6 +236,30 @@ main{padding:12px 18px;max-width:1700px}
 @media(max-width:700px){.utc-clock-chip{font-size:10px;padding:3px 7px}}
 [data-live-status][hidden]{display:none}
 .dir-panel{margin-top:8px;min-width:245px;border-top:1px solid #344458;padding-top:6px}.dir-criterion{padding:5px 0;border-bottom:1px solid #273444}.dir-row,.dir-sub{display:flex;justify-content:space-between;align-items:baseline;gap:12px}.dir-row b,.dir-sub b{white-space:nowrap;font-variant-numeric:tabular-nums}.dir-reason{font-size:10px;color:var(--muted);white-space:normal;overflow-wrap:anywhere;line-height:1.45}.dir-sub{padding:3px 0 2px 9px;font-size:10px;white-space:normal;color:var(--muted)}
+#labResults{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+#lab .lab-tile{display:flex;flex-direction:column;align-items:flex-start;text-align:left;white-space:normal;font:inherit;gap:6px;min-width:0}
+#lab .lab-tile[aria-expanded=true],#lab .lab-tile:hover{border-color:var(--blue);background:#17283b}
+#lab .lab-tile:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+#lab .lab-title{font-size:16px;font-weight:650;display:flex;width:100%;justify-content:space-between;gap:4px}
+#lab .lab-title b{color:var(--blue)}
+#lab .lab-result{color:var(--blue);font-weight:600;margin-top:auto;padding-top:6px}
+#labPanel{grid-column:1/-1;min-width:0}
+#labPanel h2{margin:0 0 8px;font-size:17px}
+#labPanel table{min-width:0;font-variant-numeric:tabular-nums}
+#labPanel th,#labPanel td{padding:9px;white-space:normal}
+#labPanel summary{cursor:pointer;color:var(--blue);padding-top:12px}
+#labPanel dt{font-weight:600;margin-top:8px}
+#labPanel dd{margin:0;color:var(--muted)}
+@media(max-width:700px){
+ #labResults{gap:8px}
+ #lab .lab-tile,#labPanel{padding:11px;font-size:12px}
+ #lab .lab-title{font-size:14px}
+ #labPanel table,#labPanel tbody,#labPanel tr{display:block}
+ #labPanel thead{position:absolute;clip-path:inset(100%);width:1px;height:1px;overflow:hidden}
+ #labPanel td{display:flex;justify-content:space-between;gap:8px;text-align:right;padding:5px 9px;border:0;overflow-wrap:anywhere}
+ #labPanel td:before{content:attr(data-label);color:var(--muted);text-align:left}
+ #labPanel tr{border-bottom:1px solid var(--line);padding:6px 0}
+}
 </style>
 </head>
 <body>
@@ -944,28 +968,90 @@ async function refresh(force=false){
   refreshInFlight=false;
  }
 }
+let labSelection=-1, labRequest=0;
 async function loadLab(){
-  const out=$("labResults");
-  out.textContent="Loading…";
+  const out=$("labResults"), request=++labRequest;
+  if(!out.children.length)out.textContent="Loading…";
   try{
     const d=await api("/api/lab");
-    function card(title,note,headers,rows){
-      return '<div class="card" style="margin-bottom:14px"><h2>'+title+'</h2><p class="muted small">'+note+
-        '</p><div class="table-wrap" style="overflow:auto"><table style="min-width:560px"><thead><tr>'+
-        headers.split("|").map(h=>"<th>"+h+"</th>").join("")+"</tr></thead><tbody>"+
-        (rows.length?rows.map(row=>"<tr>"+row.map(x=>"<td>"+esc(x)+"</td>").join("")+"</tr>").join(""):
-        '<tr><td colspan="8">No observations</td></tr>')+"</tbody></table></div></div>";
+    if(request!==labRequest)return;
+    const groups=new Map();
+    function group(raw){
+      if(!groups.has(raw)){
+        const name=raw.startsWith("Recovered")?"Recovered trade":raw.startsWith("Unversioned")?"Earlier trade":"Strategy group";
+        const method=raw.includes(" / C1")?" · Structural targets":raw.includes(" / C2")?" · Adaptive targets":raw.includes(" / LEGACY")?" · Earlier targets":"";
+        groups.set(raw,name+" "+(groups.size+1)+method);
+      }
+      return groups.get(raw);
     }
-    out.innerHTML='<p class="muted">'+d.closed+' closed trades · All retained data · USD net of fees · Descriptive only</p>'+
-      card("Score Intelligence","Entry scores · Combined = Direction + OB · Revision / target engine. Unversioned trades shown separately.",
-        "Cohort|Score|Bin|N|Win %|Net $|Mean $",d.score)+
-      card("Target Intelligence","First target method at activation · TP1 based on recorded fills.",
-        "Cohort|Method|N|Win %|Net $|TP1 %|Mean min",d.target)+
-      card("Exit Intelligence","Mean of each trade’s highest and lowest observed net liquidation PNL ($), including partials and fees. Fresh LONG bid / SHORT ask only. Open → close verifies endpoints, not continuous coverage. No backfill.",
-        "Cohort|Coverage|N|Marks|MFE $|MAE $",d.exit)+
-      card("Missed Opportunities",d.setups+" distinct affected setups · "+d.unentered+" without entry. Retained events only. Attempts count recorded changes, repeated blocks may be suppressed. Reasons overlap.",
-        "Stage|Reason|Attempts|Setups|No entry",d.missed);
-  }catch(e){out.textContent="Lab unavailable. "+e.message;}
+    d.score.forEach(row=>group(row[0]));
+    const money=v=>v==null?"—":(v<0?"−":"")+"$"+Math.abs(v).toFixed(4);
+    const pct=v=>v==null?"—":Number(v.toFixed(2))+"%";
+    const labels=new Map(Object.entries({
+      Direction:"Direction",OB:"Order block",Combined:"Combined",Unknown:"Not recorded",
+      STRUCTURAL:"Market structure",PROJECTED:"Projected move",VOLATILITY:"Volatility",LEGACY:"Earlier method",
+      Missing:"No data",Partial:"Partial", "Open → close":"Entry to exit",
+      Temporary:"Temporary block",Terminal:"Setup ended",
+      NO_C1_QUALIFIED_TP1:"No suitable first target",DIRECTION_SCORE_BELOW_60:"Direction score below 60",OB_SCORE_BELOW_60:"Order block score below 60",
+      MAX_POSITIONS:"All trade slots filled",DIRECTION_CAPACITY_FULL:"Direction limit reached",
+      SYMBOL_ALREADY_ACTIVE:"Already trading this market",MARGIN_CAPACITY:"Insufficient available margin",
+      OB_INVALIDATED:"Price invalidated the order block",FOURTH_TOUCH:"Fourth visit to the zone",
+      EXPIRED:"Setup expired",SCORE_GATE_REJECTED:"Score below entry requirements",
+      EVALUATION_MISSING:"No assessment available",DIRECTION_NOT_DOMINANT:"Direction no longer favored",
+      ACTIVE_QUOTE_STALE:"Open trade price out of date",ACTIVE_QUOTE_MISSING:"Open trade price unavailable",
+      ENTRY_QUOTE_STALE:"Entry price out of date",QUOTE_EXPIRED_DURING_CHECK:"Price expired during review",
+      BTC_ALIGNMENT_UNAVAILABLE:"Bitcoin trend unavailable",SPREAD_BEYOND_STOP:"Spread crossed the stop",
+      SPREAD_EXCEEDS_RISK:"Spread exceeded risk limit",PLAN_UNAVAILABLE:"No suitable trade plan"
+    }));
+    function label(x){
+      if(labels.has(x))return labels.get(x);
+      const s=String(x).replaceAll("_"," ").toLowerCase().replace(/\bob\b/g,"order block").replace(/\btp1\b/g,"first target");
+      return s.charAt(0).toUpperCase()+s.slice(1);
+    }
+    const closed=d.closed+" closed trade"+(d.closed===1?"":"s");
+    const common=[
+      ["Trades","Number of closed trades behind each result. A few trades can give a misleading impression."],
+      ["Net profit","Total gain or loss in dollars after fees. This shows the actual outcome of the group."],
+      ["Win rate","Share of trades with a positive net result. Compare it with profit because wins and losses vary in size."],
+      ["Group","Different strategy versions stay separate. Earlier trades without a recorded version are shown individually. Recovered trades come from reconstructed history."]
+    ];
+    const cards=[
+      ["Entry scores","How did trades perform at different entry scores?",closed,
+       "Score|Range|Net profit|Trades|Win rate|Average profit|Group",d.score,
+       ([g,type,bin,n,w,p,a])=>[label(type),bin==="Unknown"?"Not recorded":bin.replace("–<"," to under "),money(p),n,pct(w),money(a),group(g)],
+       "Each trade appears under three scores. Compare ranges within the same score and group.",
+       [["Score and range","Direction rates the trade direction. Order block rates the price zone. Combined adds both scores at entry. Ranges group similar scores for comparison."],["Average profit","Net profit per trade. This helps compare ranges with different trade counts."],...common]],
+      ["Profit targets","How often did trades reach their first target?",closed,
+       "Target method|First target hit|Net profit|Trades|Win rate|Average time|Group",d.target,
+       ([g,m,n,w,p,h,t])=>[label(m),pct(h),money(p),n,pct(w),t==null?"—":Number(t.toFixed(2))+" min",group(g)],
+       "Compare how often the first target was reached with the final profit after fees.",
+       [["Target method","How the first target was set at entry. It can use market structure, a projected move or volatility. Earlier methods and missing records stay separate."],["First target hit","Share of trades that reached the first target. A trade can still finish at a loss."],["Average time","Minutes from entry to exit, averaged across trades. This shows how long capital was committed."],...common]],
+      ["Trade highs and lows","How far did trades move in your favor or against you?",d.exit.some(r=>r[3]>0)?"View recorded moves":"No recorded moves yet",
+       "Average high|Average low|Trades|Coverage|Price samples|Group",d.exit,
+       ([g,c,n,s,h,l])=>[money(h),money(l),n,label(c),s,group(g)],
+       "Each value averages the best or worst observed net result per closed trade. A dash means no data.",
+       [["High and low","The highest and lowest observed profit or loss if the position had closed at that moment, including partial exits and fees. These show upside and downside during the trade."],["Coverage","Entry to exit means both endpoints were observed. Gaps are possible. Partial records may miss extremes. Earlier prices are never estimated."],["Price samples","Number of fresh prices observed across these trades. Fewer samples can miss short moves. Long trades use the bid and short trades use the ask."],common[0],common[3]]],
+      ["Missed opportunities","What prevented setups from becoming trades?",d.unentered+" of "+d.setups+" setups without entry",
+       "Reason|No entry|Setups|Recorded attempts|Outcome",d.missed,
+       ([stage,reason,a,n,u])=>[label(reason),u,n,a,label(stage)],
+       "One setup can have several reasons. The card counts each setup once.",
+       [["No entry","Distinct affected setups with no trade so far. Temporary blocks can still clear."],["Setups","Distinct setups affected by this reason, including those that later entered. This shows how widespread a block was."],["Recorded attempts","Recorded events for this reason. Repeated identical blocks may be suppressed, so this measures recorded activity only."],["Outcome","A temporary block can clear. Setup ended means that opportunity is no longer eligible. Only retained records are included."]]]
+    ];
+    out.innerHTML=cards.map(([title,question,result],i)=>'<button type="button" class="card lab-tile" aria-expanded="false" aria-controls="labPanel"><span class="lab-title">'+esc(title)+'<b aria-hidden="true">+</b></span><span class="muted">'+esc(question)+'</span><span class="lab-result">'+esc(result)+'</span></button>').join("")+'<div class="card" id="labPanel" hidden></div>';
+    const tiles=[...out.querySelectorAll("button")],panel=$("labPanel");
+    function show(i){
+      labSelection=i;
+      tiles.forEach((b,j)=>{b.setAttribute("aria-expanded",String(j===i));b.querySelector("b").textContent=j===i?"−":"+";});
+      panel.hidden=i<0;
+      if(i<0){panel.replaceChildren();return;}
+      tiles[i<2?1:3].after(panel);
+      const [title,,,head,rows,format,note,help]=cards[i],cols=head.split("|");
+      const table=rows.length?'<div class="table-wrap"><table><thead><tr>'+cols.map(c=>'<th scope="col">'+esc(c)+'</th>').join("")+'</tr></thead><tbody>'+rows.map(r=>'<tr>'+format(r).map((v,j)=>'<td data-label="'+esc(cols[j])+'">'+esc(v)+'</td>').join("")+'</tr>').join("")+'</tbody></table></div>':'<p>No records yet.</p>';
+      panel.innerHTML='<h2>'+esc(title)+'</h2><p class="muted">'+esc(note)+'</p><details style="margin-bottom:12px"><summary>What do these numbers mean?</summary><dl>'+help.map(([k,v])=>'<dt>'+esc(k)+'</dt><dd>'+esc(v)+'</dd>').join("")+'</dl></details>'+table;
+    }
+    tiles.forEach((b,i)=>b.onclick=()=>show(labSelection===i?-1:i));
+    show(labSelection);
+  }catch(e){if(request===labRequest)out.textContent="Lab could not load. Please refresh.";}
 }
 $("labReload").onclick=loadLab;
 $("tabs").addEventListener("click",e=>{const b=e.target.closest("[data-page]");if(!b)return;document.querySelectorAll("nav button").forEach(x=>x.classList.toggle("active",x===b));document.querySelectorAll(".page").forEach(x=>x.classList.toggle("active",x.id===b.dataset.page));if(b.dataset.page==="lab")loadLab();watchHistory(b.dataset.page==="history");if(b.dataset.page==="history")loadHistoryPage("setups");if(b.dataset.page==="signals"&&Date.now()-lastSignalsRefresh>=signalRefreshMs)loadSignals().then(()=>{lastSignalsRefresh=Date.now();});});
