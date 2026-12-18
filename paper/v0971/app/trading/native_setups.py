@@ -5,8 +5,9 @@ names are retained for API compatibility; native candle timestamps are explicit.
 Admission remains blocked until native execution and Lab integration pass tests.
 """
 import json
+from app.trading.native_retirement import reconcile, retire
 from app.trading import v093_service as service
-from app.strategy.ob_hybrid import build_hourly_ob, ob_invalidated, confirmed_pivots
+from app.strategy.ob_hybrid import build_hourly_ob, confirmed_pivots
 from app.market.candle_repository import load_closed_candles_after
 
 HOUR = 3_600_000
@@ -26,6 +27,29 @@ def init_native_setup_schema():
                 db.execute(f"ALTER TABLE ob_setups ADD COLUMN {field} {kind}")
         if "native_mss_level" not in fields:
             db.execute("ALTER TABLE ob_setups ADD COLUMN native_mss_level REAL")
+
+        reconcile(db, PENDING)
+
+
+def hourly_validity(db, setup, now):
+    """Check all subsequent completed hours, even across gaps and restarts."""
+    start = setup["created_at_ms"]
+    until = now // HOUR * HOUR
+    rows = db.execute("""SELECT timestamp,close FROM candles
+        WHERE symbol=? AND interval='1h' AND timestamp>=? AND timestamp<?
+        ORDER BY timestamp""", (setup["symbol"], start, until)).fetchall()
+    for ts, close in rows:
+        if close < setup["ob_low"] or close > setup["ob_high"]:
+            key = setup["ob_id"]
+            retire(db, [key])
+            db.execute("UPDATE ob_setups SET status='INVALIDATED' WHERE ob_id=? AND status=?",
+                       (key, PENDING))
+            service._record_setup_event(key, "OB_INVALIDATED", ts+HOUR,
+                {"reason":"1H_CLOSE_OUTSIDE_OB","close":close,"timeframe":"1h"})
+            return "INVALIDATED"
+    if len(rows) != (until-start)//HOUR:
+        return "MISSING_HOURLY_CANDLE"
+    return None
 
 
 def closed_source(symbol, tf, as_of, duration, minimum=50):
@@ -78,7 +102,10 @@ def scan_hourly(symbols, now, boot_ms):
                 score = evaluation.get(side + "_score")
                 breakdown = evaluation.get(side + "_breakdown") or {}
                 qualified, reason = service.signal_score_gate(ob.score, score)
-                exists = db.execute("SELECT 1 FROM ob_setups WHERE ob_id=?", (ob.ob_id,)).fetchone()
+                exists = db.execute("""SELECT 1 FROM ob_setups WHERE ob_id=?1
+                    UNION ALL SELECT 1 FROM native_retired_ob WHERE ob_id=?1
+                    UNION ALL SELECT 1 FROM v093_trades WHERE ob_id=?1""",
+                    (ob.ob_id,)).fetchone()
                 if not exists:
                     db.execute("""INSERT INTO ob_setups(
                         ob_id,symbol,direction,ob_high,ob_low,entry,score,score_json,
@@ -113,7 +140,11 @@ def confirm_hourly(now):
         for row in setups:
             s = dict(row)
             ob = service._ob_from_row(s)
+            if hourly_validity(db, s, min(now, s["expires_at_ms"])) == "INVALIDATED":
+                changed += 1
+                continue
             if now >= s["expires_at_ms"]:
+                retire(db, [ob.ob_id])
                 service._set_setup_status(ob.ob_id,"EXPIRED")
                 service._record_setup_event(ob.ob_id,"EXPIRED",s["expires_at_ms"])
                 changed += 1
@@ -125,13 +156,9 @@ def confirm_hourly(now):
                     break  # do not arm an entry over a missing candle
                 stamp = c.timestamp+M15
                 if stamp >= s["expires_at_ms"]:
+                    retire(db, [ob.ob_id])
                     service._set_setup_status(ob.ob_id,"EXPIRED")
                     service._record_setup_event(ob.ob_id,"EXPIRED",stamp)
-                    changed += 1
-                    break
-                if ob_invalidated(ob,c):
-                    service._set_setup_status(ob.ob_id,"INVALIDATED")
-                    service._record_setup_event(ob.ob_id,"OB_INVALIDATED",stamp,{"close":c.close})
                     changed += 1
                     break
                 if c.low <= ob.entry <= c.high:
@@ -139,10 +166,6 @@ def confirm_hourly(now):
                     db.execute("UPDATE ob_setups SET touch_count=?,last_touch_at_ms=? WHERE ob_id=?",
                                (s["touch_count"],stamp,ob.ob_id))
                     service._record_setup_event(ob.ob_id,"OB_RETEST",stamp,{"touch_count":s["touch_count"]})
-                    if s["touch_count"] >= 4:
-                        service._set_setup_status(ob.ob_id,"INVALIDATED")
-                        changed += 1
-                        break
                 if s["retest_confirmed_at_ms"] is None and ob.low <= c.close <= ob.high:
                     s["retest_confirmed_at_ms"] = stamp
                     db.execute("UPDATE ob_setups SET retest_confirmed_at_ms=? WHERE ob_id=?",(stamp,ob.ob_id))

@@ -97,14 +97,15 @@ def test_15m_confirmation_requires_later_closed_bar(fresh):
     assert native.confirm_hourly(END+M)==0
     assert setup_row()["touch_count"]==1
 
-def test_confirmation_gap_blocks_and_opposite_close_invalidates(fresh):
+def test_confirmation_gap_blocks_and_15m_does_not_replace_hourly_close(fresh):
     pending()
     add("15m",END+M)
     assert native.confirm_hourly(END+2*M)==0
     assert setup_row()["retest_confirmed_at_ms"] is None
     add("15m",END,close=97.5)
     native.confirm_hourly(END+2*M)
-    assert setup_row()["status"]=="INVALIDATED"
+    assert setup_row()["status"]==native.PENDING
+    assert setup_row()["retest_confirmed_at_ms"]==END+2*M
 
 def test_setup_expiry(fresh):
     pending()
@@ -180,7 +181,7 @@ def test_main_full_lifecycle_persistence(fresh,monkeypatch):
     monkeypatch.setattr(execution,"structural_plan",lambda *a:((98, [104,108,112], 5.9),None))
     prev={SYMBOL:(99.4,99.5,stamp-1,stamp-1)}
     curr={SYMBOL:(100.1,100.2,stamp,stamp)}
-    process_native_books(curr,prev,stamp,False,.15)
+    process_native_books(prev,{},stamp,False,.15)
     assert service.list_v093_trades()==[]
     process_native_books(curr,prev,stamp,True,.15)
     rows=service.list_v093_trades()
@@ -725,3 +726,138 @@ def test_history_latest_close_first_and_commit_only(fresh,monkeypatch):
             service._save_trade(trade,END+100,[{"type":"MANUAL_CLOSE"}])
             raise RuntimeError("abort")
     assert notices==[True] and v093_trade_history(1)["total"]==27
+
+
+def arm_side(side, bars=1):
+    pending()
+    if side=="SHORT":
+        with database.get_db() as db:
+            db.execute("UPDATE ob_setups SET direction='SHORT',entry=98")
+    for i in range(bars):
+        add("15m",END+i*M)
+    native.confirm_hourly(END+bars*M)
+
+
+def cross(side,stamp,**options):
+    from app.trading.native_execution import process_native_books
+    bid=100.1 if side=="LONG" else 97.8
+    process_native_books({SYMBOL:(bid,bid+.1,stamp,stamp)},
+        {SYMBOL:(99,99.1,stamp-1,stamp-1)},stamp+options.pop("delay",0),
+        options.pop("enabled",True),.25,**options)
+
+
+@pytest.mark.parametrize("side",["LONG","SHORT"])
+@pytest.mark.parametrize("close",[98,99,100])
+def test_unlimited_retests_hourly_wicks(fresh,side,close):
+    add("1h",END-H,close=110,high=111)
+    add("1h",END,close=close,high=115,low=80)
+    arm_side(side,7)
+    assert setup_row()["touch_count"]==7
+    assert setup_row()["status"]==native.PENDING
+    assert setup_row()["retest_confirmed_at_ms"]==END+M
+
+
+@pytest.mark.parametrize("side",["LONG","SHORT"])
+@pytest.mark.parametrize("close",[97.99,100.01])
+def test_outside_hour_invalidates_even_before_confirmation_and_across_gaps(fresh,side,close):
+    arm_side(side,0)
+    add("1h",END+H,close)
+    native.confirm_hourly(END+2*H-1)
+    assert setup_row()["status"]==native.PENDING
+    native.confirm_hourly(END+2*H)
+    assert setup_row()["status"]=="INVALIDATED"
+    add("1h",END+2*H,99)
+    native.init_native_setup_schema()
+    native.confirm_hourly(END+3*H)
+    assert setup_row()["status"]=="INVALIDATED"
+
+
+@pytest.mark.parametrize("side",["LONG","SHORT"])
+@pytest.mark.parametrize("block",["MAX_POSITIONS","INVALID_RISK_PLAN","C2_PATH_BLOCKED",
+    "STALE","DISABLED","EXCLUDED","MISSING_HOURLY_CANDLE","SUCCESS"])
+def test_first_exit_only_and_recovery(fresh,monkeypatch,side,block):
+    import sqlite3
+    from app.trading import native_execution as ex
+    bars=4 if block=="MISSING_HOURLY_CANDLE" else 1
+    arm_side(side,bars)
+    stamp=END+bars*M+2
+    snapshot=fresh/"earlier.db"
+    with database.get_db() as db, sqlite3.connect(snapshot) as old:
+        db.backup(old)
+    monkeypatch.setattr(service,"get_evaluation_for_source",lambda *a:{
+        "long_score":80 if side=="LONG" else 10,"short_score":80 if side=="SHORT" else 10})
+    monkeypatch.setattr(service,"btc_snapshot",lambda *a:{"intervals":{"1h":{"status":"VALID"}},
+        "long_slots":3,"short_slots":3})
+    plan=(98,[104],5) if side=="LONG" else (100,[94],5)
+    monkeypatch.setattr(ex,"MAX_POSITIONS",0 if block=="MAX_POSITIONS" else 4)
+    monkeypatch.setattr(ex,"structural_plan",lambda *a:
+        (None,block) if block in ("C2_PATH_BLOCKED","INVALID_RISK_PLAN") else (plan,None))
+    cross(side,stamp,enabled=block!="DISABLED",delay=5001 if block=="STALE" else 0,
+          eligible_symbols=set() if block=="EXCLUDED" else None)
+    success=block=="SUCCESS"
+    assert setup_row()["status"]==("ACTIVE" if success else "EXPIRED")
+    if not success:
+        assert setup_row()["native_entry_reason"]=={
+            "STALE":"ENTRY_EXECUTION_FILTER","DISABLED":"ENTRY_DISABLED",
+            "EXCLUDED":"ENTRY_DISABLED"}.get(block,block)
+    monkeypatch.setattr(ex,"MAX_POSITIONS",4)
+    monkeypatch.setattr(ex,"structural_plan",lambda *a:(plan,None))
+    native.init_native_setup_schema()
+    cross(side,stamp+10)
+    assert len(service.list_v093_trades())==int(success)
+    # Restore a snapshot taken before the first crossing, preserving the journal.
+    with sqlite3.connect(snapshot) as old, database.get_db() as db:
+        old.backup(db)
+    native.init_native_setup_schema()
+    assert setup_row()["status"]=="EXPIRED"
+    cross(side,stamp+20)
+    assert not service.list_v093_trades()
+
+
+@pytest.mark.parametrize("side",["LONG","SHORT"])
+def test_hourly_close_wins_race_against_quote(fresh,side):
+    arm_side(side,4)
+    add("1h",END,101)
+    cross(side,END+H+2)
+    assert setup_row()["status"]=="INVALIDATED"
+    assert not service.list_v093_trades()
+
+
+def test_expired_id_survives_cleanup_and_new_bos(fresh,monkeypatch):
+    history()
+    pending()
+    service.expire_unactivated_setups(END+native.TTL+H)
+    monkeypatch.setattr(service,"get_evaluation_for_source",lambda *a:{"long_score":70})
+    monkeypatch.setattr(native,"build_hourly_ob",lambda *a,**k:
+        OrderBlock("ob",SYMBOL,"LONG",100,98,END,105,70,{}))
+    assert native.scan_hourly([SYMBOL],END,END-1)==0
+    with database.get_db() as db:
+        assert not db.execute("SELECT 1 FROM ob_setups").fetchone()
+
+
+def test_reconcile_previous_rejection_without_reason_column(fresh):
+    arm_side("SHORT")
+    service._record_setup_event("ob","ENTRY_REJECTED",END+M+1,{"reason":"MAX_POSITIONS"})
+    native.init_native_setup_schema()
+    assert setup_row()["status"]=="EXPIRED"
+
+
+def test_reconnect_cannot_replay_crossing(fresh):
+    arm_side("LONG")
+    cross("LONG",END+M+2,connected=lambda:False)
+    assert setup_row()["native_entry_reason"]=="CONNECTION_CHANGED"
+    assert setup_row()["status"]=="EXPIRED"
+
+
+def test_failed_transaction_claim_survives_restart(fresh,monkeypatch):
+    from app.trading import native_execution as ex
+    arm_side("LONG")
+    def crash(*args,**kwargs):
+        raise RuntimeError("interrupted")
+    monkeypatch.setattr(ex,"_activate",crash)
+    with pytest.raises(RuntimeError,match="interrupted"):
+        cross("LONG",END+M+2)
+    native.init_native_setup_schema()
+    assert setup_row()["status"]=="EXPIRED"
+    cross("LONG",END+M+4)
+    assert not service.list_v093_trades()

@@ -13,7 +13,8 @@ from app.core import database
 import time
 from app.strategy import ob_hybrid as structure
 from app.trading import v093_service as ledger
-from app.trading.native_setups import closed_source, HOUR, M15, PENDING
+from app.trading.native_retirement import retire
+from app.trading.native_setups import hourly_validity, closed_source, HOUR, M15, PENDING
 from app.trading.paper_risk import FEE_RATE, MARGIN_FRACTION, MAX_MARGIN_FRACTION
 from app.trading.recovery import net_liquidation_pnl
 
@@ -257,14 +258,26 @@ def direction_still_dominant(evaluation,direction):
 
 
 def _entry_reject(db,setup,reason,stamp,details=None):
-    """Persist only changes of blocker; do not write an event per tick."""
-    if setup.get("native_entry_reason")==reason:
-        return False
-    db.execute("UPDATE ob_setups SET native_entry_reason=?,native_entry_reason_at_ms=? WHERE ob_id=?",
-               (reason,stamp,setup["ob_id"]))
+    db.execute("""UPDATE ob_setups SET status='EXPIRED',native_entry_reason=?,
+        native_entry_reason_at_ms=? WHERE ob_id=? AND status=?""",
+        (reason,stamp,setup["ob_id"],PENDING))
     ledger._record_setup_event(setup["ob_id"],"ENTRY_REJECTED",stamp,
                                {"reason":reason,**(details or {})})
     return False
+
+
+def directional_exit(setup, previous, current):
+    # Detect the crossing before execution filters (age, admission, data lag).
+    if not previous or not current:
+        return False
+    confirmed = setup["retest_confirmed_at_ms"]
+    if not confirmed <= previous[2] < current[2] < setup["expires_at_ms"]:
+        return False
+    sign = sign_of(setup["direction"])
+    index = 1 if sign == 1 else 0
+    before, price = previous[index], current[index]
+    return (all(isfinite(x) and x > 0 for x in (before, price))
+            and sign*(before-setup["entry"]) <= 0 < sign*(price-setup["entry"]))
 
 
 def _activate(db,setup,price,book,now,risk_fraction,live=False,connected=lambda: True,observations=None):
@@ -360,7 +373,7 @@ def _activate(db,setup,price,book,now,risk_fraction,live=False,connected=lambda:
 _reader = threading.local()
 
 
-def _has_candidate(symbols, entry_enabled):
+def _has_candidate(symbols):
     # Executor-thread only. Autocommit reads see each committed setup change.
     path = database.DB_PATH.resolve()
     if getattr(_reader, "path", None) != path:
@@ -372,7 +385,7 @@ def _has_candidate(symbols, entry_enabled):
         if db.execute("""SELECT 1 FROM v093_trades WHERE status='ACTIVE'
                 AND symbol IN (SELECT value FROM json_each(?)) LIMIT 1""",(symbols,)).fetchone():
             return True
-        return entry_enabled and db.execute("""SELECT 1 FROM ob_setups WHERE status=?
+        return db.execute("""SELECT 1 FROM ob_setups WHERE status=?
             AND retest_confirmed_at_ms IS NOT NULL AND native_confirmation_cursor_ms IS NOT NULL
             AND symbol IN (SELECT value FROM json_each(?)) LIMIT 1""",(PENDING,symbols)).fetchone()
     except sqlite3.Error:
@@ -387,16 +400,12 @@ def process_native_books(books, previous, now, entry_enabled, risk_fraction, lab
     symbols=json.dumps(list(books))
     # No writer lock for irrelevant market batches. Re-read all candidates
     # inside the original transaction when any active/armed symbol matches.
-    if not connected():
-        return
     try:
-        if not _has_candidate(symbols, entry_enabled):
+        if not _has_candidate(symbols):
             return
     except sqlite3.Error:
         # A failed preflight must not consume a tick. Use the full transaction.
         pass
-    if not connected():
-        return
     observations=[]
     with ledger.get_db() as db:
         db.execute("BEGIN IMMEDIATE")
@@ -404,7 +413,7 @@ def process_native_books(books, previous, now, entry_enabled, risk_fraction, lab
             WHERE status='ACTIVE' AND symbol IN (SELECT value FROM json_each(?))""",(symbols,)).fetchall()
         waiting=db.execute("""SELECT * FROM ob_setups WHERE status=?
             AND retest_confirmed_at_ms IS NOT NULL AND native_confirmation_cursor_ms IS NOT NULL
-            AND symbol IN (SELECT value FROM json_each(?))""",(PENDING,symbols)).fetchall() if entry_enabled else []
+            AND symbol IN (SELECT value FROM json_each(?))""",(PENDING,symbols)).fetchall()
         if not active and not waiting:
             return
         for row in active:
@@ -417,19 +426,37 @@ def process_native_books(books, previous, now, entry_enabled, risk_fraction, lab
                 continue
             confirmation=confirmed_stop_close(db,trade,row["opened_at_ms"],book[2])
             if not connected():
-                return
+                break
             events=execute_quote(trade,book,time.time_ns()//1_000_000 if live else now,confirmation,observations)
             if events and connected():
                 ledger._save_trade(trade,book[2],events)
         for row in waiting:
             setup=dict(row)
-            if eligible_symbols is not None and setup["symbol"] not in eligible_symbols:
+            symbol = setup["symbol"]
+            book, prior = books[symbol], previous.get(symbol)
+            stamp = book[2]
+            clock = time.time_ns()//1_000_000 if live else now
+            price = entry_quote(setup, prior, book, clock, lab=lab)
+            if price is None and (lab or not directional_exit(setup, prior, book)):
                 continue
-            book=books[setup["symbol"]]
-            price=entry_quote(setup,previous.get(setup["symbol"]),book,time.time_ns()//1_000_000 if live else now,lab=lab)
-            if price is None:
+            validity = hourly_validity(db, setup, stamp)
+            if validity == "INVALIDATED":
                 continue
-            current=db.execute("SELECT status FROM ob_setups WHERE ob_id=?",(setup["ob_id"],)).fetchone()
-            if current and current["status"]==PENDING:
-                _activate(db,setup,price,book,time.time_ns()//1_000_000 if live else now,risk_fraction,live=live,connected=connected,observations=observations)
+            key = setup["ob_id"]
+            if not retire(db, [key]) or db.execute(
+                    "SELECT 1 FROM v093_trades WHERE ob_id=?", (key,)).fetchone():
+                _entry_reject(db,setup,"OB_ALREADY_RETIRED",stamp)
+                continue
+            reason = validity
+            if not connected():
+                reason = "CONNECTION_CHANGED"
+            elif not entry_enabled or (eligible_symbols is not None and symbol not in eligible_symbols):
+                reason = "ENTRY_DISABLED"
+            elif price is None:
+                reason = "ENTRY_EXECUTION_FILTER"
+            if reason:
+                _entry_reject(db,setup,reason,stamp)
+                continue
+            _activate(db,setup,price,book,clock,risk_fraction,live=live,
+                      connected=connected,observations=observations)
     analytics.publish(observations)

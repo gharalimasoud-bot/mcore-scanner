@@ -619,6 +619,9 @@ def expire_unactivated_setups(server_time: int) -> int:
           )
     """
     with get_db() as db:
+        if NATIVE:
+            from app.trading.native_retirement import retire
+            retire(db, [r[0] for r in db.execute(expired, (cutoff,))])
         db.execute(f"DELETE FROM v093_setup_events WHERE ob_id IN ({expired})", (cutoff,))
         return db.execute(f"DELETE FROM ob_setups WHERE ob_id IN ({expired})", (cutoff,)).rowcount
 
