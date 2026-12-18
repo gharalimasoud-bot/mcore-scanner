@@ -6,6 +6,7 @@ Paper fills use executable bid/ask quotes. The account is selected by caller.
 from math import isfinite, isclose, nextafter
 import json
 import uuid
+from app.trading import lab as analytics
 import sqlite3
 import threading
 from app.core import database
@@ -174,7 +175,7 @@ def confirmed_stop_close(db, trade, opened_at, as_of):
     return {"confirmed_at_ms":row["timestamp"]+M15,"candle_close":row["close"],"stop":trade.stop}
 
 
-def execute_quote(trade, book, now, confirmed_stop=None):
+def execute_quote(trade, book, now, confirmed_stop=None, observations=None):
     """Modify the existing Trade instance; caller persists events atomically."""
     if trade.status!="ACTIVE" or trade.stop is None or not quote_valid(book,now):
         return []
@@ -182,6 +183,8 @@ def execute_quote(trade, book, now, confirmed_stop=None):
     sign=sign_of(trade.direction)
     price=bid if sign==1 else ask
     net=net_liquidation_pnl(trade.entry,sign,trade.remaining_quantity,trade.realized_pnl,price)
+    if observations is not None:
+        observations.append((trade.trade_id,stamp,net))
     hard=net<=-HARD_LOSS*trade.margin_usd
     if hard or (confirmed_stop is not None and confirmed_stop["confirmed_at_ms"]<=stamp):
         pnl=trade._close_fraction(1,price)
@@ -263,7 +266,7 @@ def _entry_reject(db,setup,reason,stamp,details=None):
     return False
 
 
-def _activate(db,setup,price,book,now,risk_fraction,live=False,connected=lambda: True):
+def _activate(db,setup,price,book,now,risk_fraction,live=False,connected=lambda: True,observations=None):
     """Native admission and insertion into the existing v093 tables."""
     stamp=book[2]
     qualified,initial_reason=ledger.signal_score_gate(setup["score"],setup["direction_score"])
@@ -321,7 +324,8 @@ def _activate(db,setup,price,book,now,risk_fraction,live=False,connected=lambda:
     trade.targets=targets
     trade.realized_pnl=-price*trade.initial_quantity*FEE_RATE
     trade.stop_updates=[{"timestamp":stamp,"stop":stop,"reason":"native_structural_initial_stop","reference_price":price}]
-    if net_liquidation_pnl(price,sign,trade.remaining_quantity,trade.realized_pnl,mark)<=-HARD_LOSS*margin:
+    opening_net=net_liquidation_pnl(price,sign,trade.remaining_quantity,trade.realized_pnl,mark)
+    if opening_net<=-HARD_LOSS*margin:
         return _entry_reject(db,setup,"SPREAD_EXCEEDS_RISK",stamp)
     db.execute("""INSERT INTO v093_trades(trade_id,ob_id,symbol,direction,entry_price,
         margin_usd,leverage,initial_quantity,remaining_quantity,initial_stop,stop_loss,
@@ -339,11 +343,14 @@ def _activate(db,setup,price,book,now,risk_fraction,live=False,connected=lambda:
     ledger._record_setup_event(setup["ob_id"],"TRADE_ACTIVATED",stamp,
         {"trade_id":trade.trade_id,"entry":price,"margin_usd":margin,"initial_risk":risk,
          "targets":targets,"stop":stop,"execution_quote":"ASK" if sign==1 else "BID",
+         "lab_revision":ledger.STRATEGY_REVISION+"@24c231e",
          "target_engine":target_context["engine"] if target_context is not None else "LEGACY",
          "target_method":target_context["details"][0].get("method","STRUCTURAL") if target_context is not None and target_context.get("details") else "LEGACY",
          "target_details":target_context.get("details",[]) if target_context is not None else []})
     ledger._save_trade(trade,stamp,[{"type":"INITIAL_STOP_SET","timestamp":stamp,"stop":stop,
         "risk":risk},{"type":"ENTRY","timestamp":stamp,"price":price}])
+    if observations is not None:
+        observations.append((trade.trade_id,stamp,opening_net,True))
     return True
 
 
@@ -387,6 +394,7 @@ def process_native_books(books, previous, now, entry_enabled, risk_fraction, lab
         pass
     if not connected():
         return
+    observations=[]
     with ledger.get_db() as db:
         db.execute("BEGIN IMMEDIATE")
         active=db.execute("""SELECT trade_id,symbol,opened_at_ms FROM v093_trades
@@ -407,7 +415,7 @@ def process_native_books(books, previous, now, entry_enabled, risk_fraction, lab
             confirmation=confirmed_stop_close(db,trade,row["opened_at_ms"],book[2])
             if not connected():
                 return
-            events=execute_quote(trade,book,time.time_ns()//1_000_000 if live else now,confirmation)
+            events=execute_quote(trade,book,time.time_ns()//1_000_000 if live else now,confirmation,observations)
             if events and connected():
                 ledger._save_trade(trade,book[2],events)
         for row in waiting:
@@ -420,4 +428,5 @@ def process_native_books(books, previous, now, entry_enabled, risk_fraction, lab
                 continue
             current=db.execute("SELECT status FROM ob_setups WHERE ob_id=?",(setup["ob_id"],)).fetchone()
             if current and current["status"]==PENDING:
-                _activate(db,setup,price,book,time.time_ns()//1_000_000 if live else now,risk_fraction,live=live,connected=connected)
+                _activate(db,setup,price,book,time.time_ns()//1_000_000 if live else now,risk_fraction,live=live,connected=connected,observations=observations)
+    analytics.publish(observations)

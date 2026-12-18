@@ -56,6 +56,14 @@ async def engine_supervisor():
             await asyncio.sleep(5)
 
 
+from app.trading import lab as lab_report
+
+
+@app.get("/api/lab")
+def lab_metrics():
+    return lab_report.load()
+
+
 @app.on_event("startup")
 async def startup():
     init_db()
@@ -63,6 +71,7 @@ async def startup():
     if NATIVE:
         from app.trading.native_setups import init_native_setup_schema
         init_native_setup_schema()
+        lab_report.start()
     now_ms = time.time_ns() // 1_000_000
     expire_unactivated_setups(now_ms)
     if not NATIVE:
@@ -93,6 +102,8 @@ async def shutdown():
             await asyncio.gather(task, return_exceptions=True)
         else:
             await task
+    if NATIVE:
+        await asyncio.to_thread(lab_report.stop)
     ENGINE_RUNTIME["engine"] = None
     ENGINE_RUNTIME["task"] = None
 

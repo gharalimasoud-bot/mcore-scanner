@@ -240,7 +240,7 @@ main{padding:12px 18px;max-width:1700px}
 </head>
 <body>
 <header><div class="brand">M-CORE <small>v0.980 · OB HYBRID · OB≥60 · DIR≥60</small></div><div id="apiStatus" class="status">Connecting…</div></header>
-<nav id="tabs"><button class="active" data-page="overview">Overview</button><button data-page="signals">Signals</button><button data-page="active">Active Trades</button><button data-page="history">History</button></nav>
+<nav id="tabs"><button class="active" data-page="overview">Overview</button><button data-page="signals">Signals</button><button data-page="active">Active Trades</button><button data-page="history">History</button><button data-page="lab">Lab</button></nav>
 <main>
 <section id="overview" class="page active">
 <div class="heading"><h1>Account Overview</h1><button id="refresh">Refresh</button></div>
@@ -271,6 +271,7 @@ main{padding:12px 18px;max-width:1700px}
 <section id="signals" class="page"><div class="heading"><h1>Order Block Signals</h1><button id="signalReload">Refresh</button></div><div id="signalTable"></div></section>
 <section id="active" class="page"><div class="heading"><h1>Active Trades</h1><button id="activeReload">Refresh</button></div><div id="activeTable"></div></section>
 <section id="history" class="page"><div class="heading"><h1>Trade History</h1><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><button id="historyReload">Refresh</button><button id="historyDownload">Download Excel</button></div></div><div class="card" style="display:flex;gap:12px;align-items:end;flex-wrap:wrap;margin-bottom:16px"><label>From (local)<br><input id="historyStart" type="datetime-local"></label><label>To (local)<br><input id="historyEnd" type="datetime-local"></label><span class="muted small">Leave dates empty to export all history. Failed setups remain in the Excel report.</span></div><div id="historyTable"></div><div class="heading" style="margin-top:26px"><h1>Setup History</h1></div><div class="muted small">Failed/rejected setups are retained in storage and Excel exports, but hidden from this screen.</div><div id="setupHistoryTable"></div></section>
+<section id="lab" class="page"><div class="heading"><h1>Lab</h1><button id="labReload">Refresh</button></div><div id="labResults"></div></section>
 <div class="footer" id="lastUpdated">—</div>
 </main>
 <script>
@@ -943,7 +944,31 @@ async function refresh(force=false){
   refreshInFlight=false;
  }
 }
-$("tabs").addEventListener("click",e=>{const b=e.target.closest("[data-page]");if(!b)return;document.querySelectorAll("nav button").forEach(x=>x.classList.toggle("active",x===b));document.querySelectorAll(".page").forEach(x=>x.classList.toggle("active",x.id===b.dataset.page));watchHistory(b.dataset.page==="history");if(b.dataset.page==="history")loadHistoryPage("setups");if(b.dataset.page==="signals"&&Date.now()-lastSignalsRefresh>=signalRefreshMs)loadSignals().then(()=>{lastSignalsRefresh=Date.now();});});
+async function loadLab(){
+  const out=$("labResults");
+  out.textContent="Loading…";
+  try{
+    const d=await api("/api/lab");
+    function card(title,note,headers,rows){
+      return '<div class="card" style="margin-bottom:14px"><h2>'+title+'</h2><p class="muted small">'+note+
+        '</p><div class="table-wrap" style="overflow:auto"><table style="min-width:560px"><thead><tr>'+
+        headers.split("|").map(h=>"<th>"+h+"</th>").join("")+"</tr></thead><tbody>"+
+        (rows.length?rows.map(row=>"<tr>"+row.map(x=>"<td>"+esc(x)+"</td>").join("")+"</tr>").join(""):
+        '<tr><td colspan="8">No observations</td></tr>')+"</tbody></table></div></div>";
+    }
+    out.innerHTML='<p class="muted">'+d.closed+' closed trades · All retained data · USD net of fees · Descriptive only</p>'+
+      card("Score Intelligence","Entry scores · Combined = Direction + OB · Revision / target engine. Unversioned trades shown separately.",
+        "Cohort|Score|Bin|N|Win %|Net $|Mean $",d.score)+
+      card("Target Intelligence","First target method at activation · TP1 based on recorded fills.",
+        "Cohort|Method|N|Win %|Net $|TP1 %|Mean min",d.target)+
+      card("Exit Intelligence","Mean of each trade’s highest and lowest observed net liquidation PNL ($), including partials and fees. Fresh LONG bid / SHORT ask only. Open → close verifies endpoints, not continuous coverage. No backfill.",
+        "Cohort|Coverage|N|Marks|MFE $|MAE $",d.exit)+
+      card("Missed Opportunities",d.setups+" distinct affected setups · "+d.unentered+" without entry. Retained events only. Attempts count recorded changes, repeated blocks may be suppressed. Reasons overlap.",
+        "Stage|Reason|Attempts|Setups|No entry",d.missed);
+  }catch(e){out.textContent="Lab unavailable. "+e.message;}
+}
+$("labReload").onclick=loadLab;
+$("tabs").addEventListener("click",e=>{const b=e.target.closest("[data-page]");if(!b)return;document.querySelectorAll("nav button").forEach(x=>x.classList.toggle("active",x===b));document.querySelectorAll(".page").forEach(x=>x.classList.toggle("active",x.id===b.dataset.page));if(b.dataset.page==="lab")loadLab();watchHistory(b.dataset.page==="history");if(b.dataset.page==="history")loadHistoryPage("setups");if(b.dataset.page==="signals"&&Date.now()-lastSignalsRefresh>=signalRefreshMs)loadSignals().then(()=>{lastSignalsRefresh=Date.now();});});
 $("refresh").onclick=()=>refresh(true);$("signalReload").onclick=()=>loadSignals().then(()=>{lastSignalsRefresh=Date.now();});$("activeReload").onclick=()=>loadTrades();$("historyReload").onclick=()=>{loadHistory();};
 $("historyDownload").onclick=()=>{const params=new URLSearchParams();const from=$("historyStart").value;const to=$("historyEnd").value;if(from)params.set("start_ms",String(new Date(from).getTime()));if(to)params.set("end_ms",String(new Date(to).getTime()));if(from&&to&&new Date(to)<new Date(from)){alert("End date must be after start date.");return;}window.location.href="/api/v961/history/export"+(params.toString()?"?"+params.toString():"");};
 updateUtcClock();setInterval(updateUtcClock,1000);
