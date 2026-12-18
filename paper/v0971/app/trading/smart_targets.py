@@ -1,6 +1,6 @@
 """C1 target-only engine. Closed evidence, no network or order side effects."""
 from dataclasses import dataclass
-from math import isfinite
+from math import isfinite, nextafter, inf
 from bisect import bisect_right
 from functools import lru_cache
 from app.strategy import ob_hybrid as st
@@ -212,25 +212,39 @@ def projected_wave(h1,sign,entry,atr):
         return None
     return c.price,wave
 
-def fallback_targets(levels,h1,entry,sign,quantity,risk,atr,gap):
-    """Conservative price-discovery fallback, no C1 score fabrication.
+def strong_barrier(level):
+    """Use the external swing strengths assigned in _extract."""
+    if level.kind == "range_extreme":
+        return True
+    if level.kind == "period":
+        return level.tf in ("1d", "1w")
+    if level.tf not in ("1h", "4h"):
+        return False
+    return level.kind in ("ob", "equal") or (
+        level.kind == "swing" and level.strength >= (12 if level.tf == "1h" else 15)
+    )
 
-    Any observed structural level within the proposed path is a veto,
-    including levels too close to satisfy R/R. Profile alone is not structure,
-    but a profile level inside the path also vetoes the fallback.
-    """
+
+def fallback_targets(levels,h1,entry,sign,quantity,risk,atr,gap):
     if sign not in (-1,1) or not all(isfinite(x) and x>0 for x in (entry,quantity,risk,atr)) or not isfinite(gap) or gap<=0:
         return [],[],"C2_INVALID_CONTEXT"
-    # Check all observed levels, even those which failed C1 score.
-    ahead=[sign*(x.price-entry) for x in levels if isfinite(x.price) and sign*(x.price-entry)>0]
-    barrier=min(ahead,default=float("inf"))
+    barrier=min((x for x in levels if strong_barrier(x) and isfinite(x.price)
+                 and x.price>0 and sign*(x.price-entry)>0),
+                key=lambda x:sign*x.price,default=None)
+
+    def net_rr(p):
+        return quantity*(sign*(p-entry)-FEE_RATE*(entry+p))/risk
+
+    def blocked(p):
+        return barrier is not None and sign*(barrier.price-p)<=.05*atr
+
     def build(prices,kind,coeffs):
         selected=[]
         for j,p in enumerate(prices):
             d=sign*(p-entry)/atr
-            rr=quantity*(sign*(p-entry)-FEE_RATE*(entry+p))/risk
+            rr=net_rr(p)
             if (not isfinite(p) or p<=0 or d<=0 or d>MAX_D[j] or rr<RR_MIN[j]
-                or d*atr+.05*atr>=barrier
+                or not isfinite(rr) or blocked(p)
                 or (selected and sign*(p-selected[-1]["price"])<.5*atr-1e-12*atr)):
                 break
             selected.append({"price":p,"source":kind,"target":j+1,"distance_atr":d,
@@ -243,11 +257,39 @@ def fallback_targets(levels,h1,entry,sign,quantity,risk,atr,gap):
         details=build([anchor+sign*size*k for k in coeffs],"PROJECTED",coeffs)
         if details:
             return [x["price"] for x in details],details,None
-    coeffs=(1.,1.5,2.)
-    details=build([entry+sign*atr*k for k in coeffs],"VOLATILITY",coeffs)
+    # Both distance and fee-adjusted reward increase along the trade.
+    # Bisect to adjacent representable prices, including the exact 2 ATR cap.
+    if sign==-1 and entry<=atr:
+        return [],[],"C2_NONPOSITIVE_TP1"
+    near=entry
+    p=max(nextafter(0.,inf),entry+sign*MAX_D[0]*atr)
+    if not isfinite(p):
+        return [],[],"C2_INVALID_CONTEXT"
+    if sign*(p-entry)/atr>MAX_D[0]:
+        p=nextafter(p,entry)
+    def meets_floor(price):
+        return sign*(price-entry)/atr>=1 and net_rr(price)>=RR_MIN[0]
+
+    if not meets_floor(p):
+        if sign==-1 and entry<=MAX_D[0]*atr:
+            return [],[],"C2_NONPOSITIVE_TP1"
+        return [],[],"C2_NET_RR_BEYOND_2_ATR"
+    while True:
+        mid=near+(p-near)/2
+        if mid==near or mid==p:
+            break
+        if meets_floor(mid):
+            p=mid
+        else:
+            near=mid
+    d=sign*(p-entry)/atr
+    if blocked(p):
+        return [],[],f"C2_PATH_BLOCKED_{barrier.kind.upper()}_{barrier.tf.upper()}"
+    coeffs=(d,1.5,2.)
+    details=build([p,entry+sign*atr*1.5,entry+sign*atr*2],"VOLATILITY",coeffs)
     if details:
         return [x["price"] for x in details],details,None
-    return [],[],"C2_PATH_BLOCKED" if barrier<=1.05*atr else "C2_NO_QUALIFIED_FALLBACK"
+    return [],[],"C2_NET_RR_PRECISION"
 
 def choose_adaptive_targets(m15,h1,h4,daily,profile,entry,sign,quantity,risk,gap,now):
     atr=st.atr(h1)
@@ -270,7 +312,5 @@ def choose_adaptive_targets(m15,h1,h4,daily,profile,entry,sign,quantity,risk,gap
     extreme=max(raw_extremes,key=lambda p:sign*p)
     if sign*(extreme-entry)>0:
         levels=levels+[Level(extreme,"range_extreme","1d",now,0,obstacle=5)]
-    # Only use the fallback if there is no observed level in the actual
-    # target path. A distant level beyond that path need not veto it.
     prices,details,reason=fallback_targets(levels,h1,entry,sign,quantity,risk,atr,gap)
     return prices,[{**x,"method":x["source"]} for x in details],reason
