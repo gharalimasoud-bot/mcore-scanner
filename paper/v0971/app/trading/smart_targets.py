@@ -173,3 +173,104 @@ def choose_targets(m15,h1,h4,daily,profile,entry,sign,quantity,risk,gap,now):
         return [],[]
     levels=collect_levels({"15m":m15,"1h":h1,"4h":h4},daily,profile,entry,sign,now,atr)
     return rank_targets(levels,entry,sign,quantity,risk,atr,gap)
+
+
+# C2: preserve C1 exactly, then allow projections only in a clear path.
+# These are estimated targets, not observed liquidity or scored C1 levels.
+def projected_wave(h1,sign,entry,atr):
+    """Latest confirmed alternating external A/B/C sequence, at most 48 bars old."""
+    pivots=st.confirmed_pivots(h1,"1h")
+    if not h1:
+        return None
+    end=h1[-1].timestamp+TF["1h"]
+    pivots=[p for p in pivots if p.confirmed_timestamp<=end]
+    # Compress consecutive same-type pivots to the more extreme one.
+    turns=[]
+    for p in pivots:
+        if turns and p.pivot_timestamp==turns[-1].pivot_timestamp:
+            # Intrabar ordering of a dual pivot is unknown.
+            turns=[]
+            continue
+        if turns and turns[-1].kind==p.kind:
+            if (p.price-turns[-1].price)*(1 if p.kind=="HIGH" else -1)>0:
+                turns[-1]=p
+        else:
+            turns.append(p)
+    if len(turns)<3:
+        return None
+    a,b,c=turns[-3:]
+    kinds=("LOW","HIGH","LOW") if sign==1 else ("HIGH","LOW","HIGH")
+    if (a.kind,b.kind,c.kind)!=kinds or not b.external:
+        return None
+    wave=sign*(b.price-a.price)
+    retrace=sign*(b.price-c.price)
+    if not (wave>=atr and 0<retrace<wave and sign*(entry-c.price)>=0
+            and end-a.pivot_timestamp<=48*TF["1h"]):
+        return None
+    # The correction anchor must not have been invalidated after formation.
+    if any(sign*(_opposite(x,sign)-c.price)<0 for x in h1 if x.timestamp>c.pivot_timestamp):
+        return None
+    return c.price,wave
+
+def fallback_targets(levels,h1,entry,sign,quantity,risk,atr,gap):
+    """Conservative price-discovery fallback, no C1 score fabrication.
+
+    Any observed structural level within the proposed path is a veto,
+    including levels too close to satisfy R/R. Profile alone is not structure,
+    but a profile level inside the path also vetoes the fallback.
+    """
+    if sign not in (-1,1) or not all(isfinite(x) and x>0 for x in (entry,quantity,risk,atr)) or not isfinite(gap) or gap<=0:
+        return [],[],"C2_INVALID_CONTEXT"
+    # Check all observed levels, even those which failed C1 score.
+    ahead=[sign*(x.price-entry) for x in levels if isfinite(x.price) and sign*(x.price-entry)>0]
+    barrier=min(ahead,default=float("inf"))
+    def build(prices,kind,coeffs):
+        selected=[]
+        for j,p in enumerate(prices):
+            d=sign*(p-entry)/atr
+            rr=quantity*(sign*(p-entry)-FEE_RATE*(entry+p))/risk
+            if (not isfinite(p) or p<=0 or d<=0 or d>MAX_D[j] or rr<RR_MIN[j]
+                or d*atr+.05*atr>=barrier
+                or (selected and sign*(p-selected[-1]["price"])<.5*atr-1e-12*atr)):
+                break
+            selected.append({"price":p,"source":kind,"target":j+1,"distance_atr":d,
+                             "net_rr":rr,"coefficient":coeffs[j],"score":None})
+        return selected
+    wave=projected_wave(h1,sign,entry,atr)
+    if wave:
+        anchor,size=wave
+        coeffs=(1.,1.272,1.618)
+        details=build([anchor+sign*size*k for k in coeffs],"PROJECTED",coeffs)
+        if details:
+            return [x["price"] for x in details],details,None
+    coeffs=(1.,1.5,2.)
+    details=build([entry+sign*atr*k for k in coeffs],"VOLATILITY",coeffs)
+    if details:
+        return [x["price"] for x in details],details,None
+    return [],[],"C2_PATH_BLOCKED" if barrier<=1.05*atr else "C2_NO_QUALIFIED_FALLBACK"
+
+def choose_adaptive_targets(m15,h1,h4,daily,profile,entry,sign,quantity,risk,gap,now):
+    atr=st.atr(h1)
+    if not atr or not isfinite(atr) or atr<=0:
+        return [],[],"C2_MISSING_ATR"
+    levels=collect_levels({"15m":m15,"1h":h1,"4h":h4},daily,profile,entry,sign,now,atr)
+    prices,details=rank_targets(levels,entry,sign,quantity,risk,atr,gap)
+    if prices:
+        return prices,[{**x,"method":"STRUCTURAL"} for x in details],None
+    # A missing or stale daily series is not proof of price discovery.
+    today=now//DAY*DAY
+    if not daily or daily[-1].timestamp!=today-DAY or len(daily)<7 or any(y.timestamp-x.timestamp!=DAY for x,y in zip(daily,daily[1:])):
+        return [],[],"C2_INCOMPLETE_DAILY_CONTEXT"
+    # Conservative guard: don't infer discovery from the absence of confirmed
+    # pivots alone. Include raw closed extremes, even unconfirmed swings.
+    # Older daily history and intraday windows are bounded, not all-time data.
+    raw_extremes=[_extreme(x,sign) for rows in (daily,h4,h1,m15) for x in rows]
+    if not raw_extremes:
+        return [],[],"C2_INCOMPLETE_CONTEXT"
+    extreme=max(raw_extremes,key=lambda p:sign*p)
+    if sign*(extreme-entry)>0:
+        levels=levels+[Level(extreme,"range_extreme","1d",now,0,obstacle=5)]
+    # Only use the fallback if there is no observed level in the actual
+    # target path. A distant level beyond that path need not veto it.
+    prices,details,reason=fallback_targets(levels,h1,entry,sign,quantity,risk,atr,gap)
+    return prices,[{**x,"method":x["source"]} for x in details],reason

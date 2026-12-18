@@ -25,3 +25,55 @@ def test_no_fabricated_targets():
 
 def test_far_target_rejected():
     assert rank_targets([Level(130,"swing","4h",1,15,10,12,8)],100,1,2.5,5,5,40)==([],[])
+
+
+from app.trading import smart_targets as c2
+from types import SimpleNamespace
+
+@pytest.mark.parametrize("sign",[1,-1])
+def test_c2_volatility_discovery_and_fees(monkeypatch,sign):
+    monkeypatch.setattr(c2,"projected_wave",lambda *a:None)
+    prices,details,reason=c2.fallback_targets([],[],100,sign,2.5,4,5,30)
+    assert reason is None
+    assert prices==[100+sign*5,100+sign*7.5,100+sign*10]
+    assert all(x["source"]=="VOLATILITY" and x["score"] is None for x in details)
+    assert all(x["net_rr"]>=r for x,r in zip(details,(1,1.5,2)))
+
+@pytest.mark.parametrize("sign",[1,-1])
+def test_c2_path_veto_even_low_score(monkeypatch,sign):
+    monkeypatch.setattr(c2,"projected_wave",lambda *a:None)
+    prices,_,reason=c2.fallback_targets([Level(100+sign*2,"swing","15m",1,6)],[],100,sign,2.5,4,5,30)
+    assert not prices and reason=="C2_PATH_BLOCKED"
+
+def test_c2_risk_not_relaxed(monkeypatch):
+    monkeypatch.setattr(c2,"projected_wave",lambda *a:None)
+    assert not c2.fallback_targets([],[],100,1,2.5,20,5,30)[0]
+
+@pytest.mark.parametrize("sign",[1,-1])
+def test_c2_projected_priority(monkeypatch,sign):
+    monkeypatch.setattr(c2,"projected_wave",lambda *a:(100-sign*2,8))
+    prices,details,reason=c2.fallback_targets([],[],100,sign,2.5,4,5,30)
+    assert reason is None and prices[0]==100+sign*6
+    assert all(x["source"]=="PROJECTED" for x in details)
+
+def test_c2_preserves_structural_result(monkeypatch):
+    monkeypatch.setattr(c2.st,"atr",lambda *a:5)
+    monkeypatch.setattr(c2,"collect_levels",lambda *a:[])
+    expected=[105]
+    monkeypatch.setattr(c2,"rank_targets",lambda *a:(expected,[{"price":105,"score":80}]))
+    monkeypatch.setattr(c2,"fallback_targets",lambda *a:pytest.fail("C1 already qualified"))
+    prices,details,reason=c2.choose_adaptive_targets([],[],[],[],None,100,1,2.5,4,30,0)
+    assert prices==expected and details[0]["method"]=="STRUCTURAL" and reason is None
+
+def test_c2_missing_daily_blocks_fallback(monkeypatch):
+    monkeypatch.setattr(c2.st,"atr",lambda *a:5)
+    monkeypatch.setattr(c2,"collect_levels",lambda *a:[])
+    assert c2.choose_adaptive_targets([],[],[],[],None,100,1,2.5,4,30,0)[2]=="C2_INCOMPLETE_DAILY_CONTEXT"
+
+def test_c2_raw_extreme_blocks_unconfirmed_level(monkeypatch):
+    monkeypatch.setattr(c2.st,"atr",lambda *a:5)
+    monkeypatch.setattr(c2,"collect_levels",lambda *a:[])
+    monkeypatch.setattr(c2,"projected_wave",lambda *a:None)
+    now=10*c2.DAY
+    daily=[Candle(i*c2.DAY,98,102,97,100) for i in range(3,10)]
+    assert c2.choose_adaptive_targets([],[],[],daily,None,100,1,2.5,4,30,now)[2]=="C2_PATH_BLOCKED"
