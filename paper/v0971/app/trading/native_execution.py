@@ -6,6 +6,9 @@ Paper fills use executable bid/ask quotes. The account is selected by caller.
 from math import isfinite, isclose, nextafter
 import json
 import uuid
+import sqlite3
+import threading
+from app.core import database
 import time
 from app.strategy import ob_hybrid as structure
 from app.trading import v093_service as ledger
@@ -25,7 +28,7 @@ def quote_valid(book, now):
         return False
     bid,ask,event,received = book
     return (all(isfinite(x) for x in (bid,ask)) and 0<bid<=ask
-            and 0<=received-event<=QUOTE_AGE and 0<=now-received<=QUOTE_AGE)
+            and 0<=received-event<=QUOTE_AGE and 0<=now-received<=QUOTE_AGE and now-event<=QUOTE_AGE)
 
 
 def sign_of(direction):
@@ -260,7 +263,7 @@ def _entry_reject(db,setup,reason,stamp,details=None):
     return False
 
 
-def _activate(db,setup,price,book,now,risk_fraction,live=False):
+def _activate(db,setup,price,book,now,risk_fraction,live=False,connected=lambda: True):
     """Native admission and insertion into the existing v093 tables."""
     stamp=book[2]
     qualified,initial_reason=ledger.signal_score_gate(setup["score"],setup["direction_score"])
@@ -306,7 +309,7 @@ def _activate(db,setup,price,book,now,risk_fraction,live=False):
     plan,reason=structural_plan(*args,target_context) if target_context is not None else structural_plan(*args)
     if plan is None:
         return _entry_reject(db,setup,reason or "PLAN_UNAVAILABLE",stamp,{"entry":price})
-    if live and not quote_valid(book,time.time_ns()//1_000_000):
+    if live and (not connected() or not quote_valid(book,time.time_ns()//1_000_000)):
         return _entry_reject(db,setup,"QUOTE_EXPIRED_DURING_CHECK",stamp)
     stop,targets,risk=plan
     sign=sign_of(direction)
@@ -344,21 +347,47 @@ def _activate(db,setup,price,book,now,risk_fraction,live=False):
     return True
 
 
-def process_native_books(books, previous, now, entry_enabled, risk_fraction, lab=False, live=False, eligible_symbols=None):
+_reader = threading.local()
+
+
+def _has_candidate(symbols, entry_enabled):
+    # Executor-thread only. Autocommit reads see each committed setup change.
+    path = database.DB_PATH.resolve()
+    if getattr(_reader, "path", None) != path:
+        _reader.db = sqlite3.connect(path.as_uri()+"?mode=ro", uri=True,
+                                     timeout=30, isolation_level=None)
+        _reader.path = path
+    db = _reader.db
+    try:
+        if db.execute("""SELECT 1 FROM v093_trades WHERE status='ACTIVE'
+                AND symbol IN (SELECT value FROM json_each(?)) LIMIT 1""",(symbols,)).fetchone():
+            return True
+        return entry_enabled and db.execute("""SELECT 1 FROM ob_setups WHERE status=?
+            AND retest_confirmed_at_ms IS NOT NULL AND native_confirmation_cursor_ms IS NOT NULL
+            AND symbol IN (SELECT value FROM json_each(?)) LIMIT 1""",(PENDING,symbols)).fetchone()
+    except sqlite3.Error:
+        db.close()
+        _reader.path = None
+        raise
+
+
+def process_native_books(books, previous, now, entry_enabled, risk_fraction, lab=False, live=False, eligible_symbols=None, connected=lambda: True):
     if not books:
         return
     symbols=json.dumps(list(books))
     # No writer lock for irrelevant market batches. Re-read all candidates
     # inside the original transaction when any active/armed symbol matches.
-    with ledger.get_db() as db:
-        relevant=db.execute("""SELECT 1 FROM v093_trades WHERE status='ACTIVE'
-            AND symbol IN (SELECT value FROM json_each(?)) LIMIT 1""",(symbols,)).fetchone()
-        if not relevant and entry_enabled:
-            relevant=db.execute("""SELECT 1 FROM ob_setups WHERE status=?
-                AND retest_confirmed_at_ms IS NOT NULL AND native_confirmation_cursor_ms IS NOT NULL
-                AND symbol IN (SELECT value FROM json_each(?)) LIMIT 1""",(PENDING,symbols)).fetchone()
-        if not relevant:
+    if not connected():
+        return
+    try:
+        if not _has_candidate(symbols, entry_enabled):
             return
+    except sqlite3.Error:
+        # A failed preflight must not consume a tick. Use the full transaction.
+        pass
+    if not connected():
+        return
+    with ledger.get_db() as db:
         db.execute("BEGIN IMMEDIATE")
         active=db.execute("""SELECT trade_id,symbol,opened_at_ms FROM v093_trades
             WHERE status='ACTIVE' AND symbol IN (SELECT value FROM json_each(?))""",(symbols,)).fetchall()
@@ -376,8 +405,10 @@ def process_native_books(books, previous, now, entry_enabled, risk_fraction, lab
             if last is not None and book[2]<=last:
                 continue
             confirmation=confirmed_stop_close(db,trade,row["opened_at_ms"],book[2])
+            if not connected():
+                return
             events=execute_quote(trade,book,time.time_ns()//1_000_000 if live else now,confirmation)
-            if events:
+            if events and connected():
                 ledger._save_trade(trade,book[2],events)
         for row in waiting:
             setup=dict(row)
@@ -389,4 +420,4 @@ def process_native_books(books, previous, now, entry_enabled, risk_fraction, lab
                 continue
             current=db.execute("SELECT status FROM ob_setups WHERE ob_id=?",(setup["ob_id"],)).fetchone()
             if current and current["status"]==PENDING:
-                _activate(db,setup,price,book,time.time_ns()//1_000_000 if live else now,risk_fraction,live=live)
+                _activate(db,setup,price,book,time.time_ns()//1_000_000 if live else now,risk_fraction,live=live,connected=connected)

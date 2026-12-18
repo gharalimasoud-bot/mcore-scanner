@@ -77,3 +77,17 @@ def test_c2_raw_extreme_blocks_unconfirmed_level(monkeypatch):
     now=10*c2.DAY
     daily=[Candle(i*c2.DAY,98,102,97,100) for i in range(3,10)]
     assert c2.choose_adaptive_targets([],[],[],daily,None,100,1,2.5,4,30,now)[2]=="C2_PATH_BLOCKED"
+
+
+@pytest.mark.parametrize("sign",[1,-1])
+def test_real_projection_candles(sign):
+    from app.trading.smart_targets import projected_wave, fallback_targets, st
+    rows=[]
+    for i,x in enumerate([99,98,94,98,100,104,101,100,98,100,101]):
+        price=100+sign*(x-100)
+        rows.append(st.Candle(i*3600000,price,price+.1,price-.1,price))
+    anchor,wave=projected_wave(rows,sign,100,6)
+    assert wave==pytest.approx(10.2)
+    prices,details,_=fallback_targets([],rows,100,sign,10,10,6,5)
+    assert prices[0]==pytest.approx(anchor+sign*wave)
+    assert details[0]["source"]=="PROJECTED"

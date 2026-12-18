@@ -189,6 +189,15 @@ def test_main_full_lifecycle_persistence(fresh,monkeypatch):
     assert rows[0]["entry_price"]==100.2
     assert rows[0]["remaining_margin_usd"]==pytest.approx(50)
     assert not rows[0]["capacity_released"]
+    # Re-open persisted state with no pre-restart execution reader.
+    execution._reader.db.close()
+    execution._reader.path=None
+    database.init_db()
+    service.init_v093_schema()
+    native.init_native_setup_schema()
+    assert service._load_trade(rows[0]["trade_id"]).remaining_quantity==rows[0]["remaining_quantity"]
+    process_native_books({SYMBOL:(90,91,stamp+1,stamp+1)}, {},stamp+1,True,.15,connected=lambda:False)
+    assert service.list_v093_trades()[0]["status"]=="ACTIVE"
     process_native_books(curr,prev,stamp,True,.15)
     assert len(service.list_v093_trades())==1
     for i,price in enumerate((104,108,112),1):
@@ -613,3 +622,55 @@ def test_websocket_stop_interrupts_retry(monkeypatch):
         assert not client.connected
         assert "TimeoutError" in client.last_disconnect_reason
     asyncio.run(run())
+
+
+def test_display_and_fifo_generation():
+    import asyncio, time
+    from app.market.data_engine import DataEngine
+    async def run():
+        e=DataEngine()
+        try:
+            e.native_quote_symbols={SYMBOL}
+            e._on_ws_connection(True)
+            t=time.time_ns()//1000000
+            await e._on_ws_message({"topic":"wholeBookTicker","data":[
+                {"s":SYMBOL,"b":b,"a":b+2,"E":t+offset}
+                for b,offset in [(90,-1),(100,0),(97,-2)]]})
+            first,second=[e.execution_queue.get_nowait() for _ in range(2)]
+            assert first[0][SYMBOL][0]==90 and second[1]==first[0]
+            assert e.execution_books is e.live_prices.books
+            assert e.live_prices.display_quote(SYMBOL,t+100)[:6]==(101,t,second[0][SYMBOL][3],100,102,"mid")
+            e.live_prices.update({SYMBOL:(999,t,t)})
+            assert e.live_prices.display_quote(SYMBOL,t+5001)[3:6]==(None,None,"last")
+            assert e.live_prices.display_quote(SYMBOL,t+10001) is None
+            e._on_ws_connection(False)
+            assert not e.execution_books and not e.live_prices.quotes
+            e._on_ws_connection(True)
+            assert e.connection_generation!=first[3]
+        finally:
+            e.execution_pool.shutdown()
+            await e.api.close()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("direction,side", [("LONG",0),("SHORT",1)])
+def test_stale_then_hard_loss_and_tp(direction,side):
+    sign=1 if side==0 else -1
+    for target in (False,True):
+        t=Trade("id",SYMBOL,direction,100,50,LEVERAGE)
+        t.initial_stop=t.stop=100-10*sign
+        t.targets=[100+4*sign]
+        t.realized_pnl=-100*t.initial_quantity*FEE_RATE
+        price=100+(4 if target else -6)*sign
+        book=(price-side,price+1-side,100,100)
+        before=t.realized_pnl
+        assert execute_quote(t,book,5101)==[] and t.realized_pnl==before
+        events=execute_quote(t,book,101)
+        assert events[0]["price"]==price
+        assert events[0]["type"]==("TP1" if target else "HARD_LOSS_25_PERCENT_MARGIN")
+        assert t.realized_pnl==pytest.approx(before+((price-100)*sign-price*FEE_RATE)*t.initial_quantity)
+
+
+def test_total_book_age_includes_venue_delay():
+    assert not quote_valid((1,2,1000,4000),6001)
+    assert quote_valid((1,2,1000,4000),6000)

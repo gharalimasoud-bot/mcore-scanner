@@ -569,7 +569,8 @@ async function loadOverview(){
  $("strategyStatus").textContent=`${strategyLabel(d.strategy_revision)} · 1H BOS · 15m confirmation · Live entry${scoreGates} · ${d.waiting_setups} setups waiting · ${d.active_positions} active positions · ${d.active_trades} capacity slots used · Last strategy improvement: ${improvement}`;
 }
 const directionHighlight = direction => direction==="LONG" ? "stage-long" : direction==="SHORT" ? "stage-short" : "";
-const liveQuotes = new Map();
+const liveQuotes = new Map(), liveMarks = new Map();
+let liveGeneration;
 const liveConfirmed = new Set();
 const liveRows = new Map();
 const dirtyLiveSymbols = new Set();
@@ -582,18 +583,21 @@ function liveAge(quote) {
 }
 
 function isLiveFresh(symbol, quote) {
- return liveConnected && quote && liveConfirmed.has(symbol) && liveAge(quote) < 10000;
+ return liveConnected && quote && liveConfirmed.has(symbol) && liveAge(quote) < (quote.source === "mid" ? 5000 : 10000);
 }
 
 function paintLive(symbol) {
- const quote = liveQuotes.get(symbol);
- const age = liveAge(quote);
- const fresh = Boolean(isLiveFresh(symbol, quote));
- const badgeText = (liveConnected ? (quote ? "Stale" : "Waiting") : "Offline") +
-   (quote ? " · " + Math.floor(age / 1000) + "s" : "");
+ const current = liveQuotes.get(symbol);
  for(const {row, value, badge, distance, pnlCell, close} of liveRows.get(symbol) || []) {
-  if(badge.hidden !== fresh) badge.hidden = fresh;
-  if(!fresh && badge.textContent !== badgeText) badge.textContent = badgeText;
+  const side = Number(row.dataset.liveSide);
+  const mark = side ? (current && !current.source ? current : liveMarks.get(symbol)) : current;
+  const quote = side && mark?.source ? {...mark, price: side === 1 ? mark.bid : mark.ask} : mark;
+  const fresh = Boolean(isLiveFresh(symbol, quote) && mark === current);
+  const source = side ? (side === 1 ? "Bid" : "Ask") : (quote?.source === "mid" ? "Mid" : "Last · fallback");
+  const badgeText = fresh ? source : (liveConnected ? (quote ? "Stale" : "Waiting") : "Offline") +
+    (quote ? " · " + source + " · " + Math.floor(liveAge(quote) / 1000) + "s" : "");
+  badge.hidden = fresh && !quote?.source;
+  if(badge.textContent !== badgeText) badge.textContent = badgeText;
   if(close) {
    const suggested = fresh ? String(quote.price) : "";
    if(close.dataset.price !== suggested) close.dataset.price = suggested;
@@ -642,18 +646,21 @@ function acceptLiveQuote(symbol, data, sent, transportLag) {
   liveConfirmed.delete(symbol);
   return;
  }
- const [price, venue, received] = data;
+ const [price, venue, received, bid, ask, source, generation] = data;
+ if(source === "mid" && !(Number.isFinite(bid) && Number.isFinite(ask) && bid > 0 && ask >= bid)) return;
  if(!Number.isFinite(price) || price <= 0 ||
     !Number.isSafeInteger(received) || received <= 0 || received > sent ||
     (venue != null && (!Number.isSafeInteger(venue) || venue <= 0))) return;
  const old = liveQuotes.get(symbol);
  const age = Math.max(0, sent - Math.min(venue ?? received, received) + transportLag);
- if(old && (received < old.received || (venue != null && old.lastVenue != null && venue < old.lastVenue))) return;
+ if(old && old.generation === generation && old.source === source && (received < old.received || (venue != null && old.lastVenue != null && venue < old.lastVenue))) return;
  if(age >= 10000) {
   liveConfirmed.delete(symbol);
   return;
  }
- liveQuotes.set(symbol, {price, venue, received, lastVenue: venue ?? old?.lastVenue, age, observedAt: liveHeartbeat});
+ const quote = {price, venue, received, bid, ask, source, generation, lastVenue: venue, age, observedAt: liveHeartbeat};
+ liveQuotes.set(symbol, quote);
+ if(source === "mid") liveMarks.set(symbol, quote);
  liveConfirmed.add(symbol);
 }
 
@@ -681,8 +688,9 @@ function reconnectLiveRows() {
   liveSubscription = subscription;
   markLiveOffline();
   if(subscription) {
-   const stream = new EventSource("/api/market/prices/stream?" + new URLSearchParams({symbols: subscription}));
+   const stream = new EventSource("/api/market/prices/stream?" + new URLSearchParams({symbols: subscription, view:"book"}));
    liveStream = stream;
+   liveGeneration = undefined;
    liveHeartbeat = performance.now();
    stream.onmessage = event => {
     if(liveStream !== stream) return;
@@ -690,7 +698,8 @@ function reconnectLiveRows() {
     liveConnected = frame.connected === true;
     liveHeartbeat = performance.now();
     liveRetry = 1000;
-    if(!liveConnected) liveConfirmed.clear();
+    if(!liveConnected || frame.generation !== liveGeneration) liveConfirmed.clear();
+    liveGeneration = frame.generation;
     const offsetSample = Date.now() - frame.sent_ms;
     if(Number.isFinite(offsetSample)) {
      liveClockOffset = Math.min(liveClockOffset, offsetSample);
@@ -813,6 +822,11 @@ const tradeId=String(t.trade_id),isExpanded=expandedTradeEvents.has(tradeId),eve
 const secured=Number(t.capacity_released||0)===1;
 const securedLabel="SECURED";
 const targetHighlight=Number(t.target_index)>0 ? directionHighlight(t.direction) : "";
+if(!liveMarks.has(t.symbol) && t.current_price_source && t.current_price_source !== "unavailable" && t.current_price > 0) {
+ const mark = {source:"mid", received:t.current_price_timestamp, venue:null, age:Math.max(0,Date.now()-t.current_price_timestamp), observedAt:performance.now()};
+ mark[t.direction==="LONG"?"bid":"ask"] = t.current_price;
+ liveMarks.set(t.symbol, mark);
+}
 const main=`<tr class="trade-main-row ${targetHighlight}" data-live-symbol="${esc(t.symbol)}" data-live-entry="${esc(t.entry_price)}" data-live-quantity="${esc(t.remaining_quantity)}" data-live-fee-rate="${esc(a.exit_fee_rate)}" data-live-side="${t.direction==="LONG"?1:-1}" data-live-margin="${esc(t.margin_usd)}" data-expand-trade="${esc(tradeId)}" aria-expanded="${isExpanded}"><td><button type="button" class="trade-toggle" data-toggle-trade="${esc(tradeId)}" aria-expanded="${isExpanded}">${isExpanded?"Hide details":"Show details"}</button> <b>${esc(String(t.symbol||"").replace(/-SWAP-USDT$/i,""))}</b><span class="tag">${esc(t.management_mode||"NORMAL")}</span>${secured?`<span class="secured-tag">${securedLabel}</span>`:""}</td><td class="${t.direction==="LONG"?"long":"short"}">${esc(t.direction)}</td><td>${n(t.entry_price)}</td><td>${livePriceCell}</td><td>${t.initial_stop==null?"—":n(t.initial_stop)}</td><td>${t.management_mode==="RECOVERY"?"Inactive":t.stop_loss==null?'<span class="tag">Pending</span>':n(t.stop_loss)}</td><td class="details">${t.management_mode==="RECOVERY"?`Recovery Target: ${n(t.recovery_target)} · Recovery Hard Loss: ${n(t.recovery_hard_loss)}`:(t.targets||[]).map((v,i)=>`${i<Number(t.target_index||0)?"✓":"○"} TP${i+1}: ${n(v)}`).join(" · ")||"Waiting for Stop"}</td><td>${n(t.remaining_quantity)}</td><td>${usd(t.remaining_margin_usd)}</td><td>${n(t.ob_score)}</td><td>${n(t.direction_score)}</td><td>${n(t.total_score)}</td><td class="${moneyClass(usesExecutionLedger(t.strategy_revision)?t.net_realized_pnl:t.realized_pnl)}">${usd(usesExecutionLedger(t.strategy_revision)?t.net_realized_pnl:t.realized_pnl)}</td><td data-live-pnl>—</td><td>${t.opened_at_ms?new Date(t.opened_at_ms).toISOString().replace("T"," ").slice(0,16):"—"}</td><td><div class="trade-actions"><button type="button" class="trade-action" data-close="${esc(tradeId)}" data-price="">Close</button>${chartLink("trade",tradeId)}</div></td></tr>`;
 const scoreDetails=`<div class="trade-score-details"><b>Score breakdown</b><div class="performance-details">${Object.entries(t.ob_score_breakdown||{}).map(([k,v])=>`<div>OB · ${esc(k.replaceAll('_',' '))}: <b>${(v==null?'—':typeof v==='object'?(v.earned_points??v.score)==null?'—':n(v.earned_points??v.score):typeof v==='number'?n(v):esc(String(v)))}</b></div>`).join('')}${directionDetails(t)}${usesExecutionLedger(t.strategy_revision)?`<div>Net realized PNL: <b>${usd(t.net_realized_pnl)}</b></div><div>Estimated fees: <b>${usd(t.estimated_fees)} · ${esc(t.fee_status||"ESTIMATED")}</b></div><div>Realized RR: <b>${n(t.realized_rr)}R</b></div>`:""}</div></div>`;
 const feeDetails=`<div class="performance-details"><div>Gross realized P&L <b>${usd(t.gross_realized_pnl)}</b></div><div>Entry fee <b>${usd(t.entry_fee)}</b></div><div>Exit fees <b>${usd(t.exit_fees)}</b></div><div>Total fees <b>${usd(t.total_fees)}</b></div><div>Net realized P&L <b>${usd(t.net_realized_pnl)}</b></div></div>`;
@@ -835,9 +849,12 @@ $("activeTable").addEventListener("click", async e => {
  if(!close) return;
  const symbol = close.closest("[data-live-symbol]").dataset.liveSymbol;
  const quote = liveQuotes.get(symbol);
- const price = prompt("Exit price (USD quote price):", isLiveFresh(symbol, quote) ? String(quote.price) : "");
+ const side = Number(close.closest("[data-live-symbol]").dataset.liveSide);
+ const suggestion = isLiveFresh(symbol, quote) ? String(quote.source === "mid" ? (side === 1 ? quote.bid : quote.ask) : quote.price) : "";
+ const price = quote?.source ? (suggestion && confirm("Close at the latest executable quote? Indicative price: "+suggestion) ? suggestion : null) : prompt("Exit price (USD quote price):", suggestion);
  if(price === null || !Number.isFinite(Number(price)) || Number(price) <= 0) return;
- await fetch("/api/v093/trades/"+encodeURIComponent(close.dataset.close)+"/close",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({exit_price:Number(price)})});
+ const response = await fetch("/api/v093/trades/"+encodeURIComponent(close.dataset.close)+"/close",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({exit_price:Number(price)})});
+ if(!response.ok) alert("Close rejected. Check connection and quote freshness.");
  await refresh();
 });
 const historyRequests = new Map();

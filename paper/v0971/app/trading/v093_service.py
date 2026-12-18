@@ -689,17 +689,18 @@ def account_values() -> tuple[float, float, float]:
         row = db.execute("SELECT value FROM trading_meta WHERE key='initial_equity'").fetchone()
         initial = float(row[0]) if row else INITIAL_EQUITY
         realized = float(db.execute("SELECT COALESCE(SUM(realized_pnl),0) FROM v093_trades").fetchone()[0])
-        active = db.execute("""SELECT t.symbol,t.direction,t.entry_price,t.remaining_quantity,
-            COALESCE(m.last_price,c.close,t.entry_price) AS mark_price
-            FROM v093_trades t
-            LEFT JOIN market_tickers m ON m.symbol=t.symbol AND m.price_received_at_ms>=?
-            LEFT JOIN candles c ON c.symbol=t.symbol AND c.interval='1m'
-                AND c.timestamp=(SELECT MAX(c2.timestamp) FROM candles c2 WHERE c2.symbol=t.symbol AND c2.interval='1m')
-            WHERE t.status='ACTIVE'""", (int(time.time()*1000)-30_000,)).fetchall()
+        if not NATIVE:
+            active = db.execute("""SELECT t.symbol,t.direction,t.entry_price,t.remaining_quantity,
+                COALESCE(m.last_price,c.close,t.entry_price) AS mark_price
+                FROM v093_trades t
+                LEFT JOIN market_tickers m ON m.symbol=t.symbol AND m.price_received_at_ms>=?
+                LEFT JOIN candles c ON c.symbol=t.symbol AND c.interval='1m'
+                    AND c.timestamp=(SELECT MAX(c2.timestamp) FROM candles c2 WHERE c2.symbol=t.symbol AND c2.interval='1m')
+                WHERE t.status='ACTIVE'""", (int(time.time()*1000)-30_000,)).fetchall()
     if NATIVE:
         with get_db() as db:
             active = db.execute("""SELECT t.symbol,t.direction,t.entry_price,t.remaining_quantity,
-                COALESCE(CASE WHEN t.direction='LONG' THEN m.bid ELSE m.ask END,m.last_price,t.entry_price) AS mark_price
+                COALESCE(CASE WHEN t.direction='LONG' THEN m.bid ELSE m.ask END,t.entry_price) AS mark_price
                 FROM v093_trades t LEFT JOIN market_tickers m ON m.symbol=t.symbol WHERE t.status='ACTIVE'""").fetchall()
     unrealized = 0.0
     for trade in active:
@@ -1294,10 +1295,17 @@ def list_v093_trades(status: str | None = None, *, include_marks: bool = True) -
     return result
 
 
-def close_v093_trade(trade_id: str, exit_price: float, timestamp_ms: int) -> dict:
+def close_v093_trade(trade_id: str, exit_price: float, timestamp_ms: int, *, live=None) -> dict:
     with get_db() as db:
         db.execute("BEGIN IMMEDIATE")
         trade = _load_trade(trade_id)
+        if NATIVE:
+            from app.trading.native_execution import quote_valid
+            timestamp_ms = time.time_ns() // 1_000_000
+            book = live.books.get(trade.symbol) if live and live.connected else None
+            if not quote_valid(book, timestamp_ms) or timestamp_ms-book[2] > 5000 or live.books.get(trade.symbol) is not book:
+                raise ValueError("Fresh executable quote required")
+            exit_price = book[0 if trade.direction == "LONG" else 1]
         if trade.status != "ACTIVE" or not isfinite(exit_price) or exit_price <= 0:
             raise ValueError("Trade is not active or exit price is invalid")
         pnl = trade._close_fraction(1.0, exit_price)

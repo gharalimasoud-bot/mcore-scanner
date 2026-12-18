@@ -152,7 +152,7 @@ async def market_prices(request: Request, symbols: str = Query(max_length=16_384
                 yield 'data: {"connected":false,"quotes":{}}\n\n'
                 await asyncio.sleep(1)
                 continue
-            async for frame in engine.live_prices.frames(requested):
+            async for frame in engine.live_prices.frames(requested, display=NATIVE and request.query_params.get("view")=="book"):
                 if ENGINE_RUNTIME["engine"] is not engine:
                     yield 'data: {"connected":false,"quotes":{}}\n\n'
                     break
@@ -196,6 +196,14 @@ def market_candles(symbol: str, interval: str = "1m", limit: int = Query(default
 @app.get("/api/v093/setups")
 def v093_setups():
     items = list_v093_setups()
+    if NATIVE:
+        engine = ENGINE_RUNTIME["engine"]
+        now = time.time_ns() // 1_000_000
+        for row in items:
+            q = engine.live_prices.display_quote(row["symbol"], now) if engine else None
+            row["current_price_source"] = q[5] if q else "unavailable"
+            row["current_price"] = q[0] if q else None
+            row["current_price_timestamp"] = q[1] if q else None
     return {"count": len(items), "setups": items}
 
 
@@ -206,6 +214,25 @@ def v093_setup_history(page: int | None = Query(default=None, ge=1)):
 
 @app.get("/api/v093/trades/active")
 def v093_active_trades(display: bool = False):
+    if NATIVE:
+        rows = list_v093_trades("ACTIVE", include_marks=False)
+        engine = ENGINE_RUNTIME["engine"]
+        now = time.time_ns() // 1_000_000
+        for row in rows:
+            symbol = row["symbol"]
+            q = engine.live_prices.display_quote(symbol, now) if engine else None
+            long = row["direction"] == "LONG"
+            side = "bid" if long else "ask"
+            if q and q[5] == "mid":
+                price, stamp, source = q[3 if long else 4], q[1], side
+            else:
+                with get_db() as db:
+                    old = db.execute("SELECT bid,ask,updated_at_ms FROM market_tickers WHERE symbol=?", (symbol,)).fetchone()
+                price, stamp, source = (old[side], old[2], "last_known_"+side) if old and old[side] else (None, None, "unavailable")
+            pnl = None if price is None else ((price-row["entry_price"])*(1 if long else -1)-price*FEE_RATE)*row["remaining_quantity"]
+            row.update(current_price=price, current_price_timestamp=stamp, current_price_source=source,
+                       unrealized_pnl=pnl, unrealized_pnl_percent=100*pnl/row["margin_usd"] if pnl is not None and row["margin_usd"] else None)
+        return {"trades": rows, "exit_fee_rate": FEE_RATE}
     if display:
         return {"trades": list_v093_trades("ACTIVE", include_marks=False), "exit_fee_rate": FEE_RATE}
     return {"trades": list_v093_trades("ACTIVE")}
@@ -415,6 +442,9 @@ def v093_equity_history():
 @app.post("/api/v093/trades/{trade_id}/close")
 def v093_manual_close(trade_id: str, payload: dict):
     try:
+        if NATIVE:
+            engine = ENGINE_RUNTIME["engine"]
+            return close_v093_trade(trade_id, 0, 0, live=engine.live_prices if engine else None)
         return close_v093_trade(trade_id, float(payload.get("exit_price")), int(time.time() * 1000))
     except (ValueError, TypeError) as exc:
         raise HTTPException(status_code=400, detail=str(exc))

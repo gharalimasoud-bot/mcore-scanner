@@ -141,6 +141,8 @@ class DataEngine:
         self.pending_books = {}
         self.book_event_times = {}
         self.execution_books = {}
+        if NATIVE:
+            self.live_prices.books = self.execution_books
         self.pending_klines = {}
         self.flush_task = None
         self.equity_task = None
@@ -211,7 +213,8 @@ class DataEngine:
             error=False
             try:
                 process_native_books(books,previous,received,allow,self.native_risk_fraction,
-                                     live=True,eligible_symbols=self.native_symbols)
+                                     live=True,eligible_symbols=self.native_symbols,
+                                     connected=lambda: generation==self.connection_generation)
             except Exception:
                 error=True
                 logger.exception("Native execution batch failed")
@@ -268,7 +271,7 @@ class DataEngine:
         now_ms = (self.ws_client.last_message_ms if self.ws_client else None) or time.time_ns() // 1_000_000
         items = data if isinstance(data, list) else ([data] if isinstance(data, dict) else [])
         if topic == "wholeBookTicker":
-            from app.trading.v093_service import fresh_quote, process_hard_loss_quotes
+            from app.trading.v093_service import fresh_quote
 
             books = {}
             for item in items:
@@ -284,21 +287,14 @@ class DataEngine:
                         or not 0 < bid <= ask or not fresh_quote(event_ms, now_ms, now_ms)
                         or event_ms < self.book_event_times.get(symbol, 0)):
                     continue
+                if NATIVE and symbol in books:
+                    await self._publish_books(books, now_ms)
+                    books = {}
                 self.book_event_times[symbol] = event_ms
                 self.pending_books[symbol] = (symbol, bid, ask, now_ms)
                 books[symbol] = (bid, ask, event_ms, now_ms)
             if books:
-                previous = {symbol:self.execution_books.get(symbol) for symbol in books}
-                self.execution_books.update(books)
-                if NATIVE:
-                    self.performance_samples["book_venue_to_receipt_ms"].append(max(now_ms-book[2] for book in books.values()))
-                    if self.execution_queue.full():
-                        self.execution_backpressure += 1
-                    # FIFO, bounded backpressure, no tick conflation or silent dropping.
-                    await self.execution_queue.put((books, previous, now_ms, self.connection_generation))
-                    self.execution_queue_high_water=max(self.execution_queue_high_water,self.execution_queue.qsize())
-                else:
-                    await asyncio.to_thread(process_hard_loss_quotes, books)
+                await self._publish_books(books, now_ms)
         elif topic == "wholeRealTime":
             quotes = {}
             ticks = []
@@ -317,15 +313,14 @@ class DataEngine:
                 if old and event_ms is not None and old[1] is not None and event_ms < old[1]:
                     continue
                 quotes[symbol] = (price, event_ms, now_ms)
-                if old and old[0] != price:
+                if not NATIVE and old and old[0] != price:
                     ticks.append((symbol, old, quotes[symbol]))
                 self.pending_prices[symbol] = (symbol, price, event_ms or now_ms, now_ms, now_ms)
             self.live_prices.update(quotes)
-            if quotes:
+            if quotes and not NATIVE:
                 from app.trading.v093_service import process_entry_ticks, process_fallback_quotes
-                if not NATIVE:
-                    await asyncio.to_thread(process_fallback_quotes, quotes)
-                    await asyncio.to_thread(process_entry_ticks, ticks)
+                await asyncio.to_thread(process_fallback_quotes, quotes)
+                await asyncio.to_thread(process_entry_ticks, ticks)
         elif isinstance(topic, str) and (topic == "kline" or topic.startswith("kline_")):
             interval = (payload.get("params") or {}).get("klineType") or topic.removeprefix("kline_")
             for item in items:
@@ -337,6 +332,21 @@ class DataEngine:
                     old = self.pending_klines.get(key)
                     if old is None or ts >= old[2]:
                         self.pending_klines[key] = (symbol, interval, ts, *values, now_ms)
+
+    async def _publish_books(self, books, now_ms):
+        from app.trading.v093_service import process_hard_loss_quotes
+        previous = {symbol:self.execution_books.get(symbol) for symbol in books}
+        self.execution_books.update(books)
+        if NATIVE:
+            self.live_prices.book_changed()
+            self.performance_samples["book_venue_to_receipt_ms"].append(max(now_ms-book[2] for book in books.values()))
+            if self.execution_queue.full():
+                self.execution_backpressure += 1
+            # FIFO, bounded backpressure, no tick conflation or silent dropping.
+            await self.execution_queue.put((books, previous, now_ms, self.connection_generation))
+            self.execution_queue_high_water=max(self.execution_queue_high_water,self.execution_queue.qsize())
+        else:
+            await asyncio.to_thread(process_hard_loss_quotes, books)
 
     @staticmethod
     def _persist_quotes(prices, books, klines):
