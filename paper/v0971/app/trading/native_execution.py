@@ -81,7 +81,8 @@ def structural_plan(symbol, ob, entry, now, margin, risk_fraction, target_contex
         if target_context.get("engine")=="C2":
             from app.trading.smart_targets import choose_adaptive_targets
             targets,details,reason=choose_adaptive_targets(m15,h1,h4,daily,target_context.get("profile"),
-                                        entry,sign,quantity,risk,target_context["gap"],now)
+                                        entry,sign,quantity,risk,target_context["gap"],now,
+                                        diagnostics=target_context.setdefault("target_rejections",[]))
         else:
             targets,details=choose_targets(m15,h1,h4,daily,target_context.get("profile"),entry,sign,
                                            quantity,risk,target_context["gap"],now)
@@ -311,7 +312,8 @@ def _activate(db,setup,price,book,now,risk_fraction,live=False,connected=lambda:
     args=(setup["symbol"],ob,price,stamp,margin,risk_fraction)
     plan,reason=structural_plan(*args,target_context) if target_context is not None else structural_plan(*args)
     if plan is None:
-        return _entry_reject(db,setup,reason or "PLAN_UNAVAILABLE",stamp,{"entry":price})
+        return _entry_reject(db,setup,reason or "PLAN_UNAVAILABLE",stamp,{"entry":price,
+            "target_rejections":(target_context or {}).get("target_rejections",[])})
     if live and (not connected() or not quote_valid(book,time.time_ns()//1_000_000)):
         return _entry_reject(db,setup,"QUOTE_EXPIRED_DURING_CHECK",stamp)
     stop,targets,risk=plan
@@ -346,6 +348,7 @@ def _activate(db,setup,price,book,now,risk_fraction,live=False,connected=lambda:
          "lab_revision":ledger.STRATEGY_REVISION+"@24c231e",
          "target_engine":target_context["engine"] if target_context is not None else "LEGACY",
          "target_method":target_context["details"][0].get("method","STRUCTURAL") if target_context is not None and target_context.get("details") else "LEGACY",
+         "target_rejections":(target_context or {}).get("target_rejections",[]),
          "target_details":target_context.get("details",[]) if target_context is not None else []})
     ledger._save_trade(trade,stamp,[{"type":"INITIAL_STOP_SET","timestamp":stamp,"stop":stop,
         "risk":risk},{"type":"ENTRY","timestamp":stamp,"price":price}])

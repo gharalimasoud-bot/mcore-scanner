@@ -225,7 +225,7 @@ def strong_barrier(level):
     )
 
 
-def fallback_targets(levels,h1,entry,sign,quantity,risk,atr,gap):
+def fallback_targets(levels,h1,entry,sign,quantity,risk,atr,gap,diagnostics=None):
     if sign not in (-1,1) or not all(isfinite(x) and x>0 for x in (entry,quantity,risk,atr)) or not isfinite(gap) or gap<=0:
         return [],[],"C2_INVALID_CONTEXT"
     barrier=min((x for x in levels if strong_barrier(x) and isfinite(x.price)
@@ -257,41 +257,58 @@ def fallback_targets(levels,h1,entry,sign,quantity,risk,atr,gap):
         details=build([anchor+sign*size*k for k in coeffs],"PROJECTED",coeffs)
         if details:
             return [x["price"] for x in details],details,None
-    # Both distance and fee-adjusted reward increase along the trade.
-    # Bisect to adjacent representable prices, including the exact 2 ATR cap.
-    if sign==-1 and entry<=atr:
-        return [],[],"C2_NONPOSITIVE_TP1"
-    near=entry
-    p=max(nextafter(0.,inf),entry+sign*MAX_D[0]*atr)
-    if not isfinite(p):
-        return [],[],"C2_INVALID_CONTEXT"
-    if sign*(p-entry)/atr>MAX_D[0]:
-        p=nextafter(p,entry)
-    def meets_floor(price):
-        return sign*(price-entry)/atr>=1 and net_rr(price)>=RR_MIN[0]
+    # Search in price space so the stored price itself passes the fee test.
+    selected=[]
+    for j,(floor,cap) in enumerate(zip(RR_MIN,MAX_D)):
+        previous=selected[-1]["price"] if selected else entry
+        spacing=atr*(.5 if j else 1.)
+        def meets_floor(price):
+            return (sign*(price-previous)>=spacing and sign*(price-previous)>0
+                    and net_rr(price)>=floor)
 
-    if not meets_floor(p):
-        if sign==-1 and entry<=MAX_D[0]*atr:
-            return [],[],"C2_NONPOSITIVE_TP1"
-        return [],[],"C2_NET_RR_BEYOND_2_ATR"
-    while True:
-        mid=near+(p-near)/2
-        if mid==near or mid==p:
-            break
-        if meets_floor(mid):
-            p=mid
-        else:
-            near=mid
-    d=sign*(p-entry)/atr
-    if blocked(p):
-        return [],[],f"C2_PATH_BLOCKED_{barrier.kind.upper()}_{barrier.tf.upper()}"
-    coeffs=(d,1.5,2.)
-    details=build([p,entry+sign*atr*1.5,entry+sign*atr*2],"VOLATILITY",coeffs)
-    if details:
-        return [x["price"] for x in details],details,None
-    return [],[],"C2_NET_RR_PRECISION"
+        def reject(reason,**values):
+            if diagnostics is not None:
+                diagnostics.append(dict(target=j+1,reason=reason,min_rr=floor,max_atr=cap,
+                                        previous_price=previous,min_move=spacing,**values))
+                for k in range(j+2,4):
+                    diagnostics.append(dict(target=k,reason=f"TP{k-1}_UNAVAILABLE"))
+            return [x["price"] for x in selected],selected,None if selected else reason
 
-def choose_adaptive_targets(m15,h1,h4,daily,profile,entry,sign,quantity,risk,gap,now):
+        # A subnormal positive quote can round to a full move to zero.
+        if sign==-1 and previous<=spacing:
+            return reject(f"C2_NONPOSITIVE_TP{j+1}")
+        limit=entry+sign*cap*atr
+        if not isfinite(limit):
+            return reject("C2_INVALID_CONTEXT")
+        p=max(nextafter(0.,inf),limit)
+        if sign*(p-entry)/atr>cap:
+            p=nextafter(p,entry)
+        if not meets_floor(p):
+            if limit<=0:
+                return reject(f"C2_NONPOSITIVE_TP{j+1}",limit_price=p)
+            cause="SPACING" if sign*(p-previous)<spacing else "NET_RR"
+            return reject(f"C2_{cause}_BEYOND_{int(cap)}_ATR",limit_price=p,limit_rr=net_rr(p))
+        near=previous
+        while True:
+            mid=near+(p-near)/2
+            if mid==near or mid==p:
+                break
+            if meets_floor(mid):
+                p=mid
+            else:
+                near=mid
+        d=sign*(p-entry)/atr
+        rr=net_rr(p)
+        if not isfinite(rr) or d>cap or not meets_floor(p):
+            return reject("C2_NET_RR_PRECISION",candidate=p)
+        if blocked(p):
+            return reject(f"C2_PATH_BLOCKED_{barrier.kind.upper()}_{barrier.tf.upper()}",
+                          candidate=p,barrier_price=barrier.price,clearance_atr=sign*(barrier.price-p)/atr)
+        selected.append(dict(price=p,source="VOLATILITY",target=j+1,distance_atr=d,
+                             net_rr=rr,coefficient=d,score=None))
+    return [x["price"] for x in selected],selected,None
+
+def choose_adaptive_targets(m15,h1,h4,daily,profile,entry,sign,quantity,risk,gap,now,diagnostics=None):
     atr=st.atr(h1)
     if not atr or not isfinite(atr) or atr<=0:
         return [],[],"C2_MISSING_ATR"
@@ -312,5 +329,5 @@ def choose_adaptive_targets(m15,h1,h4,daily,profile,entry,sign,quantity,risk,gap
     extreme=max(raw_extremes,key=lambda p:sign*p)
     if sign*(extreme-entry)>0:
         levels=levels+[Level(extreme,"range_extreme","1d",now,0,obstacle=5)]
-    prices,details,reason=fallback_targets(levels,h1,entry,sign,quantity,risk,atr,gap)
+    prices,details,reason=fallback_targets(levels,h1,entry,sign,quantity,risk,atr,gap,diagnostics)
     return prices,[{**x,"method":x["source"]} for x in details],reason

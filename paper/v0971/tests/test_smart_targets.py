@@ -117,7 +117,7 @@ def test_failed_wave_and_nearest_net_price(monkeypatch,sign):
     prev=nextafter(prices[0],100)
     assert 2*(sign*(prev-100)-c2.FEE_RATE*(100+prev))<13
     risk=10-c2.FEE_RATE*(200+sign*10)
-    assert c2.fallback_targets([],[],100,sign,1,risk,5,10)[0]==[100+sign*10]
+    assert c2.fallback_targets([],[],100,sign,1,risk,5,10)[0][0]==100+sign*10
     assert c2.fallback_targets([],[],100,sign,1,risk+.001,5,10)[2]=="C2_NET_RR_BEYOND_2_ATR"
 
 def test_short_price_floor():
@@ -143,3 +143,42 @@ def test_native_c2_plan(monkeypatch,sign):
     assert stop==pytest.approx(100-sign*2.4)
     assert risk==pytest.approx(-5*ex.net_per_unit(100,stop,sign))
     assert 2<sign*(targets[0]-100)<=4 and 5*ex.net_per_unit(100,targets[0],sign)>=risk
+
+@pytest.mark.parametrize("sign",[1,-1])
+def test_three_adaptive_prices(sign):
+    from math import nextafter
+    prices,details,reason=c2.fallback_targets([],[],100,sign,1,8,5,10)
+    assert not reason and len(prices)==3 and details[0]["distance_atr"]>1.5
+    for i,p in enumerate(prices):
+        prev=nextafter(p,100)
+        assert sign*(p-100)<=5*c2.MAX_D[i]
+        assert details[i]["net_rr"]>=c2.RR_MIN[i]
+        assert (sign*(prev-100)-c2.FEE_RATE*(100+prev))/8<c2.RR_MIN[i]
+        if i:
+            assert sign*(p-prices[i-1])>=2.5
+
+@pytest.mark.parametrize("sign",[1,-1])
+@pytest.mark.parametrize("count",[1,2])
+def test_partial_diagnostics(sign,count):
+    level=Level(100+sign*(5+count*2.5+.25),"swing","1h",1,12)
+    diag=[]
+    prices,_,why=c2.fallback_targets([level],[],100,sign,1,2,5,10,diag)
+    assert why is None and len(prices)==count
+    assert diag[0]["reason"]=="C2_PATH_BLOCKED_SWING_1H"
+    assert [r["target"] for r in diag]==list(range(count+1,4))
+    if count==1:
+        assert diag[1]["reason"]=="TP2_UNAVAILABLE"
+
+def test_partial_short_positive_only():
+    diag=[]
+    prices,_,why=c2.fallback_targets([],[],10,-1,1,1,5,10,diag)
+    assert not why and len(prices)==2 and all(p>0 for p in prices)
+    assert diag[0]["reason"]=="C2_NONPOSITIVE_TP3"
+
+@pytest.mark.parametrize("sign",[1,-1])
+def test_all_caps_near_tp1_limit(sign):
+    risk=10-c2.FEE_RATE*(200+sign*10)
+    prices,details,_=c2.fallback_targets([],[],100,sign,1,risk,5,10)
+    assert len(prices)==3
+    for target,cap in zip(details,c2.MAX_D):
+        assert cap-.05<target["distance_atr"]<=cap

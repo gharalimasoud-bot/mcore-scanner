@@ -11,7 +11,7 @@ Both fallback methods stop at the nearest strong level ahead. A target must leav
 
 Internal single swings, 15m swings and equal levels, unfilled gaps, POC and value area boundaries cannot independently veto. These remain inputs to C1. A coincident strong level still blocks. PATH_BLOCKED reports the barrier kind and timeframe (1D on RANGE_EXTREME is the existing combined guard label).
 
-Volatility TP1 uses the nearest positive representable price at 1–2 hourly ATR inclusive with quantity × (signed move − 0.0008 × (entry + exit)) / initial net stop risk ≥ 1. Bisection checks the actual floating point RR. No solution reports a price floor or a 2 ATR reward limit. TP2/3 still use 1.5/2 ATR with the original spacing and RR tests. No position migration.
+Volatility TP1 uses the nearest positive representable price at 1–2 hourly ATR inclusive with quantity × (signed move − 0.0008 × (entry + exit)) / initial net stop risk ≥ 1. Bisection checks the actual floating point RR. No solution reports a price floor or a 2 ATR reward limit. TP2 and TP3 use the nearest positive prices at least 0.5 hourly ATR beyond the previous fill target, with net RR floors 1.5 and 2 and entry-distance caps 3 and 4 ATR. Stop at the first infeasible target. Event target_rejections records the failed constraint and any dependent skips. No position migration.
 
 ## Paired check on 18 December 2026
 
