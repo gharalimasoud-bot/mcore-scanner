@@ -95,7 +95,7 @@ def test_15m_confirmation_requires_later_closed_bar(fresh):
     assert native.confirm_hourly(END+M)==1
     assert setup_row()["retest_confirmed_at_ms"]==END+M
     assert native.confirm_hourly(END+M)==0
-    assert setup_row()["touch_count"]==1
+    assert setup_row()["touch_count"]==0
 
 def test_confirmation_gap_blocks_and_15m_does_not_replace_hourly_close(fresh):
     pending()
@@ -752,30 +752,30 @@ def test_unlimited_retests_hourly_wicks(fresh,side,close):
     add("1h",END-H,close=110,high=111)
     add("1h",END,close=close,high=115,low=80)
     arm_side(side,7)
-    assert setup_row()["touch_count"]==7
+    assert setup_row()["touch_count"]==6
     assert setup_row()["status"]==native.PENDING
     assert setup_row()["retest_confirmed_at_ms"]==END+M
 
 
 @pytest.mark.parametrize("side",["LONG","SHORT"])
 @pytest.mark.parametrize("close",[97.99,100.01])
-def test_outside_hour_invalidates_even_before_confirmation_and_across_gaps(fresh,side,close):
+def test_outside_hour_before_confirmation_is_ignored(fresh,side,close):
     arm_side(side,0)
     add("1h",END+H,close)
     native.confirm_hourly(END+2*H-1)
     assert setup_row()["status"]==native.PENDING
     native.confirm_hourly(END+2*H)
-    assert setup_row()["status"]=="INVALIDATED"
+    assert setup_row()["status"]==native.PENDING
     add("1h",END+2*H,99)
     native.init_native_setup_schema()
     native.confirm_hourly(END+3*H)
-    assert setup_row()["status"]=="INVALIDATED"
+    assert setup_row()["status"]==native.PENDING
 
 
 @pytest.mark.parametrize("side",["LONG","SHORT"])
 @pytest.mark.parametrize("block",["MAX_POSITIONS","INVALID_RISK_PLAN","C2_PATH_BLOCKED",
     "STALE","DISABLED","EXCLUDED","MISSING_HOURLY_CANDLE","SUCCESS"])
-def test_first_exit_only_and_recovery(fresh,monkeypatch,side,block):
+def test_retry_after_retest_and_consumption_recovery(fresh,monkeypatch,side,block):
     import sqlite3
     from app.trading import native_execution as ex
     bars=4 if block=="MISSING_HOURLY_CANDLE" else 1
@@ -795,7 +795,7 @@ def test_first_exit_only_and_recovery(fresh,monkeypatch,side,block):
     cross(side,stamp,enabled=block!="DISABLED",delay=5001 if block=="STALE" else 0,
           eligible_symbols=set() if block=="EXCLUDED" else None)
     success=block=="SUCCESS"
-    assert setup_row()["status"]==("ACTIVE" if success else "EXPIRED")
+    assert setup_row()["status"]==("ACTIVE" if success else native.PENDING)
     if not success:
         assert setup_row()["native_entry_reason"]=={
             "STALE":"ENTRY_EXECUTION_FILTER","DISABLED":"ENTRY_DISABLED",
@@ -803,8 +803,28 @@ def test_first_exit_only_and_recovery(fresh,monkeypatch,side,block):
     monkeypatch.setattr(ex,"MAX_POSITIONS",4)
     monkeypatch.setattr(ex,"structural_plan",lambda *a:(plan,None))
     native.init_native_setup_schema()
+    if not success:
+        assert setup_row()["status"]==native.PENDING
+        # A duplicate quote pair, continued outside trading, and a leap over
+        # the entire zone are not a fresh retest.
+        cross(side,stamp)
+        outside=101 if side=="LONG" else 97
+        for before in (outside,198-outside):
+            ex.process_native_books({SYMBOL:(outside,outside,stamp+4,stamp+4)},
+                {SYMBOL:(before,before,stamp+3,stamp+3)},stamp+4,True,.25)
+        assert not service.list_v093_trades()
+        if block=="MISSING_HOURLY_CANDLE":
+            add("1h",END)
+        cross(side,stamp+6,enabled=False)
+        assert setup_row()["status"]==native.PENDING
     cross(side,stamp+10)
-    assert len(service.list_v093_trades())==int(success)
+    assert len(service.list_v093_trades())==1
+    price=105 if side=="LONG" else 93
+    ex.process_native_books({SYMBOL:(price,price,stamp+11,stamp+11)}, {},stamp+11,True,.25)
+    assert service.list_v093_trades()[0]["status"]=="TARGET HIT"
+    native.init_native_setup_schema()
+    cross(side,stamp+14)
+    assert len(service.list_v093_trades())==1
     # Restore a snapshot taken before the first crossing, preserving the journal.
     with sqlite3.connect(snapshot) as old, database.get_db() as db:
         old.backup(db)
@@ -817,7 +837,7 @@ def test_first_exit_only_and_recovery(fresh,monkeypatch,side,block):
 @pytest.mark.parametrize("side",["LONG","SHORT"])
 def test_hourly_close_wins_race_against_quote(fresh,side):
     arm_side(side,4)
-    add("1h",END,101)
+    add("1h",END,101,op=99.5)
     cross(side,END+H+2)
     assert setup_row()["status"]=="INVALIDATED"
     assert not service.list_v093_trades()
@@ -839,17 +859,17 @@ def test_reconcile_previous_rejection_without_reason_column(fresh):
     arm_side("SHORT")
     service._record_setup_event("ob","ENTRY_REJECTED",END+M+1,{"reason":"MAX_POSITIONS"})
     native.init_native_setup_schema()
-    assert setup_row()["status"]=="EXPIRED"
+    assert setup_row()["status"]==native.PENDING
 
 
 def test_reconnect_cannot_replay_crossing(fresh):
     arm_side("LONG")
     cross("LONG",END+M+2,connected=lambda:False)
     assert setup_row()["native_entry_reason"]=="CONNECTION_CHANGED"
-    assert setup_row()["status"]=="EXPIRED"
+    assert setup_row()["status"]==native.PENDING
 
 
-def test_failed_transaction_claim_survives_restart(fresh,monkeypatch):
+def test_failed_transaction_does_not_consume(fresh,monkeypatch):
     from app.trading import native_execution as ex
     arm_side("LONG")
     def crash(*args,**kwargs):
@@ -858,8 +878,10 @@ def test_failed_transaction_claim_survives_restart(fresh,monkeypatch):
     with pytest.raises(RuntimeError,match="interrupted"):
         cross("LONG",END+M+2)
     native.init_native_setup_schema()
-    assert setup_row()["status"]=="EXPIRED"
-    cross("LONG",END+M+4)
+    assert setup_row()["status"]==native.PENDING
+    with database.get_db() as db:
+        assert not db.execute("SELECT 1 FROM native_retired_ob").fetchone()
+    # No claim should survive a rolled-back admission.
     assert not service.list_v093_trades()
 
 
@@ -911,3 +933,59 @@ def test_hybrid_atomic_update_and_quote_watermark(fresh,monkeypatch,side):
     tick(prices[2],now+3)
     with database.get_db() as db:
         assert [x[0] for x in db.execute("select event_type from v093_trade_events where event_type like 'TP%' order by id")]==["TP1","TP2","TP3"]
+
+
+@pytest.mark.parametrize("side",["LONG","SHORT"])
+@pytest.mark.parametrize("op,close,invalid",[
+    (99,101,False),(99,101.001,True),(99,100.99,False),
+    (99,97,False),(99,96.999,True),(99,97.01,False),
+    (102,101,True),(96,97,True),(101,101,False),(97,97,False),
+    (102,100,False),(96,98,False),(99,99.5,False)])
+def test_hourly_body_after_confirmation(fresh,side,op,close,invalid):
+    arm_side(side)
+    add("1h",END,close,high=200,low=1,op=op)
+    native.confirm_hourly(END+H-1)
+    assert setup_row()["status"]==native.PENDING
+    native.confirm_hourly(END+H)
+    native.init_native_setup_schema()
+    assert setup_row()["status"]==("INVALIDATED" if invalid else native.PENDING)
+
+
+def test_decimal_half_is_not_a_majority():
+    assert not native.outside_majority(.13,.15,.12,.14)
+    assert native.outside_majority(.13,.15001,.12,.14)
+
+
+@pytest.mark.parametrize("side",["LONG","SHORT"])
+def test_confirmation_boundary_and_late_hour_recovery(fresh,side):
+    arm_side(side,0)
+    for i in range(3):
+        add("15m",END+i*M,close=101)
+    add("15m",END+3*M,close=99)
+    add("1h",END,103,high=105)
+    native.confirm_hourly(END+H)
+    assert setup_row()["retest_confirmed_at_ms"]==END+H
+    assert setup_row()["touch_count"]==0 and setup_row()["status"]==native.PENDING
+    add("1h",END+2*H,96,low=95)
+    native.confirm_hourly(END+3*H)
+    assert setup_row()["status"]=="INVALIDATED"
+
+
+def test_confirmation_and_invalidation_catch_up_in_one_pass(fresh):
+    pending()
+    add("15m",END)
+    add("1h",END,102,high=105)
+    native.confirm_hourly(END+H)
+    assert setup_row()["status"]=="INVALIDATED"
+
+
+def test_consumption_rolls_back_with_outer_transaction(fresh):
+    from app.trading.native_retirement import retire
+    arm_side("LONG")
+    with pytest.raises(RuntimeError):
+        with service.get_db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            assert retire(db,["ob"])
+            raise RuntimeError("interrupted before commit")
+    native.init_native_setup_schema()
+    assert setup_row()["status"]==native.PENDING

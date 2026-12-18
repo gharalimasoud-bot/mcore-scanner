@@ -5,6 +5,7 @@ names are retained for API compatibility; native candle timestamps are explicit.
 Admission remains blocked until native execution and Lab integration pass tests.
 """
 import json
+from decimal import Decimal
 from app.trading.native_retirement import reconcile, retire
 from app.trading import v093_service as service
 from app.strategy.ob_hybrid import build_hourly_ob, confirmed_pivots
@@ -31,21 +32,34 @@ def init_native_setup_schema():
         reconcile(db, PENDING)
 
 
+def outside_majority(opening, close, low, high):
+    """Compare decimal price distances exactly, including the 50% boundary."""
+    if low <= close <= high or opening == close:
+        return False
+    opening,close,low,high = map(lambda x: Decimal(str(x)), (opening,close,low,high))
+    bottom,top = sorted((opening,close))
+    inside = max(0, min(top,high)-max(bottom,low))
+    return 2*inside < top-bottom
+
+
 def hourly_validity(db, setup, now):
-    """Check all subsequent completed hours, even across gaps and restarts."""
-    start = setup["created_at_ms"]
+    """Only hourly closes strictly later than the 15m confirmation count."""
+    confirmed = setup["retest_confirmed_at_ms"]
+    if confirmed is None or now <= confirmed:
+        return None
+    start = confirmed // HOUR * HOUR
     until = now // HOUR * HOUR
-    rows = db.execute("""SELECT timestamp,close FROM candles
+    rows = db.execute("""SELECT timestamp,open,close FROM candles
         WHERE symbol=? AND interval='1h' AND timestamp>=? AND timestamp<?
         ORDER BY timestamp""", (setup["symbol"], start, until)).fetchall()
-    for ts, close in rows:
-        if close < setup["ob_low"] or close > setup["ob_high"]:
+    for ts, opening, close in rows:
+        if outside_majority(opening,close,setup["ob_low"],setup["ob_high"]):
             key = setup["ob_id"]
             retire(db, [key])
             db.execute("UPDATE ob_setups SET status='INVALIDATED' WHERE ob_id=? AND status=?",
                        (key, PENDING))
             service._record_setup_event(key, "OB_INVALIDATED", ts+HOUR,
-                {"reason":"1H_CLOSE_OUTSIDE_OB","close":close,"timeframe":"1h"})
+                {"reason":"1H_BODY_MAJORITY_OUTSIDE_OB","open":opening,"close":close,"timeframe":"1h"})
             return "INVALIDATED"
     if len(rows) != (until-start)//HOUR:
         return "MISSING_HOURLY_CANDLE"
@@ -102,10 +116,10 @@ def scan_hourly(symbols, now, boot_ms):
                 score = evaluation.get(side + "_score")
                 breakdown = evaluation.get(side + "_breakdown") or {}
                 qualified, reason = service.signal_score_gate(ob.score, score)
-                exists = db.execute("""SELECT 1 FROM ob_setups WHERE ob_id=?1
-                    UNION ALL SELECT 1 FROM native_retired_ob WHERE ob_id=?1
-                    UNION ALL SELECT 1 FROM v093_trades WHERE ob_id=?1""",
-                    (ob.ob_id,)).fetchone()
+                exists = db.execute("""SELECT 1 FROM ob_setups WHERE ob_id=?
+                    UNION ALL SELECT 1 FROM native_retired_ob WHERE ob_id=?
+                    UNION ALL SELECT 1 FROM v093_trades WHERE ob_id=?""",
+                    (ob.ob_id,)*3).fetchone()
                 if not exists:
                     db.execute("""INSERT INTO ob_setups(
                         ob_id,symbol,direction,ob_high,ob_low,entry,score,score_json,
@@ -161,7 +175,7 @@ def confirm_hourly(now):
                     service._record_setup_event(ob.ob_id,"EXPIRED",stamp)
                     changed += 1
                     break
-                if c.low <= ob.entry <= c.high:
+                if s["retest_confirmed_at_ms"] is not None and c.low <= ob.entry <= c.high:
                     s["touch_count"] += 1
                     db.execute("UPDATE ob_setups SET touch_count=?,last_touch_at_ms=? WHERE ob_id=?",
                                (s["touch_count"],stamp,ob.ob_id))
@@ -171,6 +185,10 @@ def confirm_hourly(now):
                     db.execute("UPDATE ob_setups SET retest_confirmed_at_ms=? WHERE ob_id=?",(stamp,ob.ob_id))
                     service._record_setup_event(ob.ob_id,"15M_CLOSED_INSIDE_OB",stamp,{"close":c.close})
                     changed += 1
+                    # Catch up in this pass if confirmation arrived late.
+                    if hourly_validity(db,s,now)=="INVALIDATED":
+                        changed += 1
+                        break
                 elif (s["retest_confirmed_at_ms"] is not None
                       and s["native_mss_at_ms"] is None
                       and c.timestamp >= s["retest_confirmed_at_ms"]):

@@ -113,7 +113,7 @@ def report(db, marks):
     blocks = defaultdict(set)
     for e in db.execute("""SELECT * FROM v093_setup_events WHERE event_type IN
         ('TRADE_ACTIVATED','HISTORICAL_RECOVERY','ENTRY_REJECTED','SCORE_GATE_REJECTED',
-        'OB_INVALIDATED','EXPIRED','OB_RETEST') ORDER BY id"""):
+        'OB_INVALIDATED','EXPIRED') ORDER BY id"""):
         ob, kind = e["ob_id"], e["event_type"]
         d = details(e["details_json"])
         if kind == "TRADE_ACTIVATED":
@@ -121,10 +121,6 @@ def report(db, marks):
         elif kind == "HISTORICAL_RECOVERY":
             recovered.add(ob)
         else:
-            if kind == "OB_RETEST":
-                if d.get("touch_count") != 4:
-                    continue
-                kind = "FOURTH_TOUCH"
             phase = "Temporary" if kind == "ENTRY_REJECTED" else "Terminal"
             reason = str(d.get("reason") or kind)
             blocks[phase, reason].add((ob, e["timestamp_ms"]))

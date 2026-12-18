@@ -140,15 +140,14 @@ def entry_quote(setup, previous, current, now, lab=False):
     sign=sign_of(setup["direction"])
     price=ask if sign==1 else bid
     edge=setup["entry"]
+    if not quote_valid(previous,now) or not directional_exit(setup,previous,current):
+        return None
     if lab:
         mss,level=setup["native_mss_at_ms"],setup["native_mss_level"]
         if mss is not None and level is not None and event>mss and sign*(price-edge)>=0 and sign*(price-level)>=0:
             return price
         return None
-    if not quote_valid(previous,now) or not confirmed<=previous[2]<event:
-        return None
-    before=previous[1] if sign==1 else previous[0]
-    return price if sign*(before-edge)<=0<sign*(price-edge) else None
+    return price
 
 
 def _tighten(trade,stop,stamp,reason):
@@ -261,7 +260,7 @@ def direction_still_dominant(evaluation,direction):
 
 
 def _entry_reject(db,setup,reason,stamp,details=None):
-    db.execute("""UPDATE ob_setups SET status='EXPIRED',native_entry_reason=?,
+    db.execute("""UPDATE ob_setups SET native_entry_reason=?,
         native_entry_reason_at_ms=? WHERE ob_id=? AND status=?""",
         (reason,stamp,setup["ob_id"],PENDING))
     ledger._record_setup_event(setup["ob_id"],"ENTRY_REJECTED",stamp,
@@ -274,13 +273,15 @@ def directional_exit(setup, previous, current):
     if not previous or not current:
         return False
     confirmed = setup["retest_confirmed_at_ms"]
-    if not confirmed <= previous[2] < current[2] < setup["expires_at_ms"]:
+    last = setup.get("native_entry_reason_at_ms") or 0
+    if confirmed is None or not max(confirmed,last) < previous[2] < current[2] < setup["expires_at_ms"]:
         return False
     sign = sign_of(setup["direction"])
     index = 1 if sign == 1 else 0
     before, price = previous[index], current[index]
     return (all(isfinite(x) and x > 0 for x in (before, price))
-            and sign*(before-setup["entry"]) <= 0 < sign*(price-setup["entry"]))
+            and setup["ob_low"] <= before <= setup["ob_high"]
+            and sign*(price-setup["entry"]) > 0)
 
 
 def _activate(db,setup,price,book,now,risk_fraction,live=False,connected=lambda: True,observations=None):
@@ -446,9 +447,10 @@ def process_native_books(books, previous, now, entry_enabled, risk_fraction, lab
             if validity == "INVALIDATED":
                 continue
             key = setup["ob_id"]
-            if not retire(db, [key]) or db.execute(
-                    "SELECT 1 FROM v093_trades WHERE ob_id=?", (key,)).fetchone():
-                _entry_reject(db,setup,"OB_ALREADY_RETIRED",stamp)
+            if db.execute("""SELECT 1 FROM native_retired_ob WHERE ob_id=?
+                    UNION ALL SELECT 1 FROM v093_trades WHERE ob_id=?""",(key,key)).fetchone():
+                db.execute("UPDATE ob_setups SET status='EXPIRED' WHERE ob_id=? AND status=?",
+                           (key,PENDING))
                 continue
             reason = validity
             if not connected():
@@ -460,6 +462,8 @@ def process_native_books(books, previous, now, entry_enabled, risk_fraction, lab
             if reason:
                 _entry_reject(db,setup,reason,stamp)
                 continue
-            _activate(db,setup,price,book,clock,risk_fraction,live=live,
-                      connected=connected,observations=observations)
+            if _activate(db,setup,price,book,clock,risk_fraction,live=live,
+                         connected=connected,observations=observations):
+                if not retire(db,[key]):
+                    raise RuntimeError("OB was already retired")
     analytics.publish(observations)
