@@ -1,16 +1,37 @@
 import asyncio
 import json
+import os
+from pathlib import Path
+import subprocess
+import sys
 import time
 from types import SimpleNamespace
 
 import pytest
 
 from app.core import database
+from app.strategy.native_mode import NATIVE
 from app.main import v093_overview, v093_equity_history
 from app.market.data_engine import DataEngine
 from app.strategy.ob_hybrid import Candle, Swing, Trade, TARGET_RR, calculate_cycle_stop
 from app.trading import cyclic_exits, v093_service as strategy
 from app.trading.paper_risk import FEE_RATE, slot_allocation
+
+
+def legacy_integration(test):
+    """Run the original 1m/5m workflow with consistent import-time settings."""
+    if not NATIVE:
+        return test
+
+    def run_legacy():
+        subprocess.run(
+            [sys.executable, "-m", "pytest", "-q", f"tests/test_release.py::{test.__name__}"],
+            cwd=Path(__file__).resolve().parents[1],
+            env=dict(os.environ, MCORE_NATIVE_HOURLY="0", MCORE_NATIVE_ADMISSION="0"),
+            check=True, timeout=60,
+        )
+
+    return run_legacy
 
 
 @pytest.fixture
@@ -38,7 +59,7 @@ def test_fresh_account_and_hourly_marker(fresh):
     history = v093_equity_history()
     assert [point["timestamp_ms"] for point in history["snapshots"]] == [hour, hour + 3_600_000]
     assert [row["strategy_revision"] for row in history["activations"]] == [
-        "v0.971", strategy.STRATEGY_REVISION,
+        ("v0.980" if NATIVE else "v0.971"), strategy.STRATEGY_REVISION,
     ]
     assert overview["setup_score_minimums"] == {"raw_ob": 60, "direction": 60, "combined": 100}
 
@@ -163,6 +184,7 @@ def test_technical_stop_requires_closed_body_and_wins_same_candle():
     assert trade.realized_pnl == pytest.approx(-10 - 98 * 5 * FEE_RATE)
 
 
+@legacy_integration
 def test_pending_cycle_restart_candle_replay_and_live_fallback(fresh):
     stamp = fresh // 60_000 * 60_000
     trade = Trade("one", "X", "LONG", 100, 50)
@@ -214,7 +236,23 @@ def test_pending_cycle_restart_candle_replay_and_live_fallback(fresh):
     ("BULLISH", "BEARISH", "BULLISH", 1, (6, 4)),
     ("BULLISH", "BEARISH", "BEARISH", 1, (5, 5)),
 ])
-def test_dynamic_slot_allocation(five, fifteen, hour, distance, expected):
+def test_dynamic_slot_allocation(five, fifteen, hour, distance, expected, monkeypatch):
+    from app.trading import paper_risk
+
+    if NATIVE:
+        hourly = {
+            tf: {"status": "VALID", "direction": direction, "distance_percent": distance}
+            for tf, direction in zip(("1h", "4h", "1d"), (five, fifteen, hour))
+        }
+        slots = slot_allocation(hourly)
+        expected_native = (2, 2)
+        if five == fifteen == hour:
+            expected_native = (3, 1) if five == "BULLISH" else (1, 3)
+        assert (slots["long_slots"], slots["short_slots"]) == expected_native
+        assert slots["alignment"] == ("FULL" if five == fifteen == hour else "FALLBACK")
+
+    # Retain all original distance boundaries for the legacy allocator.
+    monkeypatch.setattr(paper_risk, "NATIVE", False)
     intervals = {
         interval: {"status": "VALID", "direction": direction, "distance_percent": distance}
         for interval, direction in zip(("5m", "15m", "1h"), (five, fifteen, hour))
@@ -226,9 +264,10 @@ def test_dynamic_slot_allocation(five, fifteen, hour, distance, expected):
 def test_price_batch_does_not_replace_new_price_with_book_or_older_trade(fresh):
     async def execute():
         engine = DataEngine()
+        engine.native_quote_symbols = frozenset({"BTC"})
         await engine._on_ws_message({"topic": "wholeRealTime", "data": [{"s": "BTC", "c": 100, "E": 2}]})
         await engine._on_ws_message({"topic": "wholeRealTime", "data": {"s": "BTC", "c": 99, "E": 1}})
-        await engine._on_ws_message({"topic": "wholeBookTicker", "data": {"s": "BTC", "b": 99, "a": 101}})
+        await engine._on_ws_message({"topic": "wholeBookTicker", "data": {"s": "BTC", "b": 99, "a": 101, "E": time.time_ns() // 1_000_000}})
         engine._persist_quotes(engine.pending_prices, engine.pending_books, engine.pending_klines)
         await engine.close()
     asyncio.run(execute())
@@ -236,6 +275,7 @@ def test_price_batch_does_not_replace_new_price_with_book_or_older_trade(fresh):
         assert tuple(db.execute("SELECT last_price,bid,ask,event_time_ms FROM market_tickers").fetchone()) == (100, 99, 101, 2)
 
 
+@legacy_integration
 def test_persisted_admission_fees_tp1_release_and_reserved_margin(fresh, monkeypatch):
     confirm_test_stop(monkeypatch, "LONG", 100, fresh - 300_000, fresh)
     with database.get_db() as db:
@@ -350,6 +390,7 @@ def test_incremental_candle_update_reports_receipt_of_new_close(fresh):
     assert fresh <= result["latest_receipt_ms"] <= time.time_ns() // 1_000_000
 
 
+@legacy_integration
 def test_rollover_prioritizes_existing_setups_only_after_scanner_catches_up(fresh, monkeypatch):
     from app.trading.paper_risk import BTC_SYMBOL, INTERVALS
 

@@ -188,6 +188,9 @@ def test_main_full_lifecycle_persistence(fresh,monkeypatch):
     assert len(rows)==1 and rows[0]["status"]=="ACTIVE"
     assert rows[0]["margin_usd"]==pytest.approx(50)
     assert rows[0]["entry_price"]==100.2
+    # At the entry mark the realized and estimated exit fees are separate.
+    assert rows[0]["entry_fee"] == pytest.approx(0.20)
+    assert service.account_values() == pytest.approx((1000, -0.20, -0.20))
     assert rows[0]["remaining_margin_usd"]==pytest.approx(50)
     assert not rows[0]["capacity_released"]
     # Re-open persisted state with no pre-restart execution reader.
@@ -989,3 +992,66 @@ def test_consumption_rolls_back_with_outer_transaction(fresh):
             raise RuntimeError("interrupted before commit")
     native.init_native_setup_schema()
     assert setup_row()["status"]==native.PENDING
+
+
+def test_native_last_price_never_triggers_legacy_fallback(fresh, monkeypatch):
+    import asyncio
+    from app.market.data_engine import DataEngine
+
+    def unexpected(*args):
+        pytest.fail("Native last-price update invoked legacy execution")
+
+    monkeypatch.setattr(service, "process_fallback_quotes", unexpected)
+    monkeypatch.setattr(service, "process_entry_ticks", unexpected)
+
+    async def run():
+        engine = DataEngine()
+        try:
+            engine.native_quote_symbols = {SYMBOL}
+            for stamp, price in [(1, 100), (2, 95)]:
+                await engine._on_ws_message({"topic": "wholeRealTime", "data": {
+                    "s": SYMBOL, "c": price, "E": stamp}})
+            assert engine.pending_prices[SYMBOL][1:3] == (95, 2)
+            assert engine.execution_queue.empty()
+        finally:
+            await engine.close()
+
+    asyncio.run(run())
+
+
+def test_native_priority_precedes_bulk_without_5m_rollover(fresh, monkeypatch):
+    import asyncio
+    import time
+    from app.market.data_engine import DataEngine
+
+    async def run():
+        engine = DataEngine()
+        calls = []
+
+        async def server_time():
+            return {"serverTime": END}
+
+        async def priority(stamp):
+            calls.append(("priority", stamp))
+
+        async def bulk(stamp):
+            calls.append(("bulk", stamp))
+
+        async def rollover(stamp):
+            pytest.fail("Native cycle entered legacy 5m rollover")
+
+        try:
+            engine.contracts = [{"symbol": SYMBOL}]
+            engine.last_market_refresh = time.monotonic()
+            engine.last_priority_check = time.monotonic() - 2
+            monkeypatch.setattr(engine.api, "server_time", server_time)
+            monkeypatch.setattr(engine, "native_priority_15m", priority)
+            monkeypatch.setattr(engine, "native_bulk_cycle", bulk)
+            monkeypatch.setattr(engine, "prepare_live_rollover", rollover)
+            await engine.run_cycle()
+            await engine.bulk_task
+            assert calls == [("priority", END), ("bulk", END)]
+        finally:
+            await engine.close()
+
+    asyncio.run(run())
