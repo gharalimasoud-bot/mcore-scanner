@@ -18,6 +18,9 @@ from app.strategy.native_mode import NATIVE
 logger = logging.getLogger(__name__)
 
 
+# Only signal the UI after the outer transaction commits successfully.
+history_listener = None
+
 # Nested service database operations share the outer transaction.
 _active_db_transaction: ContextVar[dict | None] = ContextVar(
     "v093_active_db_transaction", default=None
@@ -47,6 +50,11 @@ def get_db():
                 )
         finally:
             _active_db_transaction.reset(token)
+    if state.get("closed") and history_listener is not None:
+        try:
+            history_listener()
+        except Exception:
+            logger.exception("History refresh notification failed")
 
 
 
@@ -869,6 +877,7 @@ def _save_trade(trade: Trade, timestamp: int, events: list[dict]) -> None:
             db.execute("UPDATE ob_setups SET initial_stop=?,stop_set_at_ms=?,targets_json=?,stop_pending_since_ms=NULL WHERE trade_id=?",
                        (trade.initial_stop, latest["timestamp"], json.dumps(trade.targets), trade.trade_id))
         if trade.status != "ACTIVE":
+            _active_db_transaction.get()["closed"] = True
             db.execute("UPDATE ob_setups SET status=? WHERE trade_id=?",
                        (trade.status, trade.trade_id))
 
@@ -1230,14 +1239,19 @@ def page_v093_setup_history(page: int | None, size: int = 25) -> dict:
     return {"setups": rows, "total": total, "page_size": size}
 
 
-def list_v093_trades(status: str | None = None, *, include_marks: bool = True) -> list[dict]:
+def list_v093_trades(status: str | None = None, *, include_marks: bool = True, closed_only=False, window=None) -> list[dict]:
     with get_db() as db:
         query = """SELECT t.*,s.score AS ob_score,s.score_json AS ob_score_json,
             s.ob_high AS ob_high,s.ob_low AS ob_low,
             (COALESCE(s.score,0)+COALESCE(s.direction_score,0)) AS total_score,
             s.direction_score AS direction_score,s.direction_score_json AS direction_score_json
             FROM v093_trades t LEFT JOIN ob_setups s ON s.ob_id=t.ob_id"""
-        if status:
+        if closed_only:
+            query += """ WHERE t.status!='ACTIVE' ORDER BY t.closed_at_ms DESC,
+                (SELECT MAX(e.id) FROM v093_trade_events e WHERE e.trade_id=t.trade_id) DESC,
+                t.rowid DESC"""
+            rows = db.execute(query + (" LIMIT ? OFFSET ?" if window else ""), window or ()).fetchall()
+        elif status:
             rows = db.execute(query + " WHERE t.status=? ORDER BY total_score DESC,t.opened_at_ms DESC", (status,)).fetchall()
         else:
             rows = db.execute(query + " ORDER BY total_score DESC,t.opened_at_ms DESC").fetchall()

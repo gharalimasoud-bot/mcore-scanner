@@ -674,3 +674,54 @@ def test_stale_then_hard_loss_and_tp(direction,side):
 def test_total_book_age_includes_venue_delay():
     assert not quote_valid((1,2,1000,4000),6001)
     assert quote_valid((1,2,1000,4000),6000)
+
+
+def test_startup_picks_one_socket_and_closes_others(monkeypatch):
+    import asyncio
+    from app.exchange.toobit_ws import ToobitMarketWebSocket
+    class Socket:
+        closed=False
+        async def close(self):
+            self.closed=True
+    sockets=[Socket() for i in range(3)]
+    choices=iter(zip([204,178,193],sockets))
+    async def probe(family):
+        return next(choices)
+    async def run():
+        client=ToobitMarketWebSocket(lambda:[],None)
+        monkeypatch.setattr(client,"_probe",probe)
+        async with client._market_socket() as chosen:
+            await asyncio.sleep(0)
+            assert chosen is sockets[1] and not chosen.closed
+            assert sockets[0].closed and sockets[2].closed
+        assert all(s.closed for s in sockets)
+    asyncio.run(run())
+
+
+def test_history_latest_close_first_and_commit_only(fresh,monkeypatch):
+    from app.main import v093_trade_history
+    notices=[]
+    monkeypatch.setattr(service,"history_listener",lambda:notices.append(True))
+    with service.get_db() as db:
+        for i in range(28):
+            key=str(i)
+            db.execute("""INSERT INTO ob_setups(ob_id,symbol,direction,ob_high,ob_low,entry,score,score_json,created_at_ms,bos_swing_price,status)
+                VALUES(?,?,'LONG',100,98,100,?,'{}',?,105,'ACTIVE')""",(key,key,100-i,END))
+            db.execute("""INSERT INTO v093_trades(trade_id,ob_id,symbol,direction,entry_price,margin_usd,leverage,
+                initial_quantity,remaining_quantity,initial_stop,stop_loss,targets_json,target_index,realized_pnl,status,opened_at_ms,stop_updates_json)
+                VALUES(?,?,?,'LONG',100,50,5,2.5,2.5,98,98,'[104]',0,-.2,'ACTIVE',?,'[]')""",(key,key,key,END-i))
+        for i in range(27):
+            trade=service._load_trade(str(i))
+            trade.status="CLOSED"
+            service._save_trade(trade,END+min(i,25),[{"type":"MANUAL_CLOSE"}])
+        assert not notices
+    assert notices==[True]
+    assert [r["trade_id"] for r in v093_trade_history(1)["trades"]]==list(map(str,range(26,1,-1)))
+    assert [r["trade_id"] for r in v093_trade_history(2)["trades"]]==["1","0"]
+    with pytest.raises(RuntimeError):
+        with service.get_db():
+            trade=service._load_trade("27")
+            trade.status="CLOSED"
+            service._save_trade(trade,END+100,[{"type":"MANUAL_CLOSE"}])
+            raise RuntimeError("abort")
+    assert notices==[True] and v093_trade_history(1)["total"]==27

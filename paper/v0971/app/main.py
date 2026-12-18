@@ -14,6 +14,7 @@ from app.strategy.native_mode import NATIVE
 from app.market.data_engine import DataEngine
 from app.market.candle_repository import load_closed_candles
 from app.signals.evaluation_repository import SIGNAL_TTL_MS, evaluation_counts, get_recent_evaluations
+from app.trading import v093_service as ledger
 from app.trading.v093_service import (
     HARD_LOSS_MARGIN_FRACTION, STRATEGY_REVISION, expire_unactivated_setups, init_v093_schema, list_v093_setups, page_v093_setup_history, list_v093_trades,
     RECONSTRUCTED_EQUITY_CUTOFF_KEY, close_v093_trade, list_equity_snapshots, record_equity_snapshot, btc_snapshot,
@@ -66,6 +67,14 @@ async def startup():
     expire_unactivated_setups(now_ms)
     if not NATIVE:
         record_equity_snapshot(now_ms)
+    loop = asyncio.get_running_loop()
+    app.state.history_changed = asyncio.Event()
+    app.state.history_version = time.time_ns()
+    def notify_history():
+        app.state.history_version += 1
+        old, app.state.history_changed = app.state.history_changed, asyncio.Event()
+        old.set()
+    ledger.history_listener = lambda: loop.call_soon_threadsafe(notify_history)
     ENGINE_RUNTIME["shutting_down"] = False
     ENGINE_RUNTIME["task"] = asyncio.create_task(engine_supervisor())
     logger.info("M-CORE v0.971 startup complete; fresh strategy database initialized")
@@ -73,6 +82,7 @@ async def startup():
 
 @app.on_event("shutdown")
 async def shutdown():
+    ledger.history_listener = None
     ENGINE_RUNTIME["shutting_down"] = True
     engine, task = ENGINE_RUNTIME["engine"], ENGINE_RUNTIME["task"]
     if engine:
@@ -133,6 +143,7 @@ def engine_status():
             "websocket_connected": bool(ws and ws.connected),
             "websocket_stale": bool(not ws or not ws.last_message_ms or int(time.time()*1000)-ws.last_message_ms>30_000),
             "websocket_last_message_ms": ws.last_message_ms if ws else None,
+            "startup_feed_delays_ms": getattr(ws, "startup_delays", []),
             "websocket_reconnects": ws.reconnects if ws else 0,
             "websocket_receive_timeouts": ws.receive_timeouts if ws else 0,
             "websocket_heartbeat_errors": ws.heartbeat_errors if ws else 0,
@@ -240,13 +251,27 @@ def v093_active_trades(display: bool = False):
 
 @app.get("/api/v093/trades/history")
 def v093_trade_history(page: int | None = Query(default=None, ge=1)):
-    return history_page("trades", [t for t in list_v093_trades() if t["status"] != "ACTIVE"], page)
-
-
-def history_page(key, rows, page):
     size = 25
-    return {key: rows if page is None else rows[(page - 1) * size:page * size],
-            "total": len(rows), "page_size": size}
+    window = (size, (page-1)*size) if isinstance(page, int) else None
+    with ledger.get_db() as db:
+        db.execute("BEGIN")
+        total = db.execute("SELECT COUNT(*) FROM v093_trades WHERE status!='ACTIVE'").fetchone()[0]
+        rows = list_v093_trades(closed_only=True, include_marks=False, window=window)
+    return {"trades": rows, "total": total, "page_size": size}
+
+
+@app.get("/api/v093/trades/history/stream")
+async def history_stream():
+    async def events():
+        while not ENGINE_RUNTIME["shutting_down"]:
+            changed = app.state.history_changed
+            yield f"data: {app.state.history_version}\n\n"
+            try:
+                await asyncio.wait_for(changed.wait(), 12)
+            except TimeoutError:
+                pass
+    return StreamingResponse(events(), media_type="text/event-stream",
+                             headers={"Cache-Control":"no-cache", "X-Accel-Buffering":"no"})
 
 
 @app.get("/api/v961/history/export")
@@ -256,7 +281,7 @@ def history_export(start_ms: int = 0, end_ms: int = 2**63 - 1):
                "entry_price", "gross_realized_pnl", "entry_fee", "exit_fees", "net_realized_pnl"]
     writer = csv.DictWriter(output, columns, extrasaction="ignore")
     writer.writeheader()
-    for trade in list_v093_trades():
+    for trade in list_v093_trades(closed_only=True, include_marks=False):
         stamp = trade.get("closed_at_ms")
         if stamp is not None and start_ms <= stamp <= end_ms:
             writer.writerow(trade)
