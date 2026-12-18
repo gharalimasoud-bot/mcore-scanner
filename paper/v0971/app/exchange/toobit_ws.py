@@ -92,7 +92,9 @@ class ToobitMarketWebSocket:
             try:
                 async with self._market_socket() as ws:
                     self.connected = True
-                    if self.on_connection:
+                    acknowledged = not NATIVE
+                    last_book = time.monotonic()
+                    if acknowledged and self.on_connection:
                         self.on_connection(True)
                     connected_at = time.monotonic()
                     self.last_message_ms = None
@@ -112,7 +114,8 @@ class ToobitMarketWebSocket:
                                 heartbeat.result()
                                 raise ConnectionError("Heartbeat terminated")
                             try:
-                                raw = await asyncio.wait_for(ws.recv(), timeout=45)
+                                timeout = 3 - (time.monotonic()-last_book) if NATIVE else 45
+                                raw = await asyncio.wait_for(ws.recv(), timeout=timeout)
                             except asyncio.TimeoutError:
                                 self.receive_timeouts += 1
                                 raise
@@ -121,9 +124,27 @@ class ToobitMarketWebSocket:
                             try:
                                 self.last_message_ms = time.time_ns() // 1_000_000
                                 payload = json.loads(raw)
+                                if NATIVE and isinstance(payload, dict):
+                                    if payload.get("error") or payload.get("code") not in (None, 0, "0", 200, "200"):
+                                        raise ConnectionError("Toobit subscription error")
+                                    if payload.get("topic") == "wholeBookTicker":
+                                        if payload.get("f") is True and payload.get("data") == []:
+                                            if acknowledged:
+                                                raise ConnectionError("Unexpected book resubscription")
+                                            acknowledged = True
+                                            if self.on_connection:
+                                                self.on_connection(True)
+                                        elif not acknowledged:
+                                            raise ConnectionError("Missing book acknowledgement")
+                                        if payload.get("data"):
+                                            last_book = time.monotonic()
+                                    if not acknowledged:
+                                        continue
                                 if isinstance(payload, dict):
                                     await self.on_message(payload)
                             except (json.JSONDecodeError, TypeError, ValueError):
+                                if NATIVE:
+                                    raise ConnectionError("Malformed market stream")
                                 log.debug("Ignoring malformed Toobit WS message")
                     finally:
                         self.connected = False

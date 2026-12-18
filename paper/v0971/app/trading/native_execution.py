@@ -408,7 +408,7 @@ def _has_candidate(symbols):
         raise
 
 
-def process_native_books(books, previous, now, entry_enabled, risk_fraction, lab=False, live=False, eligible_symbols=None, connected=lambda: True):
+def process_native_books(books, previous, now, entry_enabled, risk_fraction, lab=False, live=False, eligible_symbols=None, connected=lambda: True, valid_symbol=lambda symbol: True):
     if not books:
         return
     symbols=json.dumps(list(books))
@@ -432,7 +432,7 @@ def process_native_books(books, previous, now, entry_enabled, risk_fraction, lab
             return
         for row in active:
             book=books[row["symbol"]]
-            if book[2]<=row["opened_at_ms"]:
+            if not valid_symbol(row["symbol"]) or book[2]<=row["opened_at_ms"]:
                 continue
             trade=ledger._load_trade(row["trade_id"])
             last=db.execute("SELECT MAX(timestamp_ms) FROM v093_trade_events WHERE trade_id=?",(trade.trade_id,)).fetchone()[0]
@@ -442,7 +442,7 @@ def process_native_books(books, previous, now, entry_enabled, risk_fraction, lab
             if not connected():
                 break
             events=execute_quote(trade,book,time.time_ns()//1_000_000 if live else now,confirmation,observations)
-            if events and connected():
+            if events and connected() and valid_symbol(row["symbol"]):
                 ledger._save_trade(trade,book[2],events)
         for row in waiting:
             setup=dict(row)
@@ -463,7 +463,7 @@ def process_native_books(books, previous, now, entry_enabled, risk_fraction, lab
                            (key,PENDING))
                 continue
             reason = validity
-            if not connected():
+            if not connected() or not valid_symbol(symbol):
                 reason = "CONNECTION_CHANGED"
             elif not entry_enabled or (eligible_symbols is not None and symbol not in eligible_symbols):
                 reason = "ENTRY_DISABLED"
@@ -484,7 +484,7 @@ def process_native_books(books, previous, now, entry_enabled, risk_fraction, lab
                 _entry_reject(db,setup,reason,stamp,details)
                 continue
             if _activate(db,setup,price,book,clock,risk_fraction,live=live,
-                         connected=connected,observations=observations):
+                         connected=lambda: connected() and valid_symbol(symbol),observations=observations):
                 if not retire(db,[key]):
                     raise RuntimeError("OB was already retired")
     analytics.publish(observations)

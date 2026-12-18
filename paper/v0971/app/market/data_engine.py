@@ -37,6 +37,13 @@ MARKET_REFRESH_SECONDS = 300
 RETRY_DELAY_SECONDS = 30
 
 
+def verification_symbols():
+    with get_db() as db:
+        active = {r[0] for r in db.execute("SELECT symbol FROM v093_trades WHERE status='ACTIVE'")}
+        waiting = {r[0] for r in db.execute("SELECT symbol FROM ob_setups WHERE status='WAITING_1M_RETEST'")}
+    return active, waiting
+
+
 def get_waiting_symbols():
     """Symbols needing 1m data for v0.93 retests or active paper trades."""
     with get_db() as db:
@@ -137,9 +144,13 @@ class DataEngine:
         self.ws_client = None
         self.ws_task = None
         self.live_prices = LivePrices()
+        self.check_task = None
+        self.check_errors = 0
+        self.last_check_error = None
         self.pending_prices = {}
         self.pending_books = {}
         self.book_event_times = {}
+        self.book_sizes = {}
         self.execution_books = {}
         if NATIVE:
             self.live_prices.books = self.execution_books
@@ -170,6 +181,8 @@ class DataEngine:
         self.evaluation_process_jobs = 0
         self.evaluation_process_errors = 0
         self.performance_samples['evaluation_worker_ms'] = deque(maxlen=4096)
+        self.performance_samples["cache_to_sse_ms"] = self.live_prices.cache_to_sse
+        self.performance_samples["receipt_to_cache_ms"] = deque(maxlen=4096)
         self.performance_samples['quote_write_ms'] = deque(maxlen=4096)
 
     def book_coverage_snapshot(self, now):
@@ -177,7 +190,11 @@ class DataEngine:
         stamps=dict(self.book_event_times)
         received=dict(self.execution_books)
         ages=[now-stamps[s] for s in symbols if s in stamps]
-        return {"eligible":len(symbols),"never_seen_since_connect":sum(s not in stamps for s in symbols),
+        live = self.live_prices
+        return {"book_feed_age_ms": now-live.feed_ms if live.feed_ms else None,
+                "snapshot_errors": self.check_errors, "last_snapshot_error": self.last_check_error,
+                "verified_5s": sum(0 <= now-q[3] < 5000 for q in tuple(live.verified.values())),
+                "eligible":len(symbols),"never_seen_since_connect":sum(s not in stamps for s in symbols),
                 "venue_age_0_5s":sum(0<=age<=5000 for age in ages),
                 "venue_age_5_30s":sum(5000<age<=30000 for age in ages),
                 "venue_age_30_120s":sum(30000<age<=120000 for age in ages),
@@ -214,7 +231,8 @@ class DataEngine:
             try:
                 process_native_books(books,previous,received,allow,self.native_risk_fraction,
                                      live=True,eligible_symbols=self.native_symbols,
-                                     connected=lambda: generation==self.connection_generation)
+                                     connected=lambda: generation==self.connection_generation,
+                                     valid_symbol=lambda s: received > self.live_prices.invalidated.get(s, -1))
             except Exception:
                 error=True
                 logger.exception("Native execution batch failed")
@@ -263,6 +281,7 @@ class DataEngine:
         if not connected:
             self.connection_generation += 1
             self.book_event_times.clear()
+            self.book_sizes.clear()
             self.execution_books.clear()
 
     async def _on_ws_message(self, payload):
@@ -274,6 +293,9 @@ class DataEngine:
             from app.trading.v093_service import fresh_quote
 
             books = {}
+            live = self.live_prices
+            if items:
+                live.feed_ms = now_ms
             for item in items:
                 try:
                     symbol = item.get("s")
@@ -287,9 +309,36 @@ class DataEngine:
                         or not 0 < bid <= ask or not fresh_quote(event_ms, now_ms, now_ms)
                         or event_ms < self.book_event_times.get(symbol, 0)):
                     continue
+                if NATIVE:
+                    try:
+                        stamp = int(item.get("t") or event_ms)
+                    except (TypeError, ValueError, OverflowError):
+                        continue
+                    if not 0 < stamp <= event_ms or stamp < live.watermark.get(symbol, 0):
+                        continue
+                    if now_ms-event_ms > 5000 or now_ms-stamp > 5000:
+                        continue
+                    if (stamp == live.watermark.get(symbol) and symbol in self.execution_books
+                            and self.execution_books[symbol][:2] == (bid, ask)):
+                        continue
+                    live.watermark[symbol] = stamp
                 if NATIVE and symbol in books:
                     await self._publish_books(books, now_ms)
                     books = {}
+                if NATIVE:
+                    old = self.execution_books.get(symbol)
+                    sizes = item.get("bq"), item.get("aq")
+                    if old and old[:2] == (bid, ask) and self.book_sizes.get(symbol) == sizes:
+                        # Neither price nor displayed size changed. A new envelope
+                        # is not an executable market event or a new retest.
+                        self.book_event_times[symbol] = event_ms
+                        continue
+                    self.book_sizes[symbol] = sizes
+                    if old and old[:3] == (bid, ask, event_ms):
+                        continue
+                    live.verified.pop(symbol, None)
+                    if old and old[:2] != (bid, ask):
+                        live.changed_at[symbol] = stamp
                 self.book_event_times[symbol] = event_ms
                 self.pending_books[symbol] = (symbol, bid, ask, now_ms)
                 books[symbol] = (bid, ask, event_ms, now_ms)
@@ -338,6 +387,10 @@ class DataEngine:
         previous = {symbol:self.execution_books.get(symbol) for symbol in books}
         self.execution_books.update(books)
         if NATIVE:
+            cached = time.time_ns() // 1_000_000
+            self.performance_samples["receipt_to_cache_ms"].append(cached-now_ms)
+            self.live_prices.marks.update(books)
+            self.live_prices.cached_at.update(dict.fromkeys(books, cached))
             self.live_prices.book_changed()
             self.performance_samples["book_venue_to_receipt_ms"].append(max(now_ms-book[2] for book in books.values()))
             if self.execution_queue.full():
@@ -423,6 +476,10 @@ class DataEngine:
         if self.equity_task:
             await asyncio.gather(self.equity_task, return_exceptions=True)
             self.equity_task = None
+        if self.check_task:
+            self.check_task.cancel()
+            await asyncio.gather(self.check_task, return_exceptions=True)
+            self.check_task = None
         if self.lag_task:
             self.lag_task.cancel()
             await asyncio.gather(self.lag_task, return_exceptions=True)
@@ -1062,6 +1119,8 @@ class DataEngine:
         self.flush_task = asyncio.create_task(self.flush_quotes())
         if NATIVE:
             self.execution_task = asyncio.create_task(self.native_execution_worker())
+            from app.market.book_checks import monitor
+            self.check_task = asyncio.create_task(monitor(self, verification_symbols))
             self.lag_task = asyncio.create_task(self.monitor_loop_lag())
             self.equity_task = asyncio.create_task(self.native_equity_loop())
         else:

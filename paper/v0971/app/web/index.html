@@ -594,6 +594,7 @@ async function loadOverview(){
  $("strategyStatus").textContent=`${strategyLabel(d.strategy_revision)} · 1H BOS · 15m confirmation · Live entry${scoreGates} · ${d.waiting_setups} setups waiting · ${d.active_positions} active positions · ${d.active_trades} capacity slots used · Last strategy improvement: ${improvement}`;
 }
 const directionHighlight = direction => direction==="LONG" ? "stage-long" : direction==="SHORT" ? "stage-short" : "";
+const timingSamples = window.mcoreBookTiming = [];
 const liveQuotes = new Map(), liveMarks = new Map();
 let liveGeneration;
 const liveConfirmed = new Set();
@@ -619,14 +620,17 @@ function paintLive(symbol) {
   const quote = side && mark?.source ? {...mark, price: side === 1 ? mark.bid : mark.ask} : mark;
   const fresh = Boolean(isLiveFresh(symbol, quote) && mark === current);
   const source = side ? (side === 1 ? "Bid" : "Ask") : (quote?.source === "mid" ? "Mid" : "Last · fallback");
-  const badgeText = fresh ? source : (liveConnected ? (quote ? "Stale" : "Waiting") : "Offline") +
+  const badgeText = fresh ? source + (quote.verified ? " · REST ✓" : "") : (liveConnected ? (quote ? "Stale" : "Waiting") : "Offline") +
     (quote ? " · " + source + " · " + Math.floor(liveAge(quote) / 1000) + "s" : "");
   badge.hidden = fresh && !quote?.source;
   if(badge.textContent !== badgeText) badge.textContent = badgeText;
   if(close) {
-   const suggested = fresh ? String(quote.price) : "";
+   const suggested = fresh && !quote.verified ? String(quote.price) : "";
    if(close.dataset.price !== suggested) close.dataset.price = suggested;
   }
+  if(quote?.timing && quote.timing.toDom == null) quote.timing.toDom = performance.now()-quote.timing.receivedAt;
+  if(quote) badge.title = "Last observed price change " + (quote.changedAt ? new Date(quote.changedAt).toISOString() : "unknown") +
+   " · REST check " + (quote.verified ? new Date(quote.verified).toISOString() : "none for this quote");
   if(!quote || value.dataset.receivedMs === String(quote.received) &&
       value.dataset.venueMs === String(quote.venue ?? "") && value.dataset.price === String(quote.price)) continue;
   const oldPrice = value.dataset.price || null;
@@ -671,21 +675,31 @@ function acceptLiveQuote(symbol, data, sent, transportLag) {
   liveConfirmed.delete(symbol);
   return;
  }
- const [price, venue, received, bid, ask, source, generation] = data;
+ const [price, venue, received, bid, ask, source, generation, changedAt, verified, cached] = data;
+ if(verified != null && (verified !== received || source !== "mid")) return;
  if(source === "mid" && !(Number.isFinite(bid) && Number.isFinite(ask) && bid > 0 && ask >= bid)) return;
  if(!Number.isFinite(price) || price <= 0 ||
     !Number.isSafeInteger(received) || received <= 0 || received > sent ||
     (venue != null && (!Number.isSafeInteger(venue) || venue <= 0))) return;
  const old = liveQuotes.get(symbol);
- const age = Math.max(0, sent - Math.min(venue ?? received, received) + transportLag);
- if(old && old.generation === generation && old.source === source && (received < old.received || (venue != null && old.lastVenue != null && venue < old.lastVenue))) return;
+ const age = Math.max(0, sent - (verified ?? Math.min(venue ?? received, received)) + transportLag);
+ if(old && old.generation === generation && old.source === source && (received < old.received || (!verified && !old.verified && venue != null && old.lastVenue != null && venue < old.lastVenue))) return;
  if(age >= 10000) {
   liveConfirmed.delete(symbol);
   return;
  }
- const quote = {price, venue, received, bid, ask, source, generation, lastVenue: venue, age, observedAt: liveHeartbeat};
+ const quote = {price, venue, received, bid, ask, source, generation, changedAt, verified, cached, sent, transportLag, lastVenue: venue, age, observedAt: liveHeartbeat};
  liveQuotes.set(symbol, quote);
- if(source === "mid") liveMarks.set(symbol, quote);
+ if(source === "mid") {
+  liveMarks.set(symbol, quote);
+  if(!verified && cached != null) {
+   const sample = {symbol, venueToReceipt:received-venue, receiptToCache:cached-received,
+    cacheToSse:sent-cached, excessTransit:transportLag, receivedAt:performance.now()};
+   quote.timing = sample;
+   timingSamples.push(sample);
+   if(timingSamples.length > 2048) timingSamples.shift();
+  }
+ }
  liveConfirmed.add(symbol);
 }
 
@@ -723,7 +737,8 @@ function reconnectLiveRows() {
     liveConnected = frame.connected === true;
     liveHeartbeat = performance.now();
     liveRetry = 1000;
-    if(!liveConnected || frame.generation !== liveGeneration) liveConfirmed.clear();
+    const resetMarks = !liveConnected || frame.generation !== liveGeneration;
+    if(resetMarks) liveConfirmed.clear();
     liveGeneration = frame.generation;
     const offsetSample = Date.now() - frame.sent_ms;
     if(Number.isFinite(offsetSample)) {
@@ -734,7 +749,7 @@ function reconnectLiveRows() {
       }
      }
     }
-    queueLivePaint(liveConnected === oldConnected ? Object.keys(frame.quotes) : liveRows.keys());
+    queueLivePaint(!resetMarks && liveConnected === oldConnected ? Object.keys(frame.quotes) : liveRows.keys());
    };
    stream.onerror = () => {
     if(liveStream !== stream) return;
@@ -879,6 +894,10 @@ $("activeTable").addEventListener("click", async e => {
  const symbol = close.closest("[data-live-symbol]").dataset.liveSymbol;
  const quote = liveQuotes.get(symbol);
  const side = Number(close.closest("[data-live-symbol]").dataset.liveSide);
+ if(quote?.source && (quote.source !== "mid" || quote.verified || !isLiveFresh(symbol, quote))) {
+  alert("Waiting for a fresh executable Bid/Ask.");
+  return;
+ }
  const suggestion = isLiveFresh(symbol, quote) ? String(quote.source === "mid" ? (side === 1 ? quote.bid : quote.ask) : quote.price) : "";
  const price = quote?.source ? (suggestion && confirm("Close at the latest executable quote? Indicative price: "+suggestion) ? suggestion : null) : prompt("Exit price (USD quote price):", suggestion);
  if(price === null || !Number.isFinite(Number(price)) || Number(price) <= 0) return;

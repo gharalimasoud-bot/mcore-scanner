@@ -174,11 +174,20 @@ async def market_prices(request: Request, symbols: str = Query(max_length=16_384
                 yield 'data: {"connected":false,"quotes":{}}\n\n'
                 await asyncio.sleep(1)
                 continue
-            async for frame in engine.live_prices.frames(requested, display=NATIVE and request.query_params.get("view")=="book"):
-                if ENGINE_RUNTIME["engine"] is not engine:
-                    yield 'data: {"connected":false,"quotes":{}}\n\n'
-                    break
-                yield f"data: {json.dumps(frame, separators=(',', ':'))}\n\n"
+            live = engine.live_prices
+            watched = requested & engine.native_quote_symbols if NATIVE else ()
+            live.viewers.update(watched)
+            try:
+                async for frame in engine.live_prices.frames(requested, display=NATIVE and request.query_params.get("view")=="book"):
+                    if ENGINE_RUNTIME["engine"] is not engine:
+                        yield 'data: {"connected":false,"quotes":{}}\n\n'
+                        break
+                    yield f"data: {json.dumps(frame, separators=(',', ':'))}\n\n"
+            finally:
+                for symbol in watched:
+                    live.viewers[symbol] -= 1
+                    if not live.viewers[symbol]:
+                        del live.viewers[symbol]
 
     return StreamingResponse(events(), media_type="text/event-stream",
                              headers={"X-Accel-Buffering": "no", "Cache-Control": "no-store"})
@@ -245,8 +254,11 @@ def v093_active_trades(display: bool = False):
             q = engine.live_prices.display_quote(symbol, now) if engine else None
             long = row["direction"] == "LONG"
             side = "bid" if long else "ask"
+            mark = engine.live_prices.marks.get(symbol) if engine else None
             if q and q[5] == "mid":
                 price, stamp, source = q[3 if long else 4], q[1], side
+            elif mark:
+                price, stamp, source = mark[0 if long else 1], mark[2], "last_known_"+side
             else:
                 with get_db() as db:
                     old = db.execute("SELECT bid,ask,updated_at_ms FROM market_tickers WHERE symbol=?", (symbol,)).fetchone()

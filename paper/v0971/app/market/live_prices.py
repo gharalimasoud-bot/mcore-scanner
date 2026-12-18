@@ -1,5 +1,6 @@
 """Loop-owned latest quotes. Slow consumers skip superseded prices."""
 import asyncio
+from collections import Counter, deque
 import time
 
 STALE_MS = 10_000
@@ -11,6 +12,15 @@ class LivePrices:
         self.coalesce_seconds = coalesce_seconds
         self.quotes = {}
         self.books = None
+        self.viewers = Counter()
+        self.verified = {}
+        self.watermark = {}
+        self.invalidated = {}
+        self.marks = {}
+        self.changed_at = {}
+        self.cached_at = {}
+        self.feed_ms = 0
+        self.cache_to_sse = deque(maxlen=4096)
         self.generation = 0
         self.display_changed = asyncio.Event()
         self.connected = False
@@ -26,9 +36,22 @@ class LivePrices:
         changed, self.changed = self.changed, asyncio.Event()
         changed.set()
 
+    def invalidate(self, symbol):
+        self.invalidated[symbol] = time.time_ns() // 1_000_000
+        self.books.pop(symbol, None)
+        self.verified.pop(symbol, None)
+        self.changed_at.pop(symbol, None)
+        self.book_changed()
+
     def set_connected(self, connected):
         self.connected = connected
         self.quotes.clear()
+        self.verified.clear()
+        self.watermark.clear()
+        self.invalidated.clear()
+        self.changed_at.clear()
+        self.cached_at.clear()
+        self.feed_ms = 0
         self.generation += 1
         if self.books is not None:
             self.books.clear()
@@ -48,10 +71,16 @@ class LivePrices:
 
     def display_quote(self, symbol, now):
         book = self.books.get(symbol)
+        checked = self.verified.get(symbol)
+        if checked and self.connected and 0 <= now-self.feed_ms < 3000 and 0 <= now-checked[3] < 5000:
+            bid, ask, stamp, received = checked
+            return ((bid+ask)/2, stamp, received, bid, ask, "mid", self.generation,
+                    self.changed_at.get(symbol), received, None)
         if book:
             bid, ask, venue, received = book
             if 0 <= now-venue < 5000 and 0 <= now-received < 5000:
-                return (bid+(ask-bid)/2, venue, received, bid, ask, "mid", self.generation)
+                return (bid+(ask-bid)/2, venue, received, bid, ask, "mid", self.generation,
+                        self.changed_at.get(symbol), None, self.cached_at.get(symbol))
         last = self.quotes.get(symbol)
         if last and last[1] and 0 <= now-last[1] < STALE_MS and 0 <= now-last[2] < STALE_MS:
             return (*last, None, None, "last", self.generation)
@@ -84,10 +113,14 @@ class LivePrices:
                 last_sent = now
                 previous, was_connected = current, connected
                 sent = time.monotonic()
+                if display:
+                    for q in updates.values():
+                        if q and len(q)>9 and q[9] is not None:
+                            self.cache_to_sse.append(now-q[9])
                 yield {**({"generation":generation} if display else {}), "connected": connected, "sent_ms": now, "quotes": updates}
                 # Rate-limit bursts, but don't add delay after an idle period.
                 # A blocked transport resumes with the latest snapshot.
-                remaining = (0.012 if display else self.coalesce_seconds) - (time.monotonic() - sent)
+                remaining = (0 if display else self.coalesce_seconds) - (time.monotonic() - sent)
                 if remaining > 0:
                     await asyncio.sleep(remaining)
             try:
