@@ -1055,3 +1055,40 @@ def test_native_priority_precedes_bulk_without_5m_rollover(fresh, monkeypatch):
             await engine.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_quiet_retest_requires_fresh_receipt_and_fresh_exit(fresh, side):
+    arm_side(side)
+    setup = setup_row()
+    t = END + M + 1
+    prior = (99, 99.1, t, t + 170)
+    price = 100.1 if side == "LONG" else 97.8
+    now = t + 49000
+    book = (price, price + .1, now - 170, now)
+    assert entry_quote(setup, prior, book, now) == book[1 if side == "LONG" else 0]
+    assert entry_quote(setup, None, book, now) is None
+    assert entry_quote(setup, prior, book, now + 4831) is None
+    for received in (t - 1, t + 5001):
+        assert entry_quote(setup, (99, 99.1, t, received), book, now) is None
+    assert entry_quote(dict(setup, native_entry_reason_at_ms=t), prior, book, now) is None
+    assert entry_quote(dict(setup, native_confirmation_cursor_ms=END-M), prior, book, now) is None
+    assert entry_quote(dict(setup, expires_at_ms=now), prior, book, now) is None
+
+
+@pytest.mark.parametrize("cause", ["CURRENT_QUOTE_INVALID", "PREVIOUS_QUOTE_INVALID", "CONFIRMATION_CURSOR"])
+def test_entry_filter_records_exact_cause(fresh, cause):
+    import json
+    from app.trading.native_execution import process_native_books
+    arm_side("LONG")
+    t = END + M + 1
+    stamp = t + (M if cause == "CONFIRMATION_CURSOR" else 49000)
+    prior = (99, 99.1, t, t + (5001 if cause == "PREVIOUS_QUOTE_INVALID" else 100))
+    now = stamp + (5001 if cause == "CURRENT_QUOTE_INVALID" else 100)
+    process_native_books({SYMBOL: (100.1,100.2,stamp,stamp)}, {SYMBOL: prior}, now, True, .15)
+    with database.get_db() as db:
+        details = json.loads(db.execute("SELECT details_json FROM v093_setup_events WHERE event_type='ENTRY_REJECTED'").fetchone()[0])
+    assert details["filter"] == cause
+    assert details["previous_age_ms"] == now - t
+    assert setup_row()["status"] == native.PENDING
+    assert not service.list_v093_trades()

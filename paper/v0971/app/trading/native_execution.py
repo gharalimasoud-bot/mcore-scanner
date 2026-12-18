@@ -127,21 +127,31 @@ def select_structural_targets(levels,entry,sign,quantity,risk,average):
     return targets
 
 
+def _entry_filter(setup, previous, current, now, lab=False):
+    if not quote_valid(current, now):
+        return "CURRENT_QUOTE_INVALID"
+    event = current[2]
+    confirmed = setup["retest_confirmed_at_ms"]
+    if confirmed is None or not confirmed < event < setup["expires_at_ms"] or now >= setup["expires_at_ms"]:
+        return "ENTRY_WINDOW"
+    if setup["native_confirmation_cursor_ms"] != event // M15 * M15 - M15:
+        return "CONFIRMATION_CURSOR"
+    # The immediately preceding book is evidence of a retest, never a fill.
+    # DataEngine clears it at disconnect and rejects queued old generations.
+    if not previous or previous[3] > current[3] or not quote_valid(previous, now if lab else previous[3]):
+        return "PREVIOUS_QUOTE_INVALID"
+    if not directional_exit(setup, previous, current):
+        return "NO_DIRECTIONAL_EXIT"
+    return None
+
+
 def entry_quote(setup, previous, current, now, lab=False):
-    """Require the completed 15m confirmation cursor and a strictly later quote."""
-    if not quote_valid(current,now):
+    if _entry_filter(setup, previous, current, now, lab):
         return None
-    bid,ask,event,received=current
-    confirmed=setup["retest_confirmed_at_ms"]
-    if confirmed is None or not confirmed<event<setup["expires_at_ms"] or now>=setup["expires_at_ms"]:
-        return None
-    if setup["native_confirmation_cursor_ms"]!=event//M15*M15-M15:
-        return None
-    sign=sign_of(setup["direction"])
-    price=ask if sign==1 else bid
-    edge=setup["entry"]
-    if not quote_valid(previous,now) or not directional_exit(setup,previous,current):
-        return None
+    bid, ask, event, received = current
+    sign = sign_of(setup["direction"])
+    price = ask if sign == 1 else bid
+    edge = setup["entry"]
     if lab:
         mss,level=setup["native_mss_at_ms"],setup["native_mss_level"]
         if mss is not None and level is not None and event>mss and sign*(price-edge)>=0 and sign*(price-level)>=0:
@@ -460,7 +470,18 @@ def process_native_books(books, previous, now, entry_enabled, risk_fraction, lab
             elif price is None:
                 reason = "ENTRY_EXECUTION_FILTER"
             if reason:
-                _entry_reject(db,setup,reason,stamp)
+                details = None
+                if reason == "ENTRY_EXECUTION_FILTER":
+                    details = {
+                        "filter": _entry_filter(setup, prior, book, clock, lab),
+                        "previous_age_ms": clock - prior[2],
+                        "previous_transport_ms": prior[3] - prior[2],
+                        "current_transport_ms": book[3] - stamp,
+                        "queue_and_processing_ms": clock - book[3],
+                        "cursor_ms": setup["native_confirmation_cursor_ms"],
+                        "required_cursor_ms": stamp // M15 * M15 - M15,
+                    }
+                _entry_reject(db,setup,reason,stamp,details)
                 continue
             if _activate(db,setup,price,book,clock,risk_fraction,live=live,
                          connected=connected,observations=observations):
