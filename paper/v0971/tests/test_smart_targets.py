@@ -35,7 +35,7 @@ def test_c2_volatility_discovery_and_fees(monkeypatch,sign):
     monkeypatch.setattr(c2,"projected_wave",lambda *a:None)
     prices,details,reason=c2.fallback_targets([],[],100,sign,2.5,4,5,30)
     assert reason is None
-    assert prices==[100+sign*5,100+sign*7.5,100+sign*10]
+    assert prices==[100+sign*5,100+sign*10,100+sign*15]
     assert all(x["source"]=="VOLATILITY" and x["score"] is None for x in details)
     assert all(x["net_rr"]>=r for x,r in zip(details,(1,1.5,2)))
 
@@ -47,21 +47,21 @@ def test_c2_external_swing_veto_even_low_score(monkeypatch,sign):
 
 def test_c2_risk_not_relaxed(monkeypatch):
     monkeypatch.setattr(c2,"projected_wave",lambda *a:None)
-    assert not c2.fallback_targets([],[],100,1,2.5,25,5,30)[0]
+    assert c2.fallback_targets([],[],100,1,2.5,25,5,30)[0][0]>110
 
 @pytest.mark.parametrize("sign",[1,-1])
 def test_c2_projected_priority(monkeypatch,sign):
     monkeypatch.setattr(c2,"projected_wave",lambda *a:(100-sign*2,8))
     prices,details,reason=c2.fallback_targets([],[],100,sign,2.5,4,5,30)
     assert reason is None and prices[0]==100+sign*6
-    assert all(x["source"]=="PROJECTED" for x in details)
+    assert [x["source"] for x in details]==["PROJECTED","PROJECTED","VOLATILITY"]
+    assert details[1]["coefficient"]==1.618
 
 def test_c2_preserves_structural_result(monkeypatch):
     monkeypatch.setattr(c2.st,"atr",lambda *a:5)
     monkeypatch.setattr(c2,"collect_levels",lambda *a:[])
     expected=[105]
-    monkeypatch.setattr(c2,"rank_targets",lambda *a:(expected,[{"price":105,"score":80}]))
-    monkeypatch.setattr(c2,"fallback_targets",lambda *a:pytest.fail("C1 already qualified"))
+    monkeypatch.setattr(c2,"structural_candidates",lambda *a:[dict(price=105,scores=[80,80,80],distance_atr=1)])
     prices,details,reason=c2.choose_adaptive_targets([],[],[],[],None,100,1,2.5,4,30,0)
     assert prices==expected and details[0]["method"]=="STRUCTURAL" and reason is None
 
@@ -118,7 +118,7 @@ def test_failed_wave_and_nearest_net_price(monkeypatch,sign):
     assert 2*(sign*(prev-100)-c2.FEE_RATE*(100+prev))<13
     risk=10-c2.FEE_RATE*(200+sign*10)
     assert c2.fallback_targets([],[],100,sign,1,risk,5,10)[0][0]==100+sign*10
-    assert c2.fallback_targets([],[],100,sign,1,risk+.001,5,10)[2]=="C2_NET_RR_BEYOND_2_ATR"
+    assert c2.fallback_targets([],[],100,sign,1,risk+.001,5,10)[1][0]["distance_atr"]>2
 
 def test_short_price_floor():
     assert c2.fallback_targets([],[],5,-1,1,1,5,10)[2]=="C2_NONPOSITIVE_TP1"
@@ -151,7 +151,7 @@ def test_three_adaptive_prices(sign):
     assert not reason and len(prices)==3 and details[0]["distance_atr"]>1.5
     for i,p in enumerate(prices):
         prev=nextafter(p,100)
-        assert sign*(p-100)<=5*c2.MAX_D[i]
+        assert sign*(p-100)>=5*c2.MIN_D[i]
         assert details[i]["net_rr"]>=c2.RR_MIN[i]
         assert (sign*(prev-100)-c2.FEE_RATE*(100+prev))/8<c2.RR_MIN[i]
         if i:
@@ -160,7 +160,7 @@ def test_three_adaptive_prices(sign):
 @pytest.mark.parametrize("sign",[1,-1])
 @pytest.mark.parametrize("count",[1,2])
 def test_partial_diagnostics(sign,count):
-    level=Level(100+sign*(5+count*2.5+.25),"swing","1h",1,12)
+    level=Level(100+sign*(5+count*5+.25),"swing","1h",1,12)
     diag=[]
     prices,_,why=c2.fallback_targets([level],[],100,sign,1,2,5,10,diag)
     assert why is None and len(prices)==count
@@ -171,14 +171,87 @@ def test_partial_diagnostics(sign,count):
 
 def test_partial_short_positive_only():
     diag=[]
-    prices,_,why=c2.fallback_targets([],[],10,-1,1,1,5,10,diag)
+    prices,_,why=c2.fallback_targets([],[],15,-1,1,1,5,10,diag)
     assert not why and len(prices)==2 and all(p>0 for p in prices)
     assert diag[0]["reason"]=="C2_NONPOSITIVE_TP3"
 
 @pytest.mark.parametrize("sign",[1,-1])
-def test_all_caps_near_tp1_limit(sign):
-    risk=10-c2.FEE_RATE*(200+sign*10)
+def test_no_upper_atr_limit(sign):
+    risk=16
     prices,details,_=c2.fallback_targets([],[],100,sign,1,risk,5,10)
     assert len(prices)==3
     for target,cap in zip(details,c2.MAX_D):
-        assert cap-.05<target["distance_atr"]<=cap
+        assert target["distance_atr"]>cap
+
+
+@pytest.mark.parametrize("sign",[1,-1])
+def test_three_mixed_sources_and_invalid_extensions(monkeypatch,sign):
+    # First two extensions miss the spacing, last extension qualifies only for TP2.
+    monkeypatch.setattr(c2,"projected_wave",lambda *a:(100,7))
+    candidates=[dict(price=100+sign*5,scores=[75,80,80],distance_atr=1,source="swing")]
+    p,t,why=c2.fallback_targets([],[],100,sign,1,3,5,30,candidates=candidates)
+    assert not why and [x["method"] for x in t]==["STRUCTURAL","PROJECTED","VOLATILITY"]
+    assert t[1]["coefficient"]==1.618
+    assert sign*(p[2]-p[1])>=2.5
+    assert [x["target"] for x in t]==[1,2,3]
+
+
+@pytest.mark.parametrize("sign",[1,-1])
+def test_projected_then_volatility_and_slot_rr(monkeypatch,sign):
+    monkeypatch.setattr(c2,"projected_wave",lambda *a:(100,7))
+    p,t,why=c2.fallback_targets([],[],100,sign,1,5,5,30)
+    assert not why and [x["method"] for x in t]==["PROJECTED","PROJECTED","VOLATILITY"]
+    assert t[-1]["net_rr"]>=2
+
+
+@pytest.mark.parametrize("sign",[1,-1])
+def test_locked_first_target_and_market_price(monkeypatch,sign):
+    first=dict(price=100+sign*5,method="LEGACY",target=1)
+    mark=100+sign*8
+    monkeypatch.setattr(c2,"projected_wave",lambda *a:(100,4))
+    p,t,why=c2.fallback_targets([],[],100,sign,1,3,5,-10,
+        candidates=[dict(price=mark,scores=[99]*3,distance_atr=1.6)],
+        locked=[first],executable=mark)
+    assert not why and t[0]==first and len(p)==3
+    assert sign*(p[1]-mark)>0 and sign*(p[2]-p[1])>=2.5
+    assert all(x["method"]=="VOLATILITY" for x in t[1:])
+
+
+def test_later_structural_slot_threshold_and_barrier(monkeypatch):
+    monkeypatch.setattr(c2,"projected_wave",lambda *a:None)
+    candidates=[dict(price=110,scores=[74,70,90],distance_atr=2.)]
+    diag=[]
+    p,t,_=c2.fallback_targets([Level(112,"swing","1h",1,12)],[],100,1,1,2,5,20,diag,
+                              candidates=candidates)
+    assert p==[105,110] and t[1]["method"]=="STRUCTURAL"
+    assert diag[0]["target"]==3 and diag[0]["barrier_price"]==112
+    assert diag[0]["attempts"][0]["reason"]=="SPACING"
+
+
+@pytest.mark.parametrize("sign",[1,-1])
+def test_executable_beyond_old_cap_and_tp3_floor(sign):
+    mark=100+sign*19
+    first=dict(price=100+sign*5,method="LEGACY",target=1)
+    p,t,why=c2.fallback_targets([],[],100,sign,1,2,5,15,locked=[first],executable=mark)
+    assert not why and len(p)==3 and sign*(p[1]-mark)>0
+    assert t[1]["distance_atr"]>3 and t[2]["distance_atr"]>4
+    assert sign*(p[2]-p[1])>=2.5
+
+
+@pytest.mark.parametrize("sign",[1,-1])
+def test_no_method_can_bypass_floor(monkeypatch,sign):
+    monkeypatch.setattr(c2,"projected_wave",lambda *a:(100,4))
+    c=[dict(price=100+sign*d,scores=[100]*3,distance_atr=d/5) for d in (4,9,14)]
+    p,t,_=c2.fallback_targets([],[],100,sign,1,2,5,20,candidates=c)
+    assert all(x["distance_atr"]>=i+1 for i,x in enumerate(t))
+    assert len(p)==3
+
+
+@pytest.mark.parametrize("sign",[1,-1])
+def test_migration_beyond_executable_uses_visible_increment(sign):
+    mark=100+sign*20
+    first=dict(price=100+sign*5,method="LEGACY",target=1)
+    bound=mark+sign*.01
+    p,t,why=c2.fallback_targets([],[],100,sign,1,2,5,15,locked=[first],
+                               executable=mark,quote_floor=bound)
+    assert not why and p[1]==bound and sign*(p[2]-p[1])>=2.5

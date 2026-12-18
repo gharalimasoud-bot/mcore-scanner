@@ -1,6 +1,8 @@
 # C2 paper targets
 
-C1 ranking and selection run first without changes. With complete daily context and a positive score gap, C2 tries the existing wave projection. If projected TP1 fails, it tries volatility. A valid TP1 stands even if a later target fails.
+Each unfilled C2 slot checks structural candidates using the original 75/70/80 score floors, then confirmed wave extensions (1, 1.272, 1.618), then adaptive volatility. Recheck every candidate against its actual slot. Preserve earlier selections and skip invalid candidates. The separate C1 engine retains its original limits.
+
+C2 has **no ATR maximum**. All methods require at least 1, 2 and 3 hourly ATR from entry respectively, 0.5 ATR between targets, and net RR of at least 1, 1.5 and 2 including both fees. Volatility uses the nearest representable positive price meeting all constraints. Stop only when the next slot has no solution. Record per-method evidence and the reason for any dependent skip.
 
 Both fallback methods stop at the nearest strong level ahead. A target must leave strictly more than 0.05 hourly ATR before the level, preserving the existing equality veto. The following evidence qualifies independently.
 
@@ -11,8 +13,8 @@ Both fallback methods stop at the nearest strong level ahead. A target must leav
 
 Internal single swings, 15m swings and equal levels, unfilled gaps, POC and value area boundaries cannot independently veto. These remain inputs to C1. A coincident strong level still blocks. PATH_BLOCKED reports the barrier kind and timeframe (1D on RANGE_EXTREME is the existing combined guard label).
 
-Volatility TP1 uses the nearest positive representable price at 1–2 hourly ATR inclusive with quantity × (signed move − 0.0008 × (entry + exit)) / initial net stop risk ≥ 1. Bisection checks the actual floating point RR. No solution reports a price floor or a 2 ATR reward limit. TP2 and TP3 use the nearest positive prices at least 0.5 hourly ATR beyond the previous fill target, with net RR floors 1.5 and 2 and entry-distance caps 3 and 4 ATR. Stop at the first infeasible target. Event target_rejections records the failed constraint and any dependent skips. No position migration.
+## Active paper migration
 
-## Paired check on 18 December 2026
+Keep the original activation event and executed target prefix. Recalculate from the latest closed sources, entry price, initial quantity and initial net risk. Recheck the live bid (long) or ask (short) and the entire active ledger immediately before updating. When the quote binds, require one more observed price increment using the finest decimal place in the closed 15m candles. Barriers already behind the executable price no longer block exits. Preserve the existing exit plan if no valid replacement exists.
 
-Eight C2 activation or rejection events in a consistent paper DB snapshot. Reconstructed hourly evaluations at the last closed hour and plans at recorded entry prices using closed candles only. Used recorded activation margin and normalized rejected margin to 50 because quantity and risk budget scale together. Baseline reproduced all eight decisions. Seven rejected before (87.5%), two after (25%). IO and ZIL retained external swing barriers. Repeated events include HANA and MON. Events record blocker changes, not all ticks. This is a fixed-input comparison, not a portfolio simulation or return estimate.
+Run the one-time native migration only after deploying the quote watermark. It creates a verified online backup and atomically updates the trade and setup targets and appends HYBRID_TARGETS_UPDATED. Existing fills and trade accounting are never rewritten. The watermark prevents earlier queued quotes from filling revised targets. Entry-time replays do not use live quotes or lock any slots.

@@ -816,6 +816,8 @@ def _activate_setup(setup: dict, activation_at_ms: int) -> bool:
 def _load_trade(trade_id: str) -> Trade:
     with get_db() as db:
         row = db.execute("SELECT * FROM v093_trades WHERE trade_id=?", (trade_id,)).fetchone()
+        effective = db.execute("""SELECT max(timestamp_ms) FROM v093_setup_events
+            WHERE ob_id=? AND event_type='HYBRID_TARGETS_UPDATED'""",(row["ob_id"],)).fetchone()[0]
     trade = Trade(row["trade_id"], row["symbol"], row["direction"], row["entry_price"],
                   row["margin_usd"], row["leverage"])
     trade.initial_quantity = row["initial_quantity"]
@@ -824,6 +826,7 @@ def _load_trade(trade_id: str) -> Trade:
     trade.initial_stop = row["initial_stop"]
     trade.targets = json.loads(row["targets_json"] or "[]")
     trade.target_index = row["target_index"]
+    trade.targets_effective_after_ms = effective or 0
     trade.cycle_number = row["cycle_number"]
     trade.cycle_entry_price = row["cycle_entry_price"] if row["cycle_entry_price"] is not None else trade.entry
     trade.cycle_pending_since_ms = row["cycle_pending_since_ms"]
@@ -1292,6 +1295,8 @@ def list_v093_trades(status: str | None = None, *, include_marks: bool = True, c
         d["total_score"] = float(d.get("total_score") or 0)
         d["stop_updates"] = json.loads(d.pop("stop_updates_json") or "[]")
         with get_db() as db:
+            from app.trading.target_audit import read_plan
+            d.update(read_plan(db,r))
             ev = db.execute("SELECT event_type,timestamp_ms,price,pnl,details_json FROM v093_trade_events WHERE trade_id=? ORDER BY id",
                             (d["trade_id"],)).fetchall()
             if include_marks:

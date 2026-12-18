@@ -194,6 +194,9 @@ def execute_quote(trade, book, now, confirmed_stop=None, observations=None):
         return [{"type":"HARD_LOSS_25_PERCENT_MARGIN" if hard else "STOP_LOSS",
                  "timestamp":stamp,"price":price,"pnl":pnl,"net_pnl":trade.realized_pnl,
                  **({"confirmation_15m":confirmed_stop} if not hard else {})}]
+    # Pre-migration queued quotes can still stop a trade, never fill a new TP.
+    if stamp<=getattr(trade,"targets_effective_after_ms",0):
+        return []
     events=[]
     while trade.target_index<len(trade.targets) and sign*(price-trade.targets[trade.target_index])>=0:
         i=trade.target_index
@@ -358,7 +361,7 @@ def _activate(db,setup,price,book,now,risk_fraction,live=False,connected=lambda:
     ledger._record_setup_event(setup["ob_id"],"TRADE_ACTIVATED",stamp,
         {"trade_id":trade.trade_id,"entry":price,"margin_usd":margin,"initial_risk":risk,
          "targets":targets,"stop":stop,"execution_quote":"ASK" if sign==1 else "BID",
-         "lab_revision":ledger.STRATEGY_REVISION+"@24c231e",
+         "lab_revision":ledger.STRATEGY_REVISION+("@C2-hybrid" if target_engine=="C2" else "@24c231e"),
          "target_engine":target_context["engine"] if target_context is not None else "LEGACY",
          "target_method":target_context["details"][0].get("method","STRUCTURAL") if target_context is not None and target_context.get("details") else "LEGACY",
          "target_rejections":(target_context or {}).get("target_rejections",[]),

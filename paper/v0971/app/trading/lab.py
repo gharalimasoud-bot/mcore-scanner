@@ -175,7 +175,14 @@ def report(db, marks):
         ids = {ob for ob,_ in events}
         unique.update(ids)
         missed.append([*k,len(events),len(ids),len(ids-entered)])
-    return dict(closed=closed,score=score,target=target,exit=excursion,missed=missed,
+    from app.trading.target_audit import read_plan
+    plans=[]
+    for trade in db.execute("""SELECT trade_id,ob_id,symbol,status,targets_json,target_index
+            FROM v093_trades ORDER BY status='ACTIVE' DESC,opened_at_ms DESC"""):
+        plans.append(dict(trade_id=trade["trade_id"],symbol=trade["symbol"],status=trade["status"],
+                          targets=json.loads(trade["targets_json"]),target_index=trade["target_index"],
+                          **read_plan(db,trade)))
+    return dict(plans=plans,closed=closed,score=score,target=target,exit=excursion,missed=missed,
                 setups=len(unique),unentered=len(unique-entered))
 
 

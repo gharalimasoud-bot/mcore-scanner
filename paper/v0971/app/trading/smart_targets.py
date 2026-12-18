@@ -10,7 +10,8 @@ DAY=86400000
 TF={"15m":900000,"1h":3600000,"4h":14400000,"1d":DAY,"1w":7*DAY}
 FLOORS=(75,70,80)
 RR_MIN=(1.,1.5,2.)
-MAX_D=(2.,3.,4.)
+MAX_D=(2.,3.,4.)  # C1 only
+MIN_D=(1.,2.,3.)  # C2, all methods
 DIST=((16,20,18,14,8,3,0),(8,14,20,18,14,8,3),(4,8,14,20,18,12,5))
 VERSION="C1"
 
@@ -122,9 +123,9 @@ def collect_levels(series,daily,profile,entry,sign,now,atr):
                 out.append(Level(p,kind,"1h",now,4 if kind=="poc" else 5))
     return [x for x in out if isfinite(x.price) and x.price>0 and sign*(x.price-entry)>0]
 
-def rank_targets(levels,entry,sign,quantity,risk,atr,gap):
+def structural_candidates(levels,entry,sign,quantity,risk,atr,gap):
     if not all(isfinite(x) and x>0 for x in (entry,quantity,risk,atr)):
-        return [],[]
+        return []
     # Cluster by bounded span rather than transitive chains.
     groups=[]
     for x in sorted(levels,key=lambda x:sign*x.price):
@@ -157,6 +158,11 @@ def rank_targets(levels,entry,sign,quantity,risk,atr,gap):
         scores=[sum(common.values())+DIST[j][band]+trend_points(gap) for j in range(3)]
         candidates.append({"price":price,"source":primary.kind,"tf":primary.tf,"distance_atr":d,"net_rr":rr,
                            "parts":common,"scores":scores})
+    return candidates
+
+
+def rank_targets(levels,entry,sign,quantity,risk,atr,gap):
+    candidates=structural_candidates(levels,entry,sign,quantity,risk,atr,gap)
     selected=[]
     for j in range(3):
         valid=[x for x in candidates if x["scores"][j]>=FLOORS[j] and x["net_rr"]>=RR_MIN[j]
@@ -175,7 +181,7 @@ def choose_targets(m15,h1,h4,daily,profile,entry,sign,quantity,risk,gap,now):
     return rank_targets(levels,entry,sign,quantity,risk,atr,gap)
 
 
-# C2: preserve C1 exactly, then allow projections only in a clear path.
+# C2 uses the same structural scores as C1, with per-slot alternatives.
 # These are estimated targets, not observed liquidity or scored C1 levels.
 def projected_wave(h1,sign,entry,atr):
     """Latest confirmed alternating external A/B/C sequence, at most 48 bars old."""
@@ -225,11 +231,25 @@ def strong_barrier(level):
     )
 
 
-def fallback_targets(levels,h1,entry,sign,quantity,risk,atr,gap,diagnostics=None):
-    if sign not in (-1,1) or not all(isfinite(x) and x>0 for x in (entry,quantity,risk,atr)) or not isfinite(gap) or gap<=0:
-        return [],[],"C2_INVALID_CONTEXT"
+def fallback_targets(levels,h1,entry,sign,quantity,risk,atr,gap,diagnostics=None,
+                     *, candidates=(), locked=(), executable=None, quote_floor=None, context_error=None):
+    """Fill each open slot in priority order. Locked fills are never rescored."""
+    selected=list(locked)
+    def result(reason=None):
+        return [x["price"] for x in selected],selected,None if selected else reason
+
+    def reject_slot(j,reason,**values):
+        if diagnostics is not None:
+            diagnostics.append(dict(target=j+1,reason=reason,min_rr=RR_MIN[j],min_atr=MIN_D[j],**values))
+            for k in range(j+2,4):
+                diagnostics.append(dict(target=k,reason=f"TP{k-1}_UNAVAILABLE"))
+        return result(reason)
+
+    if sign not in (-1,1) or not all(isfinite(x) and x>0 for x in (entry,quantity,risk,atr)) or not isfinite(gap) or (gap<=0 and executable is None):
+        return reject_slot(len(selected),"C2_INVALID_CONTEXT")
     barrier=min((x for x in levels if strong_barrier(x) and isfinite(x.price)
-                 and x.price>0 and sign*(x.price-entry)>0),
+                 and x.price>0 and sign*(x.price-entry)>0
+                 and (executable is None or sign*(x.price-executable)>0)),
                 key=lambda x:sign*x.price,default=None)
 
     def net_rr(p):
@@ -238,56 +258,84 @@ def fallback_targets(levels,h1,entry,sign,quantity,risk,atr,gap,diagnostics=None
     def blocked(p):
         return barrier is not None and sign*(barrier.price-p)<=.05*atr
 
-    def build(prices,kind,coeffs):
-        selected=[]
-        for j,p in enumerate(prices):
-            d=sign*(p-entry)/atr
-            rr=net_rr(p)
-            if (not isfinite(p) or p<=0 or d<=0 or d>MAX_D[j] or rr<RR_MIN[j]
-                or not isfinite(rr) or blocked(p)
-                or (selected and sign*(p-selected[-1]["price"])<.5*atr-1e-12*atr)):
-                break
-            selected.append({"price":p,"source":kind,"target":j+1,"distance_atr":d,
-                             "net_rr":rr,"coefficient":coeffs[j],"score":None})
-        return selected
-    wave=projected_wave(h1,sign,entry,atr)
-    if wave:
-        anchor,size=wave
-        coeffs=(1.,1.272,1.618)
-        details=build([anchor+sign*size*k for k in coeffs],"PROJECTED",coeffs)
-        if details:
-            return [x["price"] for x in details],details,None
-    # Search in price space so the stored price itself passes the fee test.
-    selected=[]
-    for j,(floor,cap) in enumerate(zip(RR_MIN,MAX_D)):
+    wave=None if context_error else projected_wave(h1,sign,entry,atr)
+    projections=[] if not wave else [(wave[0]+sign*wave[1]*k,k) for k in (1.,1.272,1.618)]
+    for j in range(len(selected),3):
+        floor,minimum=RR_MIN[j],MIN_D[j]
         previous=selected[-1]["price"] if selected else entry
         spacing=atr*(.5 if j else 1.)
+        attempts=[]
+        def invalid(p,structural=False):
+            if not isfinite(p) or p<=0 or sign*(p-entry)<=0:
+                return "INVALID_PRICE"
+            if executable is not None and sign*(p-executable)<=0:
+                return "ALREADY_CROSSED"
+            if quote_floor is not None and sign*(p-quote_floor)<0:
+                return "BELOW_QUOTE_INCREMENT"
+            if j and sign*(p-previous)<spacing:
+                return "SPACING"
+            if sign*(p-entry)/atr<minimum:
+                return "ATR_FLOOR"
+            if not isfinite(net_rr(p)) or net_rr(p)<floor:
+                return "NET_RR"
+            # Structural levels are already front-run by 0.05 ATR.
+            if blocked(p) and not (structural and sign*(p-(barrier.price-sign*.05*atr))<=0):
+                return f"PATH_BLOCKED_{barrier.kind.upper()}_{barrier.tf.upper()}"
+            return None
+
+        for x in sorted(candidates,key=lambda x:(-x["scores"][j],x["distance_atr"])):
+            score=x["scores"][j]
+            why="SCORE" if score<FLOORS[j] else invalid(x["price"],True)
+            if not why:
+                selected.append({**x,"method":"STRUCTURAL","score":score,"target":j+1})
+                break
+            attempts.append(dict(method="STRUCTURAL",price=x["price"],reason=why,
+                                 score=score,minimum=FLOORS[j]))
+        if len(selected)>j:
+            continue
+        if not candidates:
+            attempts.append(dict(method="STRUCTURAL",reason="NO_CANDIDATE_ABOVE_RR_1"))
+        if context_error:
+            return reject_slot(j,context_error,attempts=attempts)
+        for p,k in projections:
+            why=invalid(p)
+            if not why:
+                selected.append(dict(price=p,source="PROJECTED",method="PROJECTED",target=j+1,
+                    distance_atr=sign*(p-entry)/atr,net_rr=net_rr(p),coefficient=k,score=None))
+                break
+            attempts.append(dict(method="PROJECTED",price=p,coefficient=k,reason=why))
+        if len(selected)>j:
+            continue
+        if not projections:
+            attempts.append(dict(method="PROJECTED",reason="NO_CONFIRMED_WAVE"))
+
         def meets_floor(price):
-            return (sign*(price-previous)>=spacing and sign*(price-previous)>0
+            return (sign*(price-entry)/atr>=minimum and sign*(price-previous)>=spacing and sign*(price-previous)>0
+                    and (executable is None or sign*(price-executable)>0)
+                    and (quote_floor is None or sign*(price-quote_floor)>=0)
                     and net_rr(price)>=floor)
 
         def reject(reason,**values):
-            if diagnostics is not None:
-                diagnostics.append(dict(target=j+1,reason=reason,min_rr=floor,max_atr=cap,
-                                        previous_price=previous,min_move=spacing,**values))
-                for k in range(j+2,4):
-                    diagnostics.append(dict(target=k,reason=f"TP{k-1}_UNAVAILABLE"))
-            return [x["price"] for x in selected],selected,None if selected else reason
+            return reject_slot(j,reason,previous_price=previous,min_move=spacing,
+                               executable=executable,attempts=attempts,**values)
 
         # A subnormal positive quote can round to a full move to zero.
-        if sign==-1 and previous<=spacing:
+        if sign==-1 and (previous<=spacing or entry<=minimum*atr):
             return reject(f"C2_NONPOSITIVE_TP{j+1}")
-        limit=entry+sign*cap*atr
-        if not isfinite(limit):
-            return reject("C2_INVALID_CONTEXT")
-        p=max(nextafter(0.,inf),limit)
-        if sign*(p-entry)/atr>cap:
-            p=nextafter(p,entry)
-        if not meets_floor(p):
-            if limit<=0:
-                return reject(f"C2_NONPOSITIVE_TP{j+1}",limit_price=p)
-            cause="SPACING" if sign*(p-previous)<spacing else "NET_RR"
-            return reject(f"C2_{cause}_BEYOND_{int(cap)}_ATR",limit_price=p,limit_rr=net_rr(p))
+        # A positive short price bounds the search. Long prices have no ATR cap.
+        if sign==-1:
+            p=nextafter(0.,inf)
+            if not meets_floor(p):
+                return reject(f"C2_NONPOSITIVE_TP{j+1}",limit_rr=net_rr(p))
+        else:
+            step=max(minimum*atr,previous-entry+spacing,risk/quantity*floor,
+                     (executable-entry) if executable is not None else 0.,entry*FEE_RATE)
+            p=entry+step
+            while isfinite(p) and not meets_floor(p):
+                step*=2
+                p=entry+step
+            if not isfinite(p):
+                return reject("C2_NET_RR_PRECISION")
         near=previous
         while True:
             mid=near+(p-near)/2
@@ -299,35 +347,33 @@ def fallback_targets(levels,h1,entry,sign,quantity,risk,atr,gap,diagnostics=None
                 near=mid
         d=sign*(p-entry)/atr
         rr=net_rr(p)
-        if not isfinite(rr) or d>cap or not meets_floor(p):
+        if not isfinite(rr) or not isfinite(d) or not meets_floor(p):
             return reject("C2_NET_RR_PRECISION",candidate=p)
         if blocked(p):
             return reject(f"C2_PATH_BLOCKED_{barrier.kind.upper()}_{barrier.tf.upper()}",
                           candidate=p,barrier_price=barrier.price,clearance_atr=sign*(barrier.price-p)/atr)
-        selected.append(dict(price=p,source="VOLATILITY",target=j+1,distance_atr=d,
+        selected.append(dict(price=p,source="VOLATILITY",method="VOLATILITY",target=j+1,distance_atr=d,
                              net_rr=rr,coefficient=d,score=None))
     return [x["price"] for x in selected],selected,None
 
-def choose_adaptive_targets(m15,h1,h4,daily,profile,entry,sign,quantity,risk,gap,now,diagnostics=None):
+def choose_adaptive_targets(m15,h1,h4,daily,profile,entry,sign,quantity,risk,gap,now,
+                            diagnostics=None,*,locked=(),executable=None,quote_floor=None):
     atr=st.atr(h1)
     if not atr or not isfinite(atr) or atr<=0:
-        return [],[],"C2_MISSING_ATR"
+        if diagnostics is not None:
+            diagnostics.extend(dict(target=j+1,reason="C2_MISSING_ATR") for j in range(len(locked),3))
+        return [x["price"] for x in locked],list(locked),None if locked else "C2_MISSING_ATR"
     levels=collect_levels({"15m":m15,"1h":h1,"4h":h4},daily,profile,entry,sign,now,atr)
-    prices,details=rank_targets(levels,entry,sign,quantity,risk,atr,gap)
-    if prices:
-        return prices,[{**x,"method":"STRUCTURAL"} for x in details],None
-    # A missing or stale daily series is not proof of price discovery.
+    candidates=structural_candidates(levels,entry,sign,quantity,risk,atr,gap)
     today=now//DAY*DAY
-    if not daily or daily[-1].timestamp!=today-DAY or len(daily)<7 or any(y.timestamp-x.timestamp!=DAY for x,y in zip(daily,daily[1:])):
-        return [],[],"C2_INCOMPLETE_DAILY_CONTEXT"
-    # Conservative guard: don't infer discovery from the absence of confirmed
-    # pivots alone. Include raw closed extremes, even unconfirmed swings.
-    # Older daily history and intraday windows are bounded, not all-time data.
-    raw_extremes=[_extreme(x,sign) for rows in (daily,h4,h1,m15) for x in rows]
-    if not raw_extremes:
-        return [],[],"C2_INCOMPLETE_CONTEXT"
-    extreme=max(raw_extremes,key=lambda p:sign*p)
-    if sign*(extreme-entry)>0:
-        levels=levels+[Level(extreme,"range_extreme","1d",now,0,obstacle=5)]
-    prices,details,reason=fallback_targets(levels,h1,entry,sign,quantity,risk,atr,gap,diagnostics)
-    return prices,[{**x,"method":x["source"]} for x in details],reason
+    error=None
+    if len(daily)<7 or daily[-1].timestamp!=today-DAY or any(
+            y.timestamp-x.timestamp!=DAY for x,y in zip(daily,daily[1:])):
+        error="C2_INCOMPLETE_DAILY_CONTEXT"
+    else:
+        extreme=max((_extreme(x,sign) for rows in (daily,h4,h1,m15) for x in rows),
+                    key=lambda p:sign*p)
+        if sign*(extreme-entry)>0:
+            levels=levels+[Level(extreme,"range_extreme","1d",now,0,obstacle=5)]
+    return fallback_targets(levels,h1,entry,sign,quantity,risk,atr,gap,diagnostics,
+                            candidates=candidates,locked=locked,executable=executable,quote_floor=quote_floor,context_error=error)

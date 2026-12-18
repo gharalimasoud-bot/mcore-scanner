@@ -861,3 +861,53 @@ def test_failed_transaction_claim_survives_restart(fresh,monkeypatch):
     assert setup_row()["status"]=="EXPIRED"
     cross("LONG",END+M+4)
     assert not service.list_v093_trades()
+
+
+@pytest.mark.parametrize("side",["LONG","SHORT"])
+def test_hybrid_atomic_update_and_quote_watermark(fresh,monkeypatch,side):
+    from app.trading import hybrid_migration as m, native_execution as ex
+    from app.trading.target_audit import read_plan
+    from app.trading import lab
+    arm_side(side)
+    sign=ex.sign_of(side)
+    monkeypatch.setattr(service,"get_evaluation_for_source",lambda *a:{
+        "long_score":80 if sign==1 else 10,"short_score":80 if sign==-1 else 10})
+    monkeypatch.setattr(service,"btc_snapshot",lambda *a:{"intervals":{"1h":{"status":"VALID"}},
+        "long_slots":3,"short_slots":3})
+    plan=(98,[104,111,118],5) if sign==1 else (100,[94,87,80],5)
+    monkeypatch.setattr(ex,"structural_plan",lambda *a:(plan,None))
+    stamp=END+M+2
+    cross(side,stamp)
+    def tick(p,t):
+        ex.process_native_books({SYMBOL:(p,p,t,t)}, {},t,True,.25)
+    first=plan[1][0]
+    tick(first,stamp+1)
+    now=stamp+10
+    with database.get_db() as db:
+        rows=m.active(db)
+        key=next(iter(rows))
+        before=rows[key]
+        assert before["target_index"]==1
+        assert before["remaining_quantity"]==pytest.approx(before["initial_quantity"]*.5)
+        prices=[first,first+sign*3,first+sign*6]
+        quotes={key:dict(current_price=first,current_price_source="bid" if sign==1 else "ask",
+                         current_price_timestamp=now-1)}
+        data=dict(trade_id=key,targets=prices,old_targets=plan[1],as_of=now,executable=first,
+                  target_details=[dict(method=x) for x in ("LEGACY","PROJECTED","VOLATILITY")])
+        db.execute("BEGIN IMMEDIATE")
+        with pytest.raises(m.Retry):
+            m.apply(db,rows,{key:data},{key:{**quotes[key],"current_price":prices[1]}},now)
+        assert m.active(db)==rows
+        m.apply(db,rows,{key:data},quotes,now)
+        assert read_plan(db,before)["target_methods"]==["LEGACY","PROJECTED","VOLATILITY"]
+        assert lab.report(db,{})["plans"][0]["target_methods"]==["LEGACY","PROJECTED","VOLATILITY"]
+        assert m.active(db)[key]=={**before,"targets_json":m.json.dumps(prices)}
+    tick(prices[1],now)
+    assert service._load_trade(key).target_index==1
+    tick(prices[1],now+1)
+    tick(prices[1],now+2)
+    trade=service._load_trade(key)
+    assert trade.target_index==2 and trade.remaining_quantity==pytest.approx(trade.initial_quantity*.25)
+    tick(prices[2],now+3)
+    with database.get_db() as db:
+        assert [x[0] for x in db.execute("select event_type from v093_trade_events where event_type like 'TP%' order by id")]==["TP1","TP2","TP3"]
