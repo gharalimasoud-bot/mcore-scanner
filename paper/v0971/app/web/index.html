@@ -260,11 +260,15 @@ main{padding:12px 18px;max-width:1700px}
  #labPanel td:before{content:attr(data-label);color:var(--muted);text-align:left}
  #labPanel tr{border-bottom:1px solid var(--line);padding:6px 0}
 }
+.chart-symbol{font:inherit;font-weight:700;color:inherit;background:none;border:0;padding:2px 0}
+.chart-symbol:hover,.chart-symbol:focus-visible{color:#8ab7fa;text-decoration:underline}
+.watch-table table{min-width:510px}
+#chartHost{display:block}
 </style>
 </head>
 <body>
 <header><div class="brand">M-CORE <small>v0.980 · OB HYBRID · OB≥60 · DIR≥60</small></div><div id="apiStatus" class="status">Connecting…</div></header>
-<nav id="tabs"><button class="active" data-page="overview">Overview</button><button data-page="signals">Signals</button><button data-page="active">Active Trades</button><button data-page="history">History</button><button data-page="lab">Lab</button></nav>
+<nav id="tabs"><button class="active" data-page="overview">Overview</button><button data-page="watchlist">Watchlist</button><button data-page="signals">Signals</button><button data-page="active">Active</button><button data-page="history">History</button><button data-page="chart">Chart</button><button data-page="lab">Lab</button></nav>
 <main>
 <section id="overview" class="page active">
 <div class="heading"><h1>Account Overview</h1><button id="refresh">Refresh</button></div>
@@ -292,9 +296,11 @@ main{padding:12px 18px;max-width:1700px}
 </div>
 <div class="card"><div class="label">Strategy status</div><div id="strategyStatus" class="value" style="font-size:16px">Waiting for market data…</div><div class="muted small">Fresh signals only · no historical strategy replay · USD amounts</div></div>
 </section>
+<section id="watchlist" class="page"><div class="heading"><h1>Watchlist</h1><span class="muted small">Active trades and signals · One chart per symbol</span></div><div id="watchTable"></div></section>
 <section id="signals" class="page"><div class="heading"><h1>Order Block Signals</h1><button id="signalReload">Refresh</button></div><div id="signalTable"></div></section>
 <section id="active" class="page"><div class="heading"><h1>Active Trades</h1><button id="activeReload">Refresh</button></div><div id="activeTable"></div></section>
 <section id="history" class="page"><div class="heading"><h1>Trade History</h1><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><button id="historyReload">Refresh</button><button id="historyDownload">Download Excel</button></div></div><div class="card" style="display:flex;gap:12px;align-items:end;flex-wrap:wrap;margin-bottom:16px"><label>From (local)<br><input id="historyStart" type="datetime-local"></label><label>To (local)<br><input id="historyEnd" type="datetime-local"></label><span class="muted small">Leave dates empty to export all history. Failed setups remain in the Excel report.</span></div><div id="historyTable"></div><div class="heading" style="margin-top:26px"><h1>Setup History</h1></div><div class="muted small">Failed/rejected setups are retained in storage and Excel exports, but hidden from this screen.</div><div id="setupHistoryTable"></div></section>
+<section id="chart" class="page"><div id="chartNotice" class="empty" role="status"></div><div id="chartHost"></div></section>
 <section id="lab" class="page"><div class="heading"><h1>Lab</h1><button id="labReload">Refresh</button></div><div id="labResults"></div></section>
 <div class="footer" id="lastUpdated">—</div>
 </main>
@@ -314,12 +320,105 @@ const usd=v=>v==null?"—":(Number(v)<0?"-$":"$")+Math.abs(Number(v)).toLocaleSt
 const status=v=>`<span class="tag">${esc(({"WAITING_1M_RETEST":"Awaiting 15m close inside OB","WAITING_5M_CONFIRMATION":"Awaiting 1H BOS"}[v])||String(v||"—").replaceAll("_"," "))}</span>`;
 const btcSmaText=(snapshot,tf)=>{const x=(snapshot&&snapshot.intervals&&snapshot.intervals[tf])||{};return x.status==="VALID"?`${x.direction} · ${n(x.close)} / ${n(x.sma50)} (${Number(x.distance_percent||0).toFixed(2)}%)`:x.status==="STALE"?"STALE DATA":"WAITING FOR 50 CLOSED CANDLES"};
 const btcSmaChip=(snapshot,tf)=>{const x=(snapshot&&snapshot.intervals&&snapshot.intervals[tf])||{},direction=x.status==="VALID"?String(x.direction||"NEUTRAL").toUpperCase():x.status==="STALE"?"STALE":"WAITING",tone=direction==="BULLISH"?"bullish":direction==="BEARISH"?"bearish":"neutral",extra=x.status==="VALID"?` · SMA ${n(x.sma50)} · ${Number(x.distance_percent||0)>0?"+":""}${Number(x.distance_percent||0).toFixed(2)}%`:"";return `<span class="btc-sma-chip ${tone}"><strong>${tf}</strong><span>${esc(direction+extra)}</span></span>`};
-const chartEnabled = true;
-function chartLink(kind, id){
-  if (!chartEnabled || !id) return "";
-  const query = new URLSearchParams({kind, id, interval:kind==="setup"?"1h":"15m", mode:"native"});
-  return ` <a class="trade-action" href="/chart?${esc(query.toString())}" target="_blank" rel="noopener">Chart</a>`;
+const watchRows = {trade:[],setup:[]};
+let chartView, chartLoading, requestedChart;
+function chartLink(kind, id, symbol, label="Chart"){
+  if (id == null) return esc(label);
+  return `<button type="button" class="${label==="Chart"?"trade-action":"chart-symbol"}" data-chart-kind="${kind}" data-chart-id="${esc(id)}" data-symbol="${esc(symbol)}">${esc(label)}</button>`;
 }
+function chartSymbol(kind, id, symbol){
+  return chartLink(kind,id,symbol,String(symbol||"").replace(/-SWAP-USDT$/i,""));
+}
+function watchRecords(){
+  const unique = new Map();
+  for(const [kind,rows] of Object.entries(watchRows)){
+    for(const row of rows){
+      const id = kind==="trade" ? row.trade_id : row.ob_id;
+      if(row.symbol && id!=null && !unique.has(row.symbol))
+        unique.set(row.symbol,{kind,id:String(id),symbol:row.symbol,row});
+    }
+  }
+  return [...unique.values()];
+}
+function updateWatch(kind, rows){
+  watchRows[kind]=rows;
+  if($("watchlist").classList.contains("active")) renderWatch();
+  if($("chart").classList.contains("active") && !requestedChart) showChart();
+}
+function renderWatch(){
+  const records = watchRecords();
+  updateLiveTable($("watchTable"),["Symbol","Side","Source","Entry","Live price"],records.map(({kind,id,symbol,row})=>{
+    const trade = kind==="trade";
+    return [symbol,`<tr data-live-symbol="${esc(symbol)}"><td>${chartSymbol(kind,id,symbol)}</td><td class="${row.direction==="LONG"?"long":"short"}">${esc(row.direction)}</td><td>${trade?"Active":status(row.status)}</td><td>${n(trade?row.entry_price:row.entry)}</td><td>${livePriceCell}</td></tr>`];
+  }),"watch-table");
+}
+function chartAsset(path){
+  return new Promise((resolve,reject)=>{
+    const script=document.createElement("script");
+    script.src=path;
+    script.onload=resolve;
+    script.onerror=reject;
+    document.head.append(script);
+  });
+}
+async function mountChart(){
+  const [response]=await Promise.all([
+    fetch("/chart"),
+    window.LightweightCharts || chartAsset("/chart/lightweight-charts-5.2.0.js"),
+    window.mountMcoreChart || chartAsset("/chart/chart.js?v=dashboard-tab-1")
+  ]);
+  if(!response.ok) throw Error("Chart unavailable");
+  const template=new DOMParser().parseFromString(await response.text(),"text/html");
+  const host=$("chartHost");
+  const root=host.shadowRoot || host.attachShadow({mode:"open"});
+  root.replaceChildren(template.querySelector("style"),template.querySelector("main"));
+  chartView=window.mountMcoreChart(root,requestedChart,$("chart").classList.contains("active"),record=>{requestedChart=record;});
+  $("chartNotice").hidden=true;
+}
+function showChart(){
+  if(!requestedChart){
+    const first=watchRecords()[0];
+    if(first) requestedChart={kind:first.kind,id:first.id,symbol:first.symbol};
+  }
+  if(!requestedChart){
+    $("chartNotice").textContent="Choose a symbol from Watchlist, Signals, Active or History to view its chart.";
+    return;
+  }
+  if(chartView){
+    chartView.show(requestedChart);
+    return;
+  }
+  if(chartLoading)return;
+  $("chartNotice").textContent="Loading chart…";
+  chartLoading=mountChart().catch(()=>{
+    $("chartNotice").textContent="Chart unavailable. Select Chart to retry.";
+  }).finally(()=>{chartLoading=null;});
+}
+function showPage(page){
+  const button=$("tabs").querySelector('[data-page="'+page+'"]');
+  document.querySelectorAll("#tabs button").forEach(x=>x.classList.toggle("active",x===button));
+  document.querySelectorAll(".page").forEach(x=>x.classList.toggle("active",x.id===page));
+  if(page==="chart")showChart();
+  else chartView?.hide();
+  if(page==="watchlist")renderWatch();
+  if(page==="lab")loadLab();
+  watchHistory(page==="history");
+  if(page==="history")loadHistoryPage("setups");
+  if((page==="signals"||page==="watchlist")&&Date.now()-lastSignalsRefresh>=signalRefreshMs)
+    loadSignals().then(()=>{lastSignalsRefresh=Date.now();});
+}
+$("tabs").addEventListener("click",event=>{
+  const button=event.target.closest("[data-page]");
+  if(button)showPage(button.dataset.page);
+});
+document.querySelector("main").addEventListener("click",event=>{
+  const button=event.target.closest("[data-chart-kind]");
+  if(!button)return;
+  event.preventDefault();
+  requestedChart={kind:button.dataset.chartKind,id:button.dataset.chartId,symbol:button.dataset.symbol};
+  showPage("chart");
+  $("tabs").querySelector('[data-page="chart"]').scrollIntoView({block:"start",inline:"nearest"});
+});
 async function api(path){const r=await fetch(path);let d={};try{d=await r.json()}catch{}if(!r.ok)throw Error(d.detail||r.statusText);return d}
 function table(headers,rows){if(!rows.length)return '<div class="empty">No records yet.</div>';return `<div class="table-wrap"><table><thead><tr>${headers.map(x=>`<th>${x}</th>`).join("")}</tr></thead><tbody>${rows.join("")}</tbody></table></div>`}
 function moneyClass(v){return Number(v)>=0?"positive":"negative"}
@@ -843,11 +942,11 @@ function updateLiveTable(container, headers, groups, classes) {
 }
 
 let signalRequest=0, renderedSignalRequest=0;
-async function loadSignals(){const request=++signalRequest;const d=await api("/api/v093/setups");if(request<renderedSignalRequest)return;renderedSignalRequest=request;if(!Array.isArray(d?.setups))return;const rows=d.setups;const openSignalIds=[...document.querySelectorAll("#signalTable details[open]")].map(el=>el.dataset.obId);expandedSignalDetails.clear();openSignalIds.forEach(id=>expandedSignalDetails.add(id));updateLiveTable($("signalTable"),["SYMBOL","SIDE","STATUS","OB RANGE","FIXED ENTRY","LIVE PRICE","DISTANCE","OB SCORE","DIRECTION SCORE","TOTAL SCORE","SCORE DETAILS","RETESTS","CREATED UTC","1H BOS CLOSE","15M CONFIRM","STOP","MARGIN"],rows.map(x=>{
+async function loadSignals(){const request=++signalRequest;const d=await api("/api/v093/setups");if(request<renderedSignalRequest)return;renderedSignalRequest=request;if(!Array.isArray(d?.setups))return;const rows=d.setups;updateWatch("setup",rows);const openSignalIds=[...document.querySelectorAll("#signalTable details[open]")].map(el=>el.dataset.obId);expandedSignalDetails.clear();openSignalIds.forEach(id=>expandedSignalDetails.add(id));updateLiveTable($("signalTable"),["SYMBOL","SIDE","STATUS","OB RANGE","FIXED ENTRY","LIVE PRICE","DISTANCE","OB SCORE","DIRECTION SCORE","TOTAL SCORE","SCORE DETAILS","RETESTS","CREATED UTC","1H BOS CLOSE","15M CONFIRM","STOP","MARGIN"],rows.map(x=>{
  const awaitingEntry=x.status==="WAITING_1M_RETEST" && x.retest_confirmed_at_ms!=null;
  const rowClass=awaitingEntry ? directionHighlight(x.direction) : "";
  const entryBlock=x.native_entry_reason?`<div class="muted small" title="${esc(x.native_entry_reason_at_ms?new Date(x.native_entry_reason_at_ms).toISOString():"")}">Last block: ${esc(x.native_entry_reason.replaceAll("_"," "))}</div>`:"";
- return [x.ob_id, `<tr class="${rowClass}" data-live-symbol="${esc(x.symbol)}" data-live-entry="${esc(x.entry)}"><td><b>${esc(String(x.symbol||"").replace(/-SWAP-USDT$/i,""))}</b></td><td class="${x.direction==="LONG"?"long":"short"}">${esc(x.direction)}</td><td>${awaitingEntry ? '<span class="tag">15m Confirmed · Awaiting Live Entry</span>' : status(x.status)}${entryBlock}</td><td>${n(x.ob_low)} – ${n(x.ob_high)}</td><td class="entry">${n(x.entry)}</td><td>${livePriceCell}</td><td data-live-distance>—</td><td>${n(x.score)}</td><td>${n(x.direction_score)}</td><td>${n(x.total_score)}</td><td><details data-ob-id="${esc(x.ob_id)}"><summary>${n(x.quality_score)} / 100 · full breakdown</summary><div class="performance-details">${Object.entries(x.score_parts||{}).map(([k,v])=>`<div>OB · ${esc(k.replaceAll('_',' '))}: <b>${(v==null?'—':typeof v==='object'?(v.earned_points??v.score)==null?'—':n(v.earned_points??v.score):typeof v==='number'?n(v):esc(String(v)))}</b></div>`).join('')}${directionDetails(x)}</div></details></td><td>${n(x.touch_count)}</td><td>${x.created_at_ms?new Date(x.created_at_ms).toISOString().replace("T"," ").slice(0,16):"—"}</td><td>${x.five_min_confirmed_at_ms?new Date(x.five_min_confirmed_at_ms).toISOString().replace("T"," ").slice(0,16):"—"}</td><td>${x.retest_confirmed_at_ms?new Date(x.retest_confirmed_at_ms).toISOString().replace("T"," ").slice(0,16):"—"}</td><td>${n(x.initial_stop)}</td><td>${usd(x.margin_usd)}${chartLink("setup",x.ob_id)}</td></tr>`];
+ return [x.ob_id, `<tr class="${rowClass}" data-live-symbol="${esc(x.symbol)}" data-live-entry="${esc(x.entry)}"><td><b>${chartSymbol("setup",x.ob_id,x.symbol)}</b></td><td class="${x.direction==="LONG"?"long":"short"}">${esc(x.direction)}</td><td>${awaitingEntry ? '<span class="tag">15m Confirmed · Awaiting Live Entry</span>' : status(x.status)}${entryBlock}</td><td>${n(x.ob_low)} – ${n(x.ob_high)}</td><td class="entry">${n(x.entry)}</td><td>${livePriceCell}</td><td data-live-distance>—</td><td>${n(x.score)}</td><td>${n(x.direction_score)}</td><td>${n(x.total_score)}</td><td><details data-ob-id="${esc(x.ob_id)}"><summary>${n(x.quality_score)} / 100 · full breakdown</summary><div class="performance-details">${Object.entries(x.score_parts||{}).map(([k,v])=>`<div>OB · ${esc(k.replaceAll('_',' '))}: <b>${(v==null?'—':typeof v==='object'?(v.earned_points??v.score)==null?'—':n(v.earned_points??v.score):typeof v==='number'?n(v):esc(String(v)))}</b></div>`).join('')}${directionDetails(x)}</div></details></td><td>${n(x.touch_count)}</td><td>${x.created_at_ms?new Date(x.created_at_ms).toISOString().replace("T"," ").slice(0,16):"—"}</td><td>${x.five_min_confirmed_at_ms?new Date(x.five_min_confirmed_at_ms).toISOString().replace("T"," ").slice(0,16):"—"}</td><td>${x.retest_confirmed_at_ms?new Date(x.retest_confirmed_at_ms).toISOString().replace("T"," ").slice(0,16):"—"}</td><td>${n(x.initial_stop)}</td><td>${usd(x.margin_usd)}${chartLink("setup",x.ob_id,x.symbol)}</td></tr>`];
  }),"signals-compact");}
 let activeTradeRequest = 0, renderedActiveTradeRequest = 0;
 function targetNotes(t){
@@ -861,6 +960,7 @@ if(request < renderedActiveTradeRequest)return;
 renderedActiveTradeRequest = request;
 if(!Array.isArray(a?.trades))return;
 const active=a.trades;
+updateWatch("trade",active);
 const activeRows=active.map(t=>{
 const tradeId=String(t.trade_id),isExpanded=expandedTradeEvents.has(tradeId),events=t.events||[];
 const secured=Number(t.capacity_released||0)===1;
@@ -871,7 +971,7 @@ if(!liveMarks.has(t.symbol) && t.current_price_source && t.current_price_source 
  mark[t.direction==="LONG"?"bid":"ask"] = t.current_price;
  liveMarks.set(t.symbol, mark);
 }
-const main=`<tr class="trade-main-row ${targetHighlight}" data-live-symbol="${esc(t.symbol)}" data-live-entry="${esc(t.entry_price)}" data-live-quantity="${esc(t.remaining_quantity)}" data-live-fee-rate="${esc(a.exit_fee_rate)}" data-live-side="${t.direction==="LONG"?1:-1}" data-live-margin="${esc(t.margin_usd)}" data-expand-trade="${esc(tradeId)}" aria-expanded="${isExpanded}"><td><button type="button" class="trade-toggle" data-toggle-trade="${esc(tradeId)}" aria-expanded="${isExpanded}">${isExpanded?"Hide details":"Show details"}</button> <b>${esc(String(t.symbol||"").replace(/-SWAP-USDT$/i,""))}</b><span class="tag">${esc(t.management_mode||"NORMAL")}</span>${secured?`<span class="secured-tag">${securedLabel}</span>`:""}</td><td class="${t.direction==="LONG"?"long":"short"}">${esc(t.direction)}</td><td>${n(t.entry_price)}</td><td>${livePriceCell}</td><td>${t.initial_stop==null?"—":n(t.initial_stop)}</td><td>${t.management_mode==="RECOVERY"?"Inactive":t.stop_loss==null?'<span class="tag">Pending</span>':n(t.stop_loss)}</td><td class="details">${t.management_mode==="RECOVERY"?`Recovery Target: ${n(t.recovery_target)} · Recovery Hard Loss: ${n(t.recovery_hard_loss)}`:(t.targets||[]).map((v,i)=>`${i<Number(t.target_index||0)?"✓":"○"} TP${i+1}: ${n(v)} <small>${esc(t.target_methods?.[i]||"LEGACY")}</small>`).join("<br>")||"No eligible target"}</td><td>${n(t.remaining_quantity)}</td><td>${usd(t.remaining_margin_usd)}</td><td>${n(t.ob_score)}</td><td>${n(t.direction_score)}</td><td>${n(t.total_score)}</td><td class="${moneyClass(usesExecutionLedger(t.strategy_revision)?t.net_realized_pnl:t.realized_pnl)}">${usd(usesExecutionLedger(t.strategy_revision)?t.net_realized_pnl:t.realized_pnl)}</td><td data-live-pnl>—</td><td>${t.opened_at_ms?new Date(t.opened_at_ms).toISOString().replace("T"," ").slice(0,16):"—"}</td><td><div class="trade-actions"><button type="button" class="trade-action" data-close="${esc(tradeId)}" data-price="">Close</button>${chartLink("trade",tradeId)}</div></td></tr>`;
+const main=`<tr class="trade-main-row ${targetHighlight}" data-live-symbol="${esc(t.symbol)}" data-live-entry="${esc(t.entry_price)}" data-live-quantity="${esc(t.remaining_quantity)}" data-live-fee-rate="${esc(a.exit_fee_rate)}" data-live-side="${t.direction==="LONG"?1:-1}" data-live-margin="${esc(t.margin_usd)}" data-expand-trade="${esc(tradeId)}" aria-expanded="${isExpanded}"><td><button type="button" class="trade-toggle" data-toggle-trade="${esc(tradeId)}" aria-expanded="${isExpanded}">${isExpanded?"Hide details":"Show details"}</button> <b>${chartSymbol("trade",tradeId,t.symbol)}</b><span class="tag">${esc(t.management_mode||"NORMAL")}</span>${secured?`<span class="secured-tag">${securedLabel}</span>`:""}</td><td class="${t.direction==="LONG"?"long":"short"}">${esc(t.direction)}</td><td>${n(t.entry_price)}</td><td>${livePriceCell}</td><td>${t.initial_stop==null?"—":n(t.initial_stop)}</td><td>${t.management_mode==="RECOVERY"?"Inactive":t.stop_loss==null?'<span class="tag">Pending</span>':n(t.stop_loss)}</td><td class="details">${t.management_mode==="RECOVERY"?`Recovery Target: ${n(t.recovery_target)} · Recovery Hard Loss: ${n(t.recovery_hard_loss)}`:(t.targets||[]).map((v,i)=>`${i<Number(t.target_index||0)?"✓":"○"} TP${i+1}: ${n(v)} <small>${esc(t.target_methods?.[i]||"LEGACY")}</small>`).join("<br>")||"No eligible target"}</td><td>${n(t.remaining_quantity)}</td><td>${usd(t.remaining_margin_usd)}</td><td>${n(t.ob_score)}</td><td>${n(t.direction_score)}</td><td>${n(t.total_score)}</td><td class="${moneyClass(usesExecutionLedger(t.strategy_revision)?t.net_realized_pnl:t.realized_pnl)}">${usd(usesExecutionLedger(t.strategy_revision)?t.net_realized_pnl:t.realized_pnl)}</td><td data-live-pnl>—</td><td>${t.opened_at_ms?new Date(t.opened_at_ms).toISOString().replace("T"," ").slice(0,16):"—"}</td><td><div class="trade-actions"><button type="button" class="trade-action" data-close="${esc(tradeId)}" data-price="">Close</button>${chartLink("trade",tradeId,t.symbol)}</div></td></tr>`;
 const scoreDetails=`<div class="trade-score-details"><b>Score breakdown</b><div class="performance-details">${Object.entries(t.ob_score_breakdown||{}).map(([k,v])=>`<div>OB · ${esc(k.replaceAll('_',' '))}: <b>${(v==null?'—':typeof v==='object'?(v.earned_points??v.score)==null?'—':n(v.earned_points??v.score):typeof v==='number'?n(v):esc(String(v)))}</b></div>`).join('')}${directionDetails(t)}${usesExecutionLedger(t.strategy_revision)?`<div>Net realized PNL: <b>${usd(t.net_realized_pnl)}</b></div><div>Estimated fees: <b>${usd(t.estimated_fees)} · ${esc(t.fee_status||"ESTIMATED")}</b></div><div>Realized RR: <b>${n(t.realized_rr)}R</b></div>`:""}</div></div>`;
 const feeDetails=`<div class="performance-details"><div>Gross realized P&L <b>${usd(t.gross_realized_pnl)}</b></div><div>Entry fee <b>${usd(t.entry_fee)}</b></div><div>Exit fees <b>${usd(t.exit_fees)}</b></div><div>Total fees <b>${usd(t.total_fees)}</b></div><div>Net realized P&L <b>${usd(t.net_realized_pnl)}</b></div></div>`;
 const eventRows=isExpanded?`<tr class="trade-events-row"><td colspan="16">${scoreDetails}${feeDetails}${targetNotes(t)}<div class="event-list">${events.length?events.map(e=>{const details=e.details||{};const meta=[e.price!=null?`Price: ${n(e.price)}`:"",e.pnl!=null?`P&L: ${usd(e.pnl)}`:"",...Object.entries(details).filter(([k,v])=>v!=null&&v!==""&&!['leverage'].includes(k)).map(([k,v])=>`${k.replaceAll("_"," ")}: ${typeof v==="number"?n(v):esc(v)}`)].filter(Boolean).join(" · ");return `<div class="event-item"><div class="event-type">${esc(String(e.event_type||"EVENT").replaceAll("_"," "))}</div><div class="event-time">${e.timestamp_ms?new Date(e.timestamp_ms).toISOString().replace("T"," ").slice(0,19)+" UTC":"Time unavailable"}</div><div class="event-meta">${meta||"—"}</div></div>`}).join(""):'<div class="event-empty">No events recorded for this trade yet.</div>'}</div></td></tr>`:"";
@@ -926,8 +1026,8 @@ async function loadHistoryPage(kind, page = 1) {
     if (page > totalPages) return loadHistoryPage(kind, totalPages);
     const openTrades = new Set(Array.from(container.querySelectorAll("details[open][data-history-id]"), el => el.dataset.historyId));
     const historyPageRows = data.trades || [], setupPageRows = data.setups || [];
-const tradeCards=historyPageRows.map(t=>{const b=t.btc_sma_snapshot||{},events=Array.isArray(t.events)?t.events:[],exitEvent=events.filter(e=>["STOP_LOSS","EMERGENCY_STOP","HARD_LOSS","HARD_LOSS_25_PERCENT_MARGIN","FALLBACK_STOP_TOUCH","MANUAL_CLOSE","TRADE_CLOSED","RECOVERY_TP","RECOVERY_HARD_LOSS"].includes(e.event_type)).slice(-1)[0],tpHits=events.filter(e=>/^TP[1-9]\d*$/.test(e.event_type)).map(e=>e.event_type).join(", ")||"—",duration=t.closed_at_ms&&t.opened_at_ms?((t.closed_at_ms-t.opened_at_ms)/60000).toFixed(0)+" min":"—",opened=t.opened_at_ms?new Date(t.opened_at_ms).toLocaleString():"—",eventText=events.map(e=>`${esc(e.event_type)} · ${e.timestamp_ms?new Date(e.timestamp_ms).toLocaleString():""} · ${e.price!=null?n(e.price):(e.details?.stop!=null?n(e.details.stop):"")} · ${e.pnl!=null?usd(e.pnl):""}`).join("<br>")||"No events";return `<article class="history-trade-card"><div class="history-trade-head"><div><span class="history-symbol">${esc(String(t.symbol||"").replace(/-SWAP-USDT$/i,""))}</span> <b class="${t.direction==="LONG"?"long":"short"}">${esc(t.direction||"—")}</b></div><div class="history-meta">${status(t.status)}${exitEvent?.event_type?.startsWith("RECOVERY_")?`<span class="tag">${esc(exitEvent.event_type)}</span>`:""}${chartLink("trade",t.trade_id)} <span>Closed ${esc(t.closed_at_ms?new Date(t.closed_at_ms).toLocaleString():"—")}</span></div></div><div class="history-metrics">${historyMetric("Entry",n(t.entry_price))}${historyMetric("Exit",n(exitEvent?.price))}${historyMetric("Initial SL",n(t.initial_stop))}${historyMetric("Margin",usd(t.margin_usd))}${historyMetric("Net realized P&L",usd(usesExecutionLedger(t.strategy_revision)?t.net_realized_pnl:t.realized_pnl),moneyClass(usesExecutionLedger(t.strategy_revision)?t.net_realized_pnl:t.realized_pnl))}${historyMetric("Gross realized P&L",usd(t.gross_realized_pnl))}${historyMetric("Entry fee",usd(t.entry_fee))}${historyMetric("Exit fees",usd(t.exit_fees))}${historyMetric("Total fees",usd(t.total_fees))}${historyMetric("Duration",duration)}${historyMetric("TP Hits",tpHits)}${historyMetric("Opened",opened)}</div><details class="history-more" data-history-id="${esc(t.trade_id)}" ${openTrades.has(String(t.trade_id))?"open":""}><summary>More details · scores, BTC SMA and full event log</summary><div class="history-extra">${historyMetric("OB Score",n(t.ob_score))}${historyMetric("Direction Score",n(t.direction_score))}${historyMetric("Total Score",n(t.total_score))}${usesExecutionLedger(t.strategy_revision)?historyMetric("Estimated Fees",usd(t.estimated_fees))+historyMetric("Realized RR",n(t.realized_rr)+"R")+historyMetric("Fee Status",t.fee_status||"ESTIMATED"):""}${["1h","4h","1d"].map(tf=>historyMetric("BTC SMA "+tf,btcSmaText(b,tf))).join("")}</div><div class="history-events">${eventText}</div></details></article>`;}).join("");
-const setupCards=setupPageRows.map(x=>{const events=Array.isArray(x.events)?x.events:[],eventText=events.map(e=>`${esc(e.event_type)} · ${e.timestamp_ms?new Date(e.timestamp_ms).toLocaleString():""}`).join("<br>")||"No events";return `<article class="setup-history-card"><div class="history-trade-head"><div><span class="history-symbol">${esc(String(x.symbol||"").replace(/-SWAP-USDT$/i,""))}</span> <b class="${x.direction==="LONG"?"long":"short"}">${esc(x.direction||"—")}</b></div><div class="history-meta">${status(x.status)}${chartLink("setup",x.ob_id)} <span>${x.created_at_ms?new Date(x.created_at_ms).toLocaleString():"—"}</span></div></div><div class="history-metrics">${historyMetric("OB Range",`${n(x.ob_low)} – ${n(x.ob_high)}`)}${historyMetric("Entry",n(x.entry))}${historyMetric("OB Score",n(x.score))}${historyMetric("Direction Score",n(x.direction_score))}${historyMetric("Total Score",n(x.total_score))}</div><details class="history-more" data-history-id="${esc(x.ob_id)}" ${openTrades.has(String(x.ob_id))?"open":""}><summary>Setup event details</summary><div class="history-events">${eventText}</div></details></article>`;}).join("");
+const tradeCards=historyPageRows.map(t=>{const b=t.btc_sma_snapshot||{},events=Array.isArray(t.events)?t.events:[],exitEvent=events.filter(e=>["STOP_LOSS","EMERGENCY_STOP","HARD_LOSS","HARD_LOSS_25_PERCENT_MARGIN","FALLBACK_STOP_TOUCH","MANUAL_CLOSE","TRADE_CLOSED","RECOVERY_TP","RECOVERY_HARD_LOSS"].includes(e.event_type)).slice(-1)[0],tpHits=events.filter(e=>/^TP[1-9]\d*$/.test(e.event_type)).map(e=>e.event_type).join(", ")||"—",duration=t.closed_at_ms&&t.opened_at_ms?((t.closed_at_ms-t.opened_at_ms)/60000).toFixed(0)+" min":"—",opened=t.opened_at_ms?new Date(t.opened_at_ms).toLocaleString():"—",eventText=events.map(e=>`${esc(e.event_type)} · ${e.timestamp_ms?new Date(e.timestamp_ms).toLocaleString():""} · ${e.price!=null?n(e.price):(e.details?.stop!=null?n(e.details.stop):"")} · ${e.pnl!=null?usd(e.pnl):""}`).join("<br>")||"No events";return `<article class="history-trade-card"><div class="history-trade-head"><div><span class="history-symbol">${chartSymbol("trade",t.trade_id,t.symbol)}</span> <b class="${t.direction==="LONG"?"long":"short"}">${esc(t.direction||"—")}</b></div><div class="history-meta">${status(t.status)}${exitEvent?.event_type?.startsWith("RECOVERY_")?`<span class="tag">${esc(exitEvent.event_type)}</span>`:""}${chartLink("trade",t.trade_id,t.symbol)} <span>Closed ${esc(t.closed_at_ms?new Date(t.closed_at_ms).toLocaleString():"—")}</span></div></div><div class="history-metrics">${historyMetric("Entry",n(t.entry_price))}${historyMetric("Exit",n(exitEvent?.price))}${historyMetric("Initial SL",n(t.initial_stop))}${historyMetric("Margin",usd(t.margin_usd))}${historyMetric("Net realized P&L",usd(usesExecutionLedger(t.strategy_revision)?t.net_realized_pnl:t.realized_pnl),moneyClass(usesExecutionLedger(t.strategy_revision)?t.net_realized_pnl:t.realized_pnl))}${historyMetric("Gross realized P&L",usd(t.gross_realized_pnl))}${historyMetric("Entry fee",usd(t.entry_fee))}${historyMetric("Exit fees",usd(t.exit_fees))}${historyMetric("Total fees",usd(t.total_fees))}${historyMetric("Duration",duration)}${historyMetric("TP Hits",tpHits)}${historyMetric("Opened",opened)}</div><details class="history-more" data-history-id="${esc(t.trade_id)}" ${openTrades.has(String(t.trade_id))?"open":""}><summary>More details · scores, BTC SMA and full event log</summary><div class="history-extra">${historyMetric("OB Score",n(t.ob_score))}${historyMetric("Direction Score",n(t.direction_score))}${historyMetric("Total Score",n(t.total_score))}${usesExecutionLedger(t.strategy_revision)?historyMetric("Estimated Fees",usd(t.estimated_fees))+historyMetric("Realized RR",n(t.realized_rr)+"R")+historyMetric("Fee Status",t.fee_status||"ESTIMATED"):""}${["1h","4h","1d"].map(tf=>historyMetric("BTC SMA "+tf,btcSmaText(b,tf))).join("")}</div><div class="history-events">${eventText}</div></details></article>`;}).join("");
+const setupCards=setupPageRows.map(x=>{const events=Array.isArray(x.events)?x.events:[],eventText=events.map(e=>`${esc(e.event_type)} · ${e.timestamp_ms?new Date(e.timestamp_ms).toLocaleString():""}`).join("<br>")||"No events";return `<article class="setup-history-card"><div class="history-trade-head"><div><span class="history-symbol">${chartSymbol("setup",x.ob_id,x.symbol)}</span> <b class="${x.direction==="LONG"?"long":"short"}">${esc(x.direction||"—")}</b></div><div class="history-meta">${status(x.status)}${chartLink("setup",x.ob_id,x.symbol)} <span>${x.created_at_ms?new Date(x.created_at_ms).toLocaleString():"—"}</span></div></div><div class="history-metrics">${historyMetric("OB Range",`${n(x.ob_low)} – ${n(x.ob_high)}`)}${historyMetric("Entry",n(x.entry))}${historyMetric("OB Score",n(x.score))}${historyMetric("Direction Score",n(x.direction_score))}${historyMetric("Total Score",n(x.total_score))}</div><details class="history-more" data-history-id="${esc(x.ob_id)}" ${openTrades.has(String(x.ob_id))?"open":""}><summary>Setup event details</summary><div class="history-events">${eventText}</div></details></article>`;}).join("");
     const cards = isTrade ? tradeCards : setupCards;
     container.innerHTML = `<div class="${isTrade ? "history-trade-list" : "setup-history-list"}">${cards || '<div class="empty">No history</div>'}</div>`;
     const controls = document.createElement("div");
@@ -976,7 +1076,7 @@ async function refresh(force=false){
   if(force||now-lastEquityRefresh>=15000){
    jobs.push(loadEquityHistory().then(()=>{lastEquityRefresh=Date.now();}));
   }
-  const signalsVisible=$("signals").classList.contains("active");
+  const signalsVisible=$("signals").classList.contains("active")||$("watchlist").classList.contains("active");
   if(force||(signalsVisible&&now-lastSignalsRefresh>=signalRefreshMs)){
    jobs.push(loadSignals().then(()=>{lastSignalsRefresh=Date.now();}));
   }
@@ -1078,7 +1178,6 @@ async function loadLab(){
   }catch(e){if(request===labRequest)out.textContent="Lab could not load. Please refresh.";}
 }
 $("labReload").onclick=loadLab;
-$("tabs").addEventListener("click",e=>{const b=e.target.closest("[data-page]");if(!b)return;document.querySelectorAll("nav button").forEach(x=>x.classList.toggle("active",x===b));document.querySelectorAll(".page").forEach(x=>x.classList.toggle("active",x.id===b.dataset.page));if(b.dataset.page==="lab")loadLab();watchHistory(b.dataset.page==="history");if(b.dataset.page==="history")loadHistoryPage("setups");if(b.dataset.page==="signals"&&Date.now()-lastSignalsRefresh>=signalRefreshMs)loadSignals().then(()=>{lastSignalsRefresh=Date.now();});});
 $("refresh").onclick=()=>refresh(true);$("signalReload").onclick=()=>loadSignals().then(()=>{lastSignalsRefresh=Date.now();});$("activeReload").onclick=()=>loadTrades();$("historyReload").onclick=()=>{loadHistory();};
 $("historyDownload").onclick=()=>{const params=new URLSearchParams();const from=$("historyStart").value;const to=$("historyEnd").value;if(from)params.set("start_ms",String(new Date(from).getTime()));if(to)params.set("end_ms",String(new Date(to).getTime()));if(from&&to&&new Date(to)<new Date(from)){alert("End date must be after start date.");return;}window.location.href="/api/v961/history/export"+(params.toString()?"?"+params.toString():"");};
 updateUtcClock();setInterval(updateUtcClock,1000);

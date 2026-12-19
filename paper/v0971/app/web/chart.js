@@ -1,8 +1,14 @@
 "use strict";
 
-const element = id => document.getElementById(id);
-const query = new URLSearchParams(location.search);
-const kind = query.get("kind"), id = query.get("id");
+// Shared by the dashboard tab and existing direct chart URLs.
+window.mountMcoreChart = function(root, record, visible = true, onSelect) {
+const embedded = root !== document;
+const isVisible = () => visible && !document.hidden;
+const element = id => root.getElementById(id);
+const query = new URLSearchParams(embedded
+  ? {kind:record.kind, id:record.id, interval:record.kind === "trade" ? "15m" : "1h"}
+  : location.search);
+let kind = query.get("kind"), id = query.get("id");
 const library = window.LightweightCharts;
 const status = element("status");
 const colors = {reward:"#25be91", risk:"#f16579", entry:"#a9c5e8", ob:"#b795ee"};
@@ -11,7 +17,7 @@ const decimal = value => new Intl.NumberFormat("en-US", {
   useGrouping:false, maximumFractionDigits:20,
 }).format(value);
 const durations = {"15m":900,"1h":3600,"4h":14400,"1d":86400};
-function priceFormat(tick, entry) {
+function priceFormat(tick, entry, fixed = false) {
   const size = Number(tick);
   const knownTick = Number.isFinite(size) && size > 0;
   let digits = Math.min(20, Math.max(2, 4 - Math.floor(Math.log10(Math.abs(entry) || 1))));
@@ -19,7 +25,7 @@ function priceFormat(tick, entry) {
     const [mantissa, exponent = "0"] = size.toString().split("e");
     digits = Math.min(20, Math.max(0, (mantissa.split(".")[1]?.length ?? 0) - Number(exponent)));
   }
-  const format = new Intl.NumberFormat("en-US", {useGrouping:false, maximumFractionDigits:digits});
+  const format = new Intl.NumberFormat("en-US", {useGrouping:false, minimumFractionDigits:fixed && knownTick ? digits : 0, maximumFractionDigits:digits});
   return {type:"custom", formatter:value => known(value) ? format.format(value) : "—",
     minMove:knownTick ? size : 10 ** -digits};
 }
@@ -28,7 +34,7 @@ const bar = candle => ({...candle, time: candle.timestamp / 1000});
 
 if (!library) status.textContent = "The chart library could not load.";
 else if (!["setup","trade"].includes(kind) || !id) status.textContent = "Chart record is missing.";
-else start();
+else return start();
 
 function start() {
   const plot = element("plot"), canvas = element("shade");
@@ -64,6 +70,23 @@ function start() {
   const markers = library.createSeriesMarkers(candles, []);
   const bars = new Map();
   let live, state, cursor, version, liveVersion, timer, request, finished, before;
+  const high = element("candle-high"), low = element("candle-low");
+  let rangePrice, hoveredTime, previousHigh, previousLow;
+  function showRange(item) {
+    if (!rangePrice || (previousHigh === item?.high && previousLow === item?.low)) return;
+    previousHigh = item?.high;
+    previousLow = item?.low;
+    high.textContent = rangePrice(previousHigh);
+    low.textContent = rangePrice(previousLow);
+  }
+  chart.subscribeCrosshairMove(event => {
+    const item = event.seriesData.get(candles);
+    hoveredTime = item?.time;
+    showRange(item);
+  });
+  function refreshRange() {
+    showRange(live && hoveredTime === live.time ? live : bars.get(hoveredTime));
+  }
   let lines = [], zones = [], frame;
   let entry, firstTarget, lastTarget, initial, positionStart;
   let overlays=null, overlaySeries=[], overlayLines=[], overlayMarkers=[], overlayZones=[], overlayProfile=null;
@@ -126,16 +149,19 @@ function start() {
     }
     element("indicator-light-note").textContent=signalEvidence?.scores?"Blue = points earned at signal · White = no points · "+state.direction:"Signal score evidence unavailable";
   }
+  let recordVersion = 0;
   async function loadSignalEvidence(){
     if(signalEvidence||signalEvidencePending||!state)return;
+    const versionAtStart = recordVersion;
     signalEvidencePending=true;
     try{
       const response=await fetch("/api/chart/"+kind+"/"+encodeURIComponent(id)+"/indicators?snapshot=signal",{cache:"no-store"});
       if(!response.ok)throw Error("Signal evidence unavailable");
       const data=await response.json();
+      if(versionAtStart !== recordVersion)return;
       if(data.scores)signalEvidence=data;
       paintLights();renderOverlays();
-    }catch{paintLights()}finally{signalEvidencePending=false;}
+    }catch{if(versionAtStart === recordVersion)paintLights()}finally{if(versionAtStart === recordVersion)signalEvidencePending=false;}
   }
   const countdown=element("candle-countdown"), countdownTimes=element("countdown-times");
   let clockOffset=null, clockSampleAt=0, countdownSecond=-1, countdownInterval="";
@@ -154,6 +180,7 @@ function start() {
     }
   }
   function updateCountdown(){
+    if (!isVisible()) return;
     if(!state){countdown.hidden=true;return;}
     const now=Date.now()-(clockOffset??0);
     const second=Math.floor(now/1000);
@@ -170,11 +197,11 @@ function start() {
     countdown.hidden=false;
   }
   setInterval(updateCountdown,250);
-  document.addEventListener("visibilitychange",()=>{if(!document.hidden)updateCountdown();});
+  document.addEventListener("visibilitychange",()=>{if(isVisible())updateCountdown();});
   function updateTitle(){
     if(!state)return;
     const symbol=String(state.symbol||"").replace(/-SWAP-USDT$/i,"");
-    document.title=symbol+" · "+(known(titlePrice)?decimal(titlePrice):"—")+(titleFresh?"":" · STALE");
+    if (!embedded) document.title=symbol+" · "+(known(titlePrice)?decimal(titlePrice):"—")+(titleFresh?"":" · STALE");
     updateCountdown();
   }
   function line(points,color,title,curved=false,style=0){
@@ -301,10 +328,10 @@ function start() {
     if(!state?.active || !live || !lastTick || !feedFresh) return;
     if(time(lastTick.stamp)!==live.time) return; // wait for authoritative open at rollover
     live={...live,high:Math.max(live.high,lastTick.high),low:Math.min(live.low,lastTick.low),close:lastTick.price};
-    candles.update(live); redraw(); showFeed();
+    candles.update(live); refreshRange(); redraw(); showFeed();
   }
   function connectFeed(){
-    if(!state || document.hidden){closeFeed();return;}
+    if(!state || !isVisible()){closeFeed();return;}
     if(stream && streamSymbol===state.symbol)return;
     closeFeed(); streamSymbol=state.symbol;
     const source=new EventSource('/api/market/prices/stream?symbols='+encodeURIComponent(streamSymbol));
@@ -374,6 +401,10 @@ function start() {
     lastTarget = targets.at(-1);
     positionStart = state.opened_at_ms ?? state.created_at_ms;
     const format = priceFormat(state.tick, entry);
+    rangePrice = Number(state.tick) > 0 ? priceFormat(state.tick, entry, true).formatter
+      : value => known(value) ? decimal(value) : "—";
+    previousHigh = previousLow = null;
+    refreshRange();
     const price = format.formatter;
     candles.applyOptions({priceFormat:format});
     element("title").textContent = state.symbol + " · " + state.direction;
@@ -461,6 +492,10 @@ function start() {
       const item = document.createElement("a");
       item.href = "/chart?" + new URLSearchParams({kind:"trade", id:state.trade_id, interval});
       item.textContent = "Open linked trade chart";
+      if (embedded) item.onclick = event => {
+        event.preventDefault();
+        selectRecord("trade", String(state.trade_id), state.symbol);
+      };
       element("metrics").append(item);
     }
   }
@@ -571,7 +606,7 @@ function start() {
       if (request === controller) {
         request = null;
         older.disabled = false;
-        if (!document.hidden && !finished) timer = setTimeout(poll, 5000);
+        if (isVisible() && !finished) timer = setTimeout(poll, 5000);
       }
     }
   });
@@ -581,6 +616,8 @@ function start() {
     request = null;
     interval = selector.value;
     overlayRequest++;overlayKey=null;overlays=null;baseMarkers=[];clearOverlays();
+    hoveredTime = undefined;
+    showRange();
     bars.clear();
     state = live = cursor = version = liveVersion = before = null;
     finished = false;
@@ -599,7 +636,7 @@ function start() {
 
   async function poll() {
     clearTimeout(timer);
-    if (document.hidden || finished || request) return;
+    if (!isVisible() || finished || request) return;
     const controller = new AbortController();
     request = controller;
     const params = new URLSearchParams();
@@ -619,20 +656,210 @@ function start() {
     } finally {
       if (request === controller) {
         request = null;
-        if (!document.hidden && !finished) timer = setTimeout(poll, 5000);
+        if (isVisible() && !finished) timer = setTimeout(poll, 5000);
       }
     }
   }
 
+  function selectRecord(nextKind, nextId, symbol) {
+    if (kind === nextKind && id === nextId) return;
+    kind = nextKind;
+    id = nextId;
+    recordVersion++;
+    signalEvidence = null;
+    signalEvidencePending = false;
+    titlePrice = null;
+    if (embedded) onSelect({kind,id,symbol});
+    else {
+      const url = new URL(location.href);
+      url.searchParams.set("kind", kind);
+      url.searchParams.set("id", id);
+      url.searchParams.set("interval", selector.value);
+      history.replaceState(null, "", url);
+      document.title = symbol;
+    }
+    selectInterval();
+    element("title").textContent = symbol;
+    for (const name of ["context","indicator-summary","indicator-lights","indicator-light-note","rsi-legend"])
+      element(name).replaceChildren();
+    updateCountdown();
+  }
+  const picker = setupPicker(selectRecord);
   selector.addEventListener("change", selectInterval);
   if (Object.hasOwn(durations,query.get("interval"))) {
     selector.value = interval = query.get("interval");
   }
   document.addEventListener("visibilitychange", () => {
-    if (document.hidden) suspend();
+    if (!isVisible()) suspend();
     else poll();
   });
   window.addEventListener("pagehide",suspend);
   window.addEventListener("pageshow",poll);
   poll();
+  return {
+    hide() {
+      if (!visible) return;
+      visible = false;
+      element("symbols").open = false;
+      suspend();
+      picker.pause();
+    },
+    show(next) {
+      const resume = !visible;
+      visible = true;
+      if (resume) picker.refresh();
+      if (next.kind !== kind || next.id !== id) selectRecord(next.kind, next.id, next.symbol);
+      else if (resume) {
+        if (state) connectFeed();
+        poll();
+      }
+    }
+  };
 }
+
+function setupPicker(selectRecord) {
+  const menu = element("symbols"), toggle = menu.querySelector("summary");
+  const groups = [element("positions"), element("signals")];
+  const books = new Map(), nodes = new Map();
+  let rows = [[], []], fee, source, subscription, generation, offset = Infinity;
+  let polling, timer, staleList = false;
+
+  function subscribe(symbols) {
+    const key = symbols.join(",");
+    if (key === subscription) return;
+    source?.close();
+    subscription = key;
+    books.clear();
+    if (!key) return;
+    const stream = new EventSource("/api/market/prices/stream?" +
+      new URLSearchParams({symbols:key, view:"book"}));
+    source = stream;
+    stream.onmessage = event => {
+      if (source !== stream) return;
+      try {
+        const frame = JSON.parse(event.data), sent = frame.sent_ms;
+        if (!frame.connected || !known(sent)) return books.clear();
+        if (generation !== frame.generation) books.clear();
+        generation = frame.generation;
+        offset = Math.min(offset, Date.now() - sent);
+        for (const [symbol, quote] of Object.entries(frame.quotes)) {
+          const [_, venue, received, bid, ask, type] = quote || [];
+          if (type !== "mid" || !known(bid) || !known(ask) || bid <= 0 || ask < bid ||
+              !known(received) || received > sent || (venue != null && !known(venue))) {
+            books.delete(symbol);
+            continue;
+          }
+          const stamp = Math.min(received, venue ?? received);
+          if (stamp >= (books.get(symbol)?.stamp ?? 0)) books.set(symbol, {bid, ask, stamp});
+        }
+      } catch { books.clear(); }
+    };
+    stream.onerror = () => {
+      if (source !== stream) return;
+      books.clear();
+      if (stream.readyState === EventSource.CLOSED) subscription = null;
+    };
+  }
+
+  async function refresh() {
+    if (!isVisible() || polling) return;
+    const controller = new AbortController();
+    polling = controller;
+    const timeout = setTimeout(() => controller.abort(), 8000);
+    try {
+      const [active, pending] = await Promise.all(["trades/active?display=true","setups"].map(async path => {
+        const response = await fetch("/api/v093/" + path, {cache:"no-store", signal:controller.signal});
+        if (!response.ok) throw Error();
+        return response.json();
+      }));
+      if (polling !== controller) return;
+      if (!Array.isArray(active.trades) || !Array.isArray(pending.setups)) throw Error();
+      rows = [active.trades, pending.setups.filter(x => x.status === "WAITING_1M_RETEST")];
+      fee = active.exit_fee_rate;
+      subscribe([...new Set(rows.flat().map(x => x.symbol))].sort());
+      staleList = false;
+    } catch {
+      if (polling === controller) staleList = true;
+    } finally {
+      clearTimeout(timeout);
+      if (polling === controller) {
+        polling = null;
+        element("list-warning").hidden = !staleList;
+        element("list-warning").textContent = "List stale · Retrying…";
+        paint();
+        timer = setTimeout(refresh, 5000);
+      }
+    }
+  }
+
+  function paint() {
+    if (!menu.open) return;
+    const now = Date.now() - offset, keep = new Set();
+    rows.forEach((items, group) => {
+      const box = groups[group], trade = group === 0;
+      const records = items.map(row => {
+        const key = (trade ? "trade:" : "setup:") + (trade ? row.trade_id : row.ob_id);
+        const long = row.direction === "LONG", book = books.get(row.symbol);
+        const fresh = book && now - book.stamp < 5000 && !staleList;
+        // Mark positions on exit, and measure setups on entry.
+        const useBid = trade ? long : !long;
+        const price = book && (useBid ? book.bid : book.ask);
+        const value = !fresh ? NaN : trade
+          ? ((price - row.entry_price) * (long ? 1 : -1) - price * fee) * row.remaining_quantity
+          : row.entry > 0 ? Math.abs(price - row.entry) / row.entry * 100 : NaN;
+        return {key, row, value, rank:known(value) ? value : Infinity};
+      });
+      if (!trade) records.sort((a,b) => a.rank - b.rank || a.key.localeCompare(b.key));
+      const count = box.previousElementSibling.querySelector("small");
+      if (count.textContent !== String(items.length)) count.textContent = items.length;
+      box.nextElementSibling.hidden = !!items.length || staleList;
+      records.forEach(({key,row,value}, i) => {
+        keep.add(key);
+        let button = nodes.get(key);
+        if (!button) {
+          button = document.createElement("button");
+          button.type = "button";
+          button.append(document.createElement("b"),document.createElement("span"),document.createElement("span"));
+          button.onclick = () => {
+            menu.open = false;
+            toggle.focus({preventScroll:true});
+            selectRecord(trade ? "trade" : "setup", String(trade ? row.trade_id : row.ob_id), row.symbol);
+          };
+          nodes.set(key, button);
+        }
+        const [name, side, metric] = button.children;
+        const label = row.symbol.replace(/-SWAP-USDT$/i,"");
+        const text = !known(value) ? "STALE" : trade
+          ? (value >= 0 ? "+$" : "−$") + Math.abs(value).toFixed(2)
+          : value > 0 && value < .005 ? "<0.01%" : value.toFixed(2) + "%";
+        if (name.textContent !== label) name.textContent = label;
+        if (side.textContent !== row.direction) side.textContent = row.direction;
+        if (side.className !== row.direction) side.className = row.direction;
+        if (metric.textContent !== text) metric.textContent = text;
+        const tone = !known(value) ? "stale" : !trade ? "" : value >= 0 ? "LONG" : "SHORT";
+        if (metric.className !== tone) metric.className = tone;
+        button.classList.toggle("current", key === kind + ":" + id);
+        if (box.children[i] !== button) box.insertBefore(button, box.children[i] || null);
+      });
+    });
+    for (const [key, node] of nodes) if (!keep.has(key)) { node.remove(); nodes.delete(key); }
+  }
+  menu.addEventListener("toggle", paint);
+  document.addEventListener("pointerdown", e => { if (!e.composedPath().includes(menu)) menu.open = false; });
+  menu.addEventListener("keydown", e => {
+    if (e.key === "Escape") { menu.open = false; toggle.focus(); }
+  });
+  function pause() {
+    clearTimeout(timer);
+    polling?.abort(); polling = null;
+    source?.close(); source = null; subscription = null; books.clear();
+  }
+  document.addEventListener("visibilitychange", () => !isVisible() ? pause() : refresh());
+  window.addEventListener("pagehide", pause);
+  window.addEventListener("pageshow", e => { if (e.persisted) refresh(); });
+  setInterval(() => { if (isVisible() && menu.open) paint(); }, 350);
+  refresh();
+  return {pause, refresh};
+}
+};
+if (document.getElementById("plot")) window.mountMcoreChart(document);
