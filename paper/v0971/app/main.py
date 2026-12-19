@@ -88,6 +88,11 @@ async def startup():
         old.set()
     ledger.history_listener = lambda: loop.call_soon_threadsafe(notify_history)
     ENGINE_RUNTIME["shutting_down"] = False
+    if NATIVE:
+        from app.trading.strategy_markers import record
+        marker = record()
+        if marker:
+            logger.info("Snapshot strategy activation: %s", marker)
     ENGINE_RUNTIME["task"] = asyncio.create_task(engine_supervisor())
     logger.info("M-CORE v0.971 startup complete; fresh strategy database initialized")
 
