@@ -1092,3 +1092,54 @@ def test_entry_filter_records_exact_cause(fresh, cause):
     assert details["previous_age_ms"] == now - t
     assert setup_row()["status"] == native.PENDING
     assert not service.list_v093_trades()
+
+
+@pytest.mark.parametrize("side",["LONG","SHORT"])
+def test_dynamic_migration_restart_and_ledger(fresh,monkeypatch,side):
+    from app.trading import dynamic as d, native_execution as ex
+    from app.trading.target_audit import read_plan
+    import json
+    arm_side(side)
+    sign=ex.sign_of(side)
+    monkeypatch.setattr(service,"get_evaluation_for_source",lambda *a:{
+        "long_score":80 if sign==1 else 10,"short_score":80 if sign==-1 else 10})
+    monkeypatch.setattr(service,"btc_snapshot",lambda *a:{"intervals":{"1h":{"status":"VALID"}},
+        "long_slots":3,"short_slots":3})
+    first=104 if sign==1 else 94
+    plan=(98 if sign==1 else 100,[first,first+sign*7,first+sign*14],5)
+    monkeypatch.setattr(ex,"structural_plan",lambda *a:(plan,None))
+    stamp=END+M+2
+    cross(side,stamp)
+    def tick(p,t):
+        ex.process_native_books({SYMBOL:(p,p,t,t)}, {},t,True,.25)
+    tick(first,stamp+1)
+    monkeypatch.setenv("MCORE_TARGET_ENGINE","C2")
+    d.init()
+    now=stamp+10
+    prices=[first+sign*i*3 for i in range(4)]
+    with service.get_db() as db:
+        row=next(iter(d.migration.active(db).values()))
+        assert row["target_index"]==1
+        key=row["trade_id"]
+    tick(prices[-1],now-1)
+    data=dict(trade_id=key,targets=prices,target_details=[dict(method="VOLATILITY")]*4)
+    policy=dict(filled=1,bucket=now//M,barriers=[first+sign*4],swings=[])
+    with service.get_db() as db:
+        assert not d.publish(db,row,None,data,policy,now,(prices[1],prices[1],now,now))
+    with service.get_db() as db:
+        assert d.publish(db,row,None,data,policy,now,(first,first,now,now))
+        assert d.migration.active(db)[key]=={**row,"targets_json":json.dumps(prices)}
+    d.init()
+    with service.get_db() as db:
+        assert d.policy_for(db,key)==policy
+        assert len(read_plan(db,row | {"targets_json":json.dumps(prices)})["target_methods"])==4
+        assert not d.publish(db,row,None,data,policy,now,(first,first,now,now))
+    tick(prices[1],now)
+    assert service._load_trade(key).target_index==1
+    tick(prices[1],now+1)
+    t=service._load_trade(key)
+    assert t.remaining_quantity==pytest.approx(row["remaining_quantity"]*.25)
+    assert t.stop==row["stop_loss"]
+    tick(prices[-1],now+2)
+    assert service._load_trade(key).target_index==4
+    assert service._load_trade(key).status=="ACTIVE"

@@ -4,7 +4,7 @@ import json
 
 def read_plan(db,trade):
     for (raw,) in db.execute("""SELECT details_json FROM v093_setup_events
-            WHERE ob_id=? AND event_type IN ('TRADE_ACTIVATED','HYBRID_TARGETS_UPDATED')
+            WHERE ob_id=? AND event_type IN ('TRADE_ACTIVATED','HYBRID_TARGETS_UPDATED','DYNAMIC_TARGETS_UPDATED')
             ORDER BY id DESC""",(trade["ob_id"],)):
         data=json.loads(raw)
         if data.get("trade_id")==trade["trade_id"]:

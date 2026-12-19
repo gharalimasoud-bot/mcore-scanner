@@ -71,6 +71,9 @@ async def startup():
     if NATIVE:
         from app.trading.native_setups import init_native_setup_schema
         init_native_setup_schema()
+        from app.trading import dynamic
+        if dynamic.enabled():
+            dynamic.init()
         lab_report.start()
     now_ms = time.time_ns() // 1_000_000
     expire_unactivated_setups(now_ms)

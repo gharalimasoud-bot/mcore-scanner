@@ -83,12 +83,15 @@ def structural_plan(symbol, ob, entry, now, margin, risk_fraction, target_contex
             from app.trading.smart_targets import choose_adaptive_targets
             targets,details,reason=choose_adaptive_targets(m15,h1,h4,daily,target_context.get("profile"),
                                         entry,sign,quantity,risk,target_context["gap"],now,
-                                        diagnostics=target_context.setdefault("target_rejections",[]))
+                                        diagnostics=target_context.setdefault("target_rejections",[]),
+                                        dynamic=target_context.setdefault("dynamic",{"filled":0}))
         else:
             targets,details=choose_targets(m15,h1,h4,daily,target_context.get("profile"),entry,sign,
                                            quantity,risk,target_context["gap"],now)
             reason="NO_C1_QUALIFIED_TP1"
         target_context["details"]=details
+        if targets and target_context.get("dynamic") is not None:
+            target_context["dynamic"]["bucket"]=now//M15
         if not targets:
             return None,reason or "NO_C2_QUALIFIED_TP1"
         return (stop,targets,risk),None
@@ -206,19 +209,38 @@ def execute_quote(trade, book, now, confirmed_stop=None, observations=None):
     # Pre-migration queued quotes can still stop a trade, never fill a new TP.
     if stamp<=getattr(trade,"targets_effective_after_ms",0):
         return []
+    policy=getattr(trade,"dynamic",None)
+    evidence=policy
+    if policy and stamp//M15 < policy.get("bucket",0):
+        evidence=policy.get("previous",policy)
     events=[]
     while trade.target_index<len(trade.targets) and sign*(price-trade.targets[trade.target_index])>=0:
         i=trade.target_index
-        quantity=(trade.remaining_quantity if i==len(trade.targets)-1
-                  else trade.initial_quantity*(.5 if i==0 else .25))
-        pnl=trade._close_fraction(min(1,quantity/trade.remaining_quantity),price)
+        before=trade.remaining_quantity
+        if policy is not None:
+            from app.trading.dynamic import partial
+            if i>=policy.get("new_from",0) and stamp<=policy.get("effective",0):
+                break
+            fraction=partial(trade.targets,i,sign,evidence["barriers"])
+        else:
+            quantity=before if i==len(trade.targets)-1 else trade.initial_quantity*(.5 if i==0 else .25)
+            fraction=min(1,quantity/before)
+        pnl=trade._close_fraction(fraction,price)
+        if policy is not None:
+            # The legacy helper rounds residual dust to zero.
+            trade.remaining_quantity=before*(1-fraction)
         trade.target_index+=1
         events.append({"type":f"TP{i+1}","timestamp":stamp,"price":price,"pnl":pnl,
             "target_index":trade.target_index,"cycle":1,"cycle_target":i+1,
+            "fraction_remaining_closed":fraction,"fill_quantity":before-trade.remaining_quantity,
             "closed_quantity":trade.initial_quantity-trade.remaining_quantity})
         if i==0 and trade.remaining_quantity>0:
             be=trade.entry*(sign+FEE_RATE)/(sign-FEE_RATE)
             event=_tighten(trade,be,stamp,"native_tp1_fee_adjusted_entry")
+            if event: events.append(event)
+        if policy is not None and i>=2:
+            from app.trading.dynamic import tighten
+            event=tighten(trade,stamp,evidence.get("swings",[]))
             if event: events.append(event)
         if trade.remaining_quantity==0:
             trade.status="TARGET HIT"
@@ -228,7 +250,10 @@ def execute_quote(trade, book, now, confirmed_stop=None, observations=None):
 
 
 def trail_active(now):
-    """Confirmed closed 15m pivots only; keep the original trade event journal."""
+    """Legacy trailing. Dynamic C2 manages closed pivots in its own worker."""
+    from app.trading.dynamic import enabled
+    if enabled():
+        return
     with ledger.get_db() as db:
         db.execute("BEGIN IMMEDIATE")
         rows=db.execute("""SELECT trade_id,symbol,opened_at_ms FROM v093_trades
@@ -372,11 +397,15 @@ def _activate(db,setup,price,book,now,risk_fraction,live=False,connected=lambda:
     ledger._record_setup_event(setup["ob_id"],"TRADE_ACTIVATED",stamp,
         {"trade_id":trade.trade_id,"entry":price,"margin_usd":margin,"initial_risk":risk,
          "targets":targets,"stop":stop,"execution_quote":"ASK" if sign==1 else "BID",
-         "lab_revision":ledger.STRATEGY_REVISION+("@C2-hybrid" if target_engine=="C2" else "@24c231e"),
+         "lab_revision":ledger.STRATEGY_REVISION+("@C2-dynamic" if target_engine=="C2" else "@24c231e"),
+         "dynamic":(target_context or {}).get("dynamic"),
          "target_engine":target_context["engine"] if target_context is not None else "LEGACY",
          "target_method":target_context["details"][0].get("method","STRUCTURAL") if target_context is not None and target_context.get("details") else "LEGACY",
          "target_rejections":(target_context or {}).get("target_rejections",[]),
          "target_details":target_context.get("details",[]) if target_context is not None else []})
+    if (target_context or {}).get("dynamic") is not None:
+        from app.trading.dynamic import store
+        store(db,trade.trade_id,target_context["dynamic"])
     ledger._save_trade(trade,stamp,[{"type":"INITIAL_STOP_SET","timestamp":stamp,"stop":stop,
         "risk":risk},{"type":"ENTRY","timestamp":stamp,"price":price}])
     if observations is not None:
@@ -438,6 +467,12 @@ def process_native_books(books, previous, now, entry_enabled, risk_fraction, lab
             last=db.execute("SELECT MAX(timestamp_ms) FROM v093_trade_events WHERE trade_id=?",(trade.trade_id,)).fetchone()[0]
             if last is not None and book[2]<=last:
                 continue
+            from app.trading.dynamic import enabled, policy_for
+            if enabled():
+                trade.dynamic=policy_for(db,trade.trade_id)
+                if trade.dynamic is None:
+                    # Migration pending. Stops and hard loss remain live.
+                    trade.targets_effective_after_ms=book[2]
             confirmation=confirmed_stop_close(db,trade,row["opened_at_ms"],book[2])
             if not connected():
                 break

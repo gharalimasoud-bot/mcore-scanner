@@ -1,20 +1,15 @@
-# C2 paper targets
+# C2 dynamic paper exits
 
-Each unfilled C2 slot checks structural candidates using the original 75/70/80 score floors, then confirmed wave extensions (1, 1.272, 1.618), then adaptive volatility. Recheck every candidate against its actual slot. Preserve earlier selections and skip invalid candidates. The separate C1 engine retains its original limits.
+Native C2 uses a rolling window of three pending targets. Every fill opens a new slot. There is no lifetime limit on target count or ATR distance. Previously published targets stay fixed during discovery. Recompute the evidence on each 15m close and refill after a fill using only closed candles. If no eligible price exists, keep the residual position under stop protection and retry on new closed evidence.
 
-C2 has **no ATR maximum**. All methods require at least 1, 2 and 3 hourly ATR from entry respectively, 0.5 ATR between targets, and net RR of at least 1, 1.5 and 2 including both fees. Volatility uses the nearest representable positive price meeting all constraints. Stop only when the next slot has no solution. Record per-method evidence and the reason for any dependent skip.
+For one-based target n use at least (n + 1) hourly ATR from entry and at least one current hourly ATR from the preceding target. The original structural score floors are 75, 70, 80 and net RR floors are 1, 1.5, 2 including fees. Reuse the third score band and RR floor after TP3. Try structural levels, then confirmed wave extensions (1, 1.272, 1.618), then the nearest feasible positive volatility price. The legacy selector without dynamic context remains available for historical replay.
 
-Both fallback methods stop at the nearest strong level ahead. A target must leave strictly more than 0.05 hourly ATR before the level, preserving the existing equality veto. The following evidence qualifies independently.
+## Barriers and execution
 
-* Raw range extreme from the existing combined closed windows.
-* Unswept previous UTC day or complete previous week high/low.
-* Opposing 1h or 4h order block, or equal highs/lows on those timeframes (at least two distinct swings within 0.1 hourly ATR).
-* External swing, encoded by extraction strength at least 12 on 1h or 15 on 4h.
+Preserve the C2 first-target path check including 0.05 ATR clearance and the existing structural front-run convention. Strong evidence includes the combined range extreme, unswept prior day or complete week extreme, opposing hourly or four-hour OB, equal levels on those timeframes and external swings (strength 12 or 15 respectively). From TP2 onwards a barrier changes the partial exit at the preceding target. Close 75% of remaining quantity if the barrier is strictly between the two known prices, otherwise 50%. The last known target also leaves a residual. Use executable bid for longs and ask for shorts. Discovery never fills orders.
 
-Internal single swings, 15m swings and equal levels, unfilled gaps, POC and value area boundaries cannot independently veto. These remain inputs to C1. A coincident strong level still blocks. PATH_BLOCKED reports the barrier kind and timeframe (1D on RANGE_EXTREME is the existing combined guard label).
+At TP1 tighten to fee-adjusted break-even. Keep it at TP2. At TPn for n >= 3, search the open price interval from TP(n-3) to TP(n-2), with TP0 representing entry. Use the newest confirmed post-entry 15m low for longs or high for shorts, falling back to the first boundary. Tighten only. Existing confirmed 15m breaches and immediate hard loss take priority.
 
-## Active paper migration
+## Migration and restart
 
-Keep the original activation event and executed target prefix. Recalculate from the latest closed sources, entry price, initial quantity and initial net risk. Recheck the live bid (long) or ask (short) and the entire active ledger immediately before updating. When the quote binds, require one more observed price increment using the finest decimal place in the closed 15m candles. Barriers already behind the executable price no longer block exits. Preserve the existing exit plan if no valid replacement exists.
-
-Run the one-time native migration only after deploying the quote watermark. It creates a verified online backup and atomically updates the trade and setup targets and appends HYBRID_TARGETS_UPDATED. Existing fills and trade accounting are never rewritten. The watermark prevents earlier queued quotes from filling revised targets. Entry-time replays do not use live quotes or lock any slots.
+The background worker migrates only positions without a dynamic policy. It waits for fresh executable evidence, checks original risk and locks executed prices and methods. It replaces only the pending suffix and records DYNAMIC_TARGETS_UPDATED in the same transaction as the policy and both price lists. A blocked replacement leaves no invalid exit armed. A quote at or before publication cannot fill newly published slots. Existing fills, quantity, fees, realized PNL and stop protection survive. Do not run the historical hybrid_migration standalone command for this version.

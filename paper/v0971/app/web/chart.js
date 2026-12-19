@@ -394,7 +394,7 @@ function start() {
   }
 
   function render() {
-    const targets = state.targets.slice(0, 8);
+    const targets = state.targets;
     entry = state.entry_price ?? state.entry;
     initial = state.initial_stop;
     firstTarget = targets[0];

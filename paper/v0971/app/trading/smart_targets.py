@@ -232,16 +232,25 @@ def strong_barrier(level):
 
 
 def fallback_targets(levels,h1,entry,sign,quantity,risk,atr,gap,diagnostics=None,
-                     *, candidates=(), locked=(), executable=None, quote_floor=None, context_error=None):
+                     *, candidates=(), locked=(), executable=None, quote_floor=None, context_error=None, dynamic=None):
     """Fill each open slot in priority order. Locked fills are never rescored."""
     selected=list(locked)
+    rolling=dynamic is not None
+    # Keep a rolling window, preserving all earlier prices and fill indices.
+    end=dynamic["filled"]+3 if rolling else 3
+    if rolling:
+        dynamic["barriers"]=sorted({x.price for x in levels if strong_barrier(x)
+            and isfinite(x.price) and x.price>0 and sign*(x.price-entry)>0},reverse=sign<0)
+    def limits(j):
+        return RR_MIN[min(j,2)],float(j+2) if rolling else MIN_D[j]
+
     def result(reason=None):
         return [x["price"] for x in selected],selected,None if selected else reason
 
     def reject_slot(j,reason,**values):
         if diagnostics is not None:
-            diagnostics.append(dict(target=j+1,reason=reason,min_rr=RR_MIN[j],min_atr=MIN_D[j],**values))
-            for k in range(j+2,4):
+            diagnostics.append(dict(target=j+1,reason=reason,min_rr=limits(j)[0],min_atr=limits(j)[1],**values))
+            for k in range(j+2,end+1):
                 diagnostics.append(dict(target=k,reason=f"TP{k-1}_UNAVAILABLE"))
         return result(reason)
 
@@ -256,14 +265,15 @@ def fallback_targets(levels,h1,entry,sign,quantity,risk,atr,gap,diagnostics=None
         return quantity*(sign*(p-entry)-FEE_RATE*(entry+p))/risk
 
     def blocked(p):
-        return barrier is not None and sign*(barrier.price-p)<=.05*atr
+        return (not rolling or j==0) and barrier is not None and sign*(barrier.price-p)<=.05*atr
 
     wave=None if context_error else projected_wave(h1,sign,entry,atr)
     projections=[] if not wave else [(wave[0]+sign*wave[1]*k,k) for k in (1.,1.272,1.618)]
-    for j in range(len(selected),3):
-        floor,minimum=RR_MIN[j],MIN_D[j]
+    for j in range(len(selected),end):
+        floor,minimum=limits(j)
+        band=min(j,2)
         previous=selected[-1]["price"] if selected else entry
-        spacing=atr*(.5 if j else 1.)
+        spacing=atr if rolling or not j else .5*atr
         attempts=[]
         def invalid(p,structural=False):
             if not isfinite(p) or p<=0 or sign*(p-entry)<=0:
@@ -283,14 +293,14 @@ def fallback_targets(levels,h1,entry,sign,quantity,risk,atr,gap,diagnostics=None
                 return f"PATH_BLOCKED_{barrier.kind.upper()}_{barrier.tf.upper()}"
             return None
 
-        for x in sorted(candidates,key=lambda x:(-x["scores"][j],x["distance_atr"])):
-            score=x["scores"][j]
-            why="SCORE" if score<FLOORS[j] else invalid(x["price"],True)
+        for x in sorted(candidates,key=lambda x:(-x["scores"][band],x["distance_atr"])):
+            score=x["scores"][band]
+            why="SCORE" if score<FLOORS[band] else invalid(x["price"],True)
             if not why:
                 selected.append({**x,"method":"STRUCTURAL","score":score,"target":j+1})
                 break
             attempts.append(dict(method="STRUCTURAL",price=x["price"],reason=why,
-                                 score=score,minimum=FLOORS[j]))
+                                 score=score,minimum=FLOORS[band]))
         if len(selected)>j:
             continue
         if not candidates:
@@ -357,7 +367,7 @@ def fallback_targets(levels,h1,entry,sign,quantity,risk,atr,gap,diagnostics=None
     return [x["price"] for x in selected],selected,None
 
 def choose_adaptive_targets(m15,h1,h4,daily,profile,entry,sign,quantity,risk,gap,now,
-                            diagnostics=None,*,locked=(),executable=None,quote_floor=None):
+                            diagnostics=None,*,locked=(),executable=None,quote_floor=None,dynamic=None):
     atr=st.atr(h1)
     if not atr or not isfinite(atr) or atr<=0:
         if diagnostics is not None:
@@ -376,4 +386,4 @@ def choose_adaptive_targets(m15,h1,h4,daily,profile,entry,sign,quantity,risk,gap
         if sign*(extreme-entry)>0:
             levels=levels+[Level(extreme,"range_extreme","1d",now,0,obstacle=5)]
     return fallback_targets(levels,h1,entry,sign,quantity,risk,atr,gap,diagnostics,
-                            candidates=candidates,locked=locked,executable=executable,quote_floor=quote_floor,context_error=error)
+                            candidates=candidates,locked=locked,executable=executable,quote_floor=quote_floor,context_error=error,dynamic=dynamic)

@@ -144,6 +144,7 @@ class DataEngine:
         self.ws_client = None
         self.ws_task = None
         self.live_prices = LivePrices()
+        self.dynamic_task = None
         self.check_task = None
         self.check_errors = 0
         self.last_check_error = None
@@ -476,6 +477,9 @@ class DataEngine:
         if self.equity_task:
             await asyncio.gather(self.equity_task, return_exceptions=True)
             self.equity_task = None
+        if self.dynamic_task:
+            await asyncio.gather(self.dynamic_task, return_exceptions=True)
+            self.dynamic_task = None
         if self.check_task:
             self.check_task.cancel()
             await asyncio.gather(self.check_task, return_exceptions=True)
@@ -1118,6 +1122,9 @@ class DataEngine:
         self.running = True
         self.flush_task = asyncio.create_task(self.flush_quotes())
         if NATIVE:
+            from app.trading import dynamic
+            if dynamic.enabled():
+                self.dynamic_task = asyncio.create_task(dynamic.monitor(self))
             self.execution_task = asyncio.create_task(self.native_execution_worker())
             from app.market.book_checks import monitor
             self.check_task = asyncio.create_task(monitor(self, verification_symbols))
