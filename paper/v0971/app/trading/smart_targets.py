@@ -265,7 +265,7 @@ def fallback_targets(levels,h1,entry,sign,quantity,risk,atr,gap,diagnostics=None
         return quantity*(sign*(p-entry)-FEE_RATE*(entry+p))/risk
 
     def blocked(p):
-        return (not rolling or j==0) and barrier is not None and sign*(barrier.price-p)<=.05*atr
+        return (not rolling or (j==0 and not dynamic.get("active_position"))) and barrier is not None and sign*(barrier.price-p)<=.05*atr
 
     wave=None if context_error else projected_wave(h1,sign,entry,atr)
     projections=[] if not wave else [(wave[0]+sign*wave[1]*k,k) for k in (1.,1.272,1.618)]

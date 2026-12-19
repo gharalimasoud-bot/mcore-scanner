@@ -140,3 +140,50 @@ def test_real_refresh_and_locked_prefix(sign,monkeypatch):
     row.update(targets_json=json.dumps(data["targets"]),target_index=2)
     more,_=d.prepare(row,activation,[x["method"] for x in data["target_details"]],policy,now,data["targets"][1])
     assert more["targets"][:-1]==data["targets"] and len(more["targets"])==5
+
+
+def test_entry_veto_is_not_an_active_exit_veto(sign):
+    levels=[st.Level(100+sign,"swing","1h",1,12)]
+    args=(levels,[],100,sign,1,.4,1,20)
+    assert st.fallback_targets(*args,dynamic={"filled":0})[2]=="C2_PATH_BLOCKED_SWING_1H"
+    policy=dict(filled=0,active_position=True)
+    prices,_,_=st.fallback_targets(*args,dynamic=policy)
+    assert len(prices)==3 and sign*(prices[0]-100)>=2
+    assert policy["barriers"]==[100+sign]
+
+
+def test_recover_only_audited_uncrossed_first(sign,monkeypatch):
+    import json,sqlite3
+    from app.strategy.ob_hybrid import Candle
+    now=20*st.DAY
+    first=100+sign*3
+    row=dict(symbol="X",trade_id="k",ob_id="o",entry_price=100,initial_quantity=5,
+             initial_stop=100-sign*2,opened_at_ms=now-5*st.TF["1h"],targets_json="[]",
+             target_index=0,direction=trade(sign).direction)
+    db=sqlite3.connect(":memory:")
+    db.execute("create table v093_setup_events(id integer primary key,ob_id,event_type,details_json)")
+    assert d.removed_first(db,row) is None
+    event=dict(trade_id="k",target_index=0,old_targets=[first],old_methods=["PROJECTED"],
+               targets=[],reason="C2_PATH_BLOCKED_SWING_1H")
+    db.execute("insert into v093_setup_events values(1,'o','DYNAMIC_TARGETS_UPDATED',?)",(json.dumps(event),))
+    prior=d.removed_first(db,row)
+    assert prior==(first,"PROJECTED")
+    assert d.removed_first(db,dict(row,target_index=1)) is None
+    assert d.removed_first(db,dict(row,trade_id="other")) is None
+    def series(tf):
+        return [Candle(now-i*st.TF[tf],100,101,99,100) for i in range(60,0,-1)]
+    monkeypatch.setattr(d.migration,"closed_source",lambda symbol,tf,*args:series(tf))
+    monkeypatch.setattr(d.migration,"load_closed_candles",lambda *a,**kw:series("1d"))
+    monkeypatch.setattr(d.migration,"compute_evaluation",lambda *a:dict(
+        long_score=50+sign*10,short_score=50-sign*10,target_profile=None))
+    activation=dict(initial_risk=-5*ex.net_per_unit(100,row["initial_stop"],sign))
+    data,_=d.prepare(row,activation,[],{},now,100,prior)
+    assert data["targets"][0]==first and data["target_details"][0]["method"]=="PROJECTED"
+    assert sign*(data["targets"][1]-first)>=2
+    assert data["changes"][0]["reason"]=="PRESERVED_ACTIVE_TP1"
+    for mark in (first,first+sign):
+        new,_=d.prepare(row,activation,[],{},now,mark,prior)
+        assert sign*(new["targets"][0]-mark)>0
+    existing=dict(row,targets_json=json.dumps([first]))
+    kept,_=d.prepare(existing,activation,["PROJECTED"],None,now,100)
+    assert kept["targets"][0]==first

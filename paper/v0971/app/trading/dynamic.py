@@ -2,6 +2,7 @@
 import asyncio
 import json
 import logging
+from math import isfinite
 import os
 import time
 
@@ -79,15 +80,39 @@ def refresh_stop(row, now):
                 ledger._save_trade(trade,now,[event])
 
 
-def prepare(row, activation, methods, prior, now, mark):
+def removed_first(db, row):
+    """Recover only a pending TP1 removed by the earlier barrier migration."""
+    if row["target_index"] or json.loads(row["targets_json"]):
+        return None
+    event=db.execute("""SELECT details_json FROM v093_setup_events
+        WHERE ob_id=? AND event_type='DYNAMIC_TARGETS_UPDATED'
+        ORDER BY id DESC LIMIT 1""",(row["ob_id"],)).fetchone()
+    if event:
+        data=json.loads(event[0])
+        if (data.get("trade_id")==row["trade_id"] and data.get("target_index")==0
+                and data.get("targets")==[] and data.get("old_targets")
+                and (data.get("reason") or "").startswith("C2_PATH_BLOCKED_")):
+            return data["old_targets"][0], (data.get("old_methods") or ["LEGACY"])[0]
+    return None
+
+
+def prepare(row, activation, methods, prior, now, mark, removed=None):
     filled = row["target_index"]
     old = json.loads(row["targets_json"])
     keep = filled if prior is None else len(old)
-    policy = dict(filled=filled, bucket=now//M15)
+    policy = dict(filled=filled, bucket=now//M15, active_position=True)
+    # Grandfather the original pending TP1, never a new fill or a crossed quote.
+    first = (old[0],methods[0]) if old and prior is None else removed
+    sign = ex.sign_of(row["direction"])
+    restore = (not filled and not keep and first is not None and isfinite(first[0])
+               and first[0]>0 and sign*(first[0]-mark)>0
+               and sign*(first[0]-row["entry_price"])>0)
     def select(m15, *args, **kw):
         policy["swings"] = closed_swings(row,m15,now)
         kw["locked"] = [dict(price=p, method=methods[i], target=i+1, executed=i<filled)
                         for i,p in enumerate(old[:keep])]
+        if restore:
+            kw["locked"].append(dict(price=first[0],method=first[1],target=1,executed=False))
         return targets.choose_adaptive_targets(m15, *args, dynamic=policy, **kw)
     data = migration.plan(row, activation, now, mark, selector=select)
     if "barriers" not in policy:
@@ -97,6 +122,8 @@ def prepare(row, activation, methods, prior, now, mark):
                             new=data["targets"][i] if i<len(data["targets"]) else None,
                             reason="EXECUTED_LOCKED" if i<filled else "DYNAMIC_DISCOVERY")
                        for i in range(max(len(old),len(data["targets"])))]
+    if restore:
+        data["changes"][0]["reason"]="PRESERVED_ACTIVE_TP1"
     return data, policy
 
 
@@ -161,7 +188,8 @@ def refresh(engine):
             symbol=row["symbol"]
             with ledger.get_db() as db:
                 prior=policy_for(db,key)
-                if prior and (prior.get("bucket"),prior["filled"])==(now//M15,row["target_index"]):
+                removed=removed_first(db,row)
+                if prior and not removed and (prior.get("bucket"),prior["filled"])==(now//M15,row["target_index"]):
                     continue
                 activation=migration.original(db,row)
                 methods=read_plan(db,row)["target_methods"]
@@ -172,7 +200,7 @@ def refresh(engine):
             if not ex.quote_valid(book,now):
                 continue
             mark=book[0 if row["direction"]=="LONG" else 1]
-            data,policy=prepare(row,activation,methods,prior,now,mark)
+            data,policy=prepare(row,activation,methods,prior,now,mark,removed)
             if not engine.running or generation!=engine.connection_generation:
                 continue
             with ledger.get_db() as db:
