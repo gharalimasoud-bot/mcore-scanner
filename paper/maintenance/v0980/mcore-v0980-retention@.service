@@ -1,0 +1,15 @@
+[Unit]
+Description=M-CORE native paper storage %i
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -B /usr/local/lib/mcore-v0980-retention/retention.py %i
+UMask=0077
+Nice=15
+IOSchedulingClass=idle
+NoNewPrivileges=yes
+ProtectHome=yes
+PrivateTmp=yes
+ProtectSystem=full
+TimeoutStartSec=30min

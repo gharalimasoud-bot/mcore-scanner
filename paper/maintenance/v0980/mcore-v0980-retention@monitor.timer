@@ -1,0 +1,9 @@
+[Unit]
+Description=Hourly native M-CORE disk checks
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+
+[Install]
+WantedBy=timers.target

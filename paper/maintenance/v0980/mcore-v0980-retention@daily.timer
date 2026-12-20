@@ -1,0 +1,9 @@
+[Unit]
+Description=Verified daily M-CORE backups and expired test copies
+
+[Timer]
+OnCalendar=*-*-* 02:15:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target
