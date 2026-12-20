@@ -140,6 +140,19 @@ class ToobitClient:
         await self.client.aclose()
 
 
+STABLE_BASES = frozenset("""
+USDC USDT USDE DAI USDS USDD USD1 FDUSD TUSD BUSD PYUSD USDP GUSD FRXUSD SFRXUSD
+LUSD SUSD USDB USDF USDR USDG USDT0 USDC.E USDBC USDE.E SUSDE SDAI SUSDS
+USDX USD0 USDY USDM USDSO USDO USDTB USDU USDFI RLUSD CRVUSD GHO MIM
+DOLA UST USTC EURC EURT EURS EURI AEUR EUROC IDRT XSGD XUSD USUALUSD
+USDJ USDD2 USDDOLD USDZ USDCET USDCB USDQ USDTZ USDCN USDH USAT
+""".split())
+
+
+def stable_base(symbol):
+    return str(symbol).upper().partition("-")[0] in STABLE_BASES
+
+
 def is_crypto_usdt_contract(contract: dict[str, Any]) -> bool:
     categories = {
         str(item).strip().lower()
@@ -160,6 +173,9 @@ def is_crypto_usdt_contract(contract: dict[str, Any]) -> bool:
         and contract.get("inverse") is False
         and str(contract.get("symbol", "")).endswith("-SWAP-USDT")
         and not contract.get("isRwa", False)
+        and not stable_base(contract.get("symbol"))
+        and not any(x.replace(" ", "").replace("-", "").replace("_", "") in
+                    {"stable", "stablecoin", "stablecoins"} for x in categories)
         and not categories.intersection(excluded_categories)
     )
 

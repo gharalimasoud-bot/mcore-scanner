@@ -482,6 +482,9 @@ def process_native_books(books, previous, now, entry_enabled, risk_fraction, lab
         for row in waiting:
             setup=dict(row)
             symbol = setup["symbol"]
+            from app.exchange.toobit import stable_base
+            if stable_base(symbol):
+                continue
             book, prior = books[symbol], previous.get(symbol)
             stamp = book[2]
             clock = time.time_ns()//1_000_000 if live else now

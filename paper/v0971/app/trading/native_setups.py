@@ -151,7 +151,10 @@ def confirm_hourly(now):
         setups = db.execute("""SELECT * FROM ob_setups
             WHERE status=? AND native_confirmation_cursor_ms IS NOT NULL
             ORDER BY created_at_ms,ob_id""", (PENDING,)).fetchall()
+        from app.exchange.toobit import stable_base
         for row in setups:
+            if stable_base(row["symbol"]):
+                continue
             s = dict(row)
             ob = service._ob_from_row(s)
             if hourly_validity(db, s, min(now, s["expires_at_ms"])) == "INVALIDATED":
