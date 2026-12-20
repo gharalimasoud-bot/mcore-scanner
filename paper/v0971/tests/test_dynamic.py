@@ -149,7 +149,7 @@ def test_entry_veto_is_not_an_active_exit_veto(sign):
     policy=dict(filled=0,active_position=True)
     prices,_,_=st.fallback_targets(*args,dynamic=policy)
     assert len(prices)==3 and sign*(prices[0]-100)>=2
-    assert policy["barriers"]==[100+sign]
+    assert policy["barriers"]==[]
 
 
 def test_recover_only_audited_uncrossed_first(sign,monkeypatch):
@@ -187,3 +187,39 @@ def test_recover_only_audited_uncrossed_first(sign,monkeypatch):
     existing=dict(row,targets_json=json.dumps([first]))
     kept,_=d.prepare(existing,activation,["PROJECTED"],None,now,100)
     assert kept["targets"][0]==first
+
+
+@pytest.mark.parametrize("kind,tf,strength,allowed", [
+    ("ob","1d",0,True), ("ob","4h",13,True), ("swing","4h",15,True),
+    ("period","1d",14,True), ("period","1w",15,True),
+    ("swing","4h",8,False), ("swing","1h",12,False), ("ob","1h",11,False),
+    ("equal","4h",15,False), ("equal","1h",10,False), ("range_extreme","1d",0,False),
+    ("fvg","4h",9,False)])
+def test_exit_only_barriers(sign,kind,tf,strength,allowed):
+    level=st.Level(100+sign*2.5,kind,tf,1,strength)
+    policy={"filled":0,"active_position":True}
+    st.fallback_targets([level],[],100,sign,1,.4,1,20,dynamic=policy)
+    assert d.partial([100+sign*2,100+sign*3],0,sign,policy["barriers"]) == (.75 if allowed else .5)
+
+
+def test_daily_ob_closed_opposite_and_exit_only(sign):
+    def bar(i,o,h,l,c):
+        if sign < 0:
+            o,h,l,c = 200-o,200-l,200-h,200-c
+        return st.st.Candle(i*st.DAY,o,h,l,c,1)
+    rows=[bar(i,100,101,99,100) for i in range(24)]
+    rows[18]=bar(18,100,101,93,99)
+    rows[22]=bar(22,102,105,101,104)
+    rows[23]=bar(23,103,104,89,90)
+    now=24*st.DAY
+    level=st.daily_exit_ob(rows,sign,now)
+    assert level and level.price==100+sign
+    assert st.daily_exit_ob(rows,-sign,now) is None
+    assert st.daily_exit_ob(rows,sign,now-1) is None
+    policy={"filled":0}
+    args=([],[],100,sign,1,.4,1,20)
+    assert st.fallback_targets(*args,dynamic=policy,daily_ob=level)==st.fallback_targets(*args,dynamic={"filled":0})
+    assert policy["barriers"]==[100+sign]
+    assert d.partial([100+.5*sign,100+2*sign],0,sign,policy["barriers"])==.75
+    rows.append(bar(24,100,107,99,106))
+    assert st.daily_exit_ob(rows,sign,now+st.DAY) is None

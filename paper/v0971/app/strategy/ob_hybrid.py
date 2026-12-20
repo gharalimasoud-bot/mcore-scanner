@@ -40,8 +40,8 @@ def net_target_prices(reference: float, stop: float, sign: float, fee_rate: floa
 
 LEVERAGE = 10.0
 
-SWING_MIN_ATR = {"1m": 0.5, "5m": 0.7, "15m": 0.8, "1h": 1.0, "4h": 1.0}
-TIMEFRAME_MS = {"1m": 60_000, "5m": 300_000, "15m": 900_000, "1h": 3_600_000, "4h": 14_400_000}
+SWING_MIN_ATR = {"1m": 0.5, "5m": 0.7, "15m": 0.8, "1h": 1.0, "4h": 1.0, "1d": 1.0}
+TIMEFRAME_MS = {"1m": 60_000, "5m": 300_000, "15m": 900_000, "1h": 3_600_000, "4h": 14_400_000, "1d": 86_400_000}
 
 
 @dataclass(frozen=True)

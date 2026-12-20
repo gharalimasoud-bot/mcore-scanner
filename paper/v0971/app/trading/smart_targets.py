@@ -231,15 +231,39 @@ def strong_barrier(level):
     )
 
 
+EXIT_RULE = "external4h-ob4h1d-prevdayweek"
+
+
+def exit_barrier(level):
+    """Only these levels affect the fraction closed. Admission uses strong_barrier."""
+    return ((level.kind == "period" and level.tf in ("1d", "1w"))
+            or (level.kind == "ob" and level.tf in ("4h", "1d"))
+            or (level.kind == "swing" and level.tf == "4h" and level.strength >= 15))
+
+
+def daily_exit_ob(daily, sign, now):
+    today = now // DAY * DAY
+    if not daily or daily[-1].timestamp != today - DAY or any(
+            b.timestamp - a.timestamp != DAY for a, b in zip(daily, daily[1:])):
+        return None
+    bos = st.detect_recent_bos(list(_key(daily)), "1d", 24)
+    if bos and bos.direction == ("SHORT" if sign == 1 else "LONG"):
+        price = bos.ob_candle.low if sign == 1 else bos.ob_candle.high
+        return Level(price, "ob", "1d", bos.candle.timestamp, 0)
+    return None
+
+
 def fallback_targets(levels,h1,entry,sign,quantity,risk,atr,gap,diagnostics=None,
-                     *, candidates=(), locked=(), executable=None, quote_floor=None, context_error=None, dynamic=None):
+                     *, candidates=(), locked=(), executable=None, quote_floor=None, context_error=None, dynamic=None, daily_ob=None):
     """Fill each open slot in priority order. Locked fills are never rescored."""
     selected=list(locked)
     rolling=dynamic is not None
     # Keep a rolling window, preserving all earlier prices and fill indices.
     end=dynamic["filled"]+3 if rolling else 3
     if rolling:
-        dynamic["barriers"]=sorted({x.price for x in levels if strong_barrier(x)
+        dynamic["exit_rule"] = EXIT_RULE
+        exit_levels = [*levels, daily_ob] if daily_ob is not None else levels
+        dynamic["barriers"]=sorted({x.price for x in exit_levels if exit_barrier(x)
             and isfinite(x.price) and x.price>0 and sign*(x.price-entry)>0},reverse=sign<0)
     def limits(j):
         return RR_MIN[min(j,2)],float(j+2) if rolling else MIN_D[j]
@@ -386,4 +410,5 @@ def choose_adaptive_targets(m15,h1,h4,daily,profile,entry,sign,quantity,risk,gap
         if sign*(extreme-entry)>0:
             levels=levels+[Level(extreme,"range_extreme","1d",now,0,obstacle=5)]
     return fallback_targets(levels,h1,entry,sign,quantity,risk,atr,gap,diagnostics,
+                            daily_ob=daily_exit_ob(daily,sign,now) if dynamic is not None else None,
                             candidates=candidates,locked=locked,executable=executable,quote_floor=quote_floor,context_error=error,dynamic=dynamic)

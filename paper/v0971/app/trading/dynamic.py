@@ -189,7 +189,7 @@ def refresh(engine):
             with ledger.get_db() as db:
                 prior=policy_for(db,key)
                 removed=removed_first(db,row)
-                if prior and not removed and (prior.get("bucket"),prior["filled"])==(now//M15,row["target_index"]):
+                if prior and prior.get("exit_rule")==targets.EXIT_RULE and not removed and (prior.get("bucket"),prior["filled"])==(now//M15,row["target_index"]):
                     continue
                 activation=migration.original(db,row)
                 methods=read_plan(db,row)["target_methods"]
