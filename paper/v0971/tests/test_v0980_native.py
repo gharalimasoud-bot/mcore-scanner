@@ -176,7 +176,7 @@ def test_main_full_lifecycle_persistence(fresh,monkeypatch):
     add("15m",END)
     native.confirm_hourly(END+M)
     stamp=END+M+2
-    monkeypatch.setattr(service,"get_evaluation_for_source",lambda *a:{"long_score":50,"short_score":40,"long_breakdown":{}})
+    monkeypatch.setattr(service,"get_evaluation_for_source",lambda *a:{"long_score":70,"short_score":40,"long_breakdown":{}})
     monkeypatch.setattr(service,"btc_snapshot",lambda *a:{"intervals":{tf:{"status":"VALID"} for tf in ("1h","4h","1d")},"long_slots":3,"short_slots":1})
     monkeypatch.setattr(execution,"structural_plan",lambda *a:((98, [104,108,112], 5.9),None))
     prev={SYMBOL:(99.4,99.5,stamp-1,stamp-1)}
@@ -1143,3 +1143,30 @@ def test_dynamic_migration_restart_and_ledger(fresh,monkeypatch,side):
     tick(prices[-1],now+2)
     assert service._load_trade(key).target_index==4
     assert service._load_trade(key).status=="ACTIVE"
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("score,reason", [
+    (59.99, "ENTRY_DIR_BELOW_60"), (60, None), (80, None), (80.01, "ENTRY_DIR_ABOVE_80")
+])
+def test_entry_dir_range_independent_of_setup(fresh, monkeypatch, side, score, reason):
+    from app.trading import native_execution as ex
+    arm_side(side)
+    with database.get_db() as db:
+        db.execute("UPDATE ob_setups SET direction_score=91")
+    monkeypatch.setattr(service, "get_evaluation_for_source", lambda *a: {
+        "long_score": score if side == "LONG" else 10,
+        "short_score": score if side == "SHORT" else 10})
+    monkeypatch.setattr(service, "btc_snapshot", lambda *a: {
+        "intervals":{"1h":{"status":"VALID"}}, "long_slots":3, "short_slots":3})
+    plan = (98,[104],5) if side == "LONG" else (100,[94],5)
+    monkeypatch.setattr(ex, "structural_plan", lambda *a: (plan, None))
+    cross(side, END+M+2)
+    row = setup_row()
+    assert row["direction_score"] == 91
+    if reason:
+        assert row["status"] == native.PENDING and row["native_entry_reason"] == reason
+    else:
+        assert row["status"] == "ACTIVE"
+        with database.get_db() as db:
+            assert db.execute("SELECT direction_score FROM v093_trades").fetchone()[0] == score

@@ -330,6 +330,11 @@ def _activate(db,setup,price,book,now,risk_fraction,live=False,connected=lambda:
     direction=setup["direction"]
     if not direction_still_dominant(evaluation,direction):
         return _entry_reject(db,setup,"DIRECTION_NOT_DOMINANT" if evaluation else "EVALUATION_MISSING",stamp,{"long":(evaluation or {}).get("long_score"),"short":(evaluation or {}).get("short_score")})
+    # The setup floor applies to the original score. Check the latest closed hour separately.
+    entry_dir = evaluation[direction.lower()+"_score"]
+    if not 60 <= entry_dir <= 80:
+        reason = "ENTRY_DIR_BELOW_60" if entry_dir < 60 else "ENTRY_DIR_ABOVE_80"
+        return _entry_reject(db,setup,reason,stamp,{"direction_score":entry_dir})
     active=db.execute("SELECT * FROM v093_trades WHERE status='ACTIVE'").fetchall()
     used=[r for r in active if not ledger.native_capacity_released(r["direction"],r["entry_price"],r["stop_loss"],r["target_index"])]
     if len(used)>=MAX_POSITIONS:
@@ -396,8 +401,9 @@ def _activate(db,setup,price,book,now,risk_fraction,live=False,connected=lambda:
         (stamp,margin,trade.trade_id,stop,stamp,json.dumps(targets),setup["ob_id"]))
     ledger._record_setup_event(setup["ob_id"],"TRADE_ACTIVATED",stamp,
         {"trade_id":trade.trade_id,"entry":price,"margin_usd":margin,"initial_risk":risk,
-         "targets":targets,"stop":stop,"execution_quote":"ASK" if sign==1 else "BID",
-         "lab_revision":ledger.STRATEGY_REVISION+("@C2-dynamic" if target_engine=="C2" else "@24c231e"),
+         "targets":targets,"stop":stop,"entry_direction_score":entry_dir,"setup_direction_score":setup["direction_score"],
+         "execution_quote":"ASK" if sign==1 else "BID",
+         "lab_revision":ledger.STRATEGY_REVISION+("@C2-dynamic-DIR60-80" if target_engine=="C2" else "@24c231e"),
          "dynamic":(target_context or {}).get("dynamic"),
          "target_engine":target_context["engine"] if target_context is not None else "LEGACY",
          "target_method":target_context["details"][0].get("method","STRUCTURAL") if target_context is not None and target_context.get("details") else "LEGACY",
