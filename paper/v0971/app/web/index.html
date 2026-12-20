@@ -650,7 +650,7 @@ function updateUtcClock(){
 }
 async function loadOverview(){
  const [d,setupData,activeData,closedData]=await Promise.all([api("/api/v093/overview"),api("/api/v093/setups"),api("/api/v093/trades/active"),api("/api/v093/trades/history")]);
- const btc=d.btc_sma_snapshot||{},limits=d.slot_limits||{LONG:5,SHORT:5};
+ const btc=d.btc_sma_snapshot||{},limits=d.slot_limits||{};
  const waitingRows=(setupData.setups||[]).filter(x=>["WAITING_5M_CONFIRMATION","WAITING_1M_RETEST"].includes(x.status));
  const waitingLong=waitingRows.filter(x=>x.direction==="LONG").length,waitingShort=waitingRows.filter(x=>x.direction==="SHORT").length;
  const allTrades=[...(activeData.trades||[]),...(closedData.trades||[])];
@@ -659,7 +659,7 @@ async function loadOverview(){
  const winPct=performanceTotal?wins/performanceTotal*100:0,lossPct=performanceTotal?losses/performanceTotal*100:0;
  const longCount=Number(d.open_long||0),shortCount=Number(d.open_short||0),positionTotal=longCount+shortCount;
  const longPct=positionTotal?longCount/positionTotal*100:0,shortPct=positionTotal?shortCount/positionTotal*100:0;
- const totalSlots=Number(limits.LONG||0)+Number(limits.SHORT||0),totalTrades=Number(d.closed_trades||0)+Number(d.active_positions||0);
+ const totalSlots=limits.LONG==null||limits.SHORT==null?null:Number(limits.LONG)+Number(limits.SHORT),totalTrades=Number(d.closed_trades||0)+Number(d.active_positions||0);
  const metric=(label,value,cls="")=>`<div class="overview-metric"><div class="label">${esc(label)}</div><div class="value ${cls}">${esc(value)}</div></div>`;
  const btcLive=d.btc_price==null?"—":"$"+n(d.btc_price);
  const btcMove=priceMovement(previousBtcPrice,d.btc_price);
@@ -677,7 +677,7 @@ async function loadOverview(){
     <div class="overview-metric"><div class="label">Total Trades</div><div class="value">${n(totalTrades)}</div><div class="winloss-meta"><span class="positive">Long ${n(totalLong)}</span><span class="negative">Short ${n(totalShort)}</span></div><div class="position-bar" role="img" aria-label="${totalLong} long and ${totalShort} short trades"><i class="long-fill" style="width:${totalTrades?totalLong/totalTrades*100:0}%"></i><i class="short-fill" style="width:${totalTrades?totalShort/totalTrades*100:0}%"></i></div></div>
     <div class="overview-metric"><div class="label">Waiting Setups</div><div class="value">${n(waitingRows.length)}</div><div class="winloss-meta"><span class="positive">Long ${n(waitingLong)}</span><span class="negative">Short ${n(waitingShort)}</span></div><div class="position-bar" role="img" aria-label="${waitingLong} long and ${waitingShort} short waiting setups"><i class="long-fill" style="width:${waitingRows.length?waitingLong/waitingRows.length*100:0}%"></i><i class="short-fill" style="width:${waitingRows.length?waitingShort/waitingRows.length*100:0}%"></i></div></div>
     <div class="overview-metric"><div class="label">Active Positions</div><div class="value">${n(d.active_positions)}</div><div class="position-sides"><span class="positive">Long ${n(longCount)}</span><span class="negative">Short ${n(shortCount)}</span></div><div class="position-bar" role="img" aria-label="${longCount} long and ${shortCount} short active positions"><i class="long-fill" style="width:${longPct}%"></i><i class="short-fill" style="width:${shortPct}%"></i></div></div>
-    <div class="overview-metric"><div class="label">Capacity / Slot Used</div><div class="value">${n(d.active_trades)} / ${n(totalSlots)}</div><div class="slot-lines"><span class="negative">Short (${n(d.active_short_trades)} / ${n(limits.SHORT)})</span><span class="positive">Long (${n(d.active_long_trades)} / ${n(limits.LONG)})</span>${d.capacity_status?`<span>Remaining L/S: ${n(d.capacity_status.remaining.long)} / ${n(d.capacity_status.remaining.short)}</span><span>Excess L/S: ${n(d.capacity_status.excess.long)} / ${n(d.capacity_status.excess.short)}</span>`:""}</div></div>
+    <div class="overview-metric"><div class="label">Entry slots used / limit</div><div class="value">${n(d.active_trades)} / ${n(totalSlots)}</div><div class="slot-lines"><span class="positive">Long (${n(d.active_long_trades)} / ${n(limits.LONG)})</span><span class="negative">Short (${n(d.active_short_trades)} / ${n(limits.SHORT)})</span>${d.capacity_status?`<span>Remaining L/S: ${n(d.capacity_status.remaining.long)} / ${n(d.capacity_status.remaining.short)}</span><span>Excess L/S: ${n(d.capacity_status.excess.long)} / ${n(d.capacity_status.excess.short)}</span>`:""}</div></div>
    </div>
   </section>`;
  const upnl=Number(d.unrealized_pnl_usd||0),rpnl=Number(d.realized_pnl_usd||0);

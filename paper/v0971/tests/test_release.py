@@ -239,19 +239,6 @@ def test_pending_cycle_restart_candle_replay_and_live_fallback(fresh):
 def test_dynamic_slot_allocation(five, fifteen, hour, distance, expected, monkeypatch):
     from app.trading import paper_risk
 
-    if NATIVE:
-        hourly = {
-            tf: {"status": "VALID", "direction": direction, "distance_percent": distance}
-            for tf, direction in zip(("1h", "4h", "1d"), (five, fifteen, hour))
-        }
-        slots = slot_allocation(hourly)
-        expected_native = (2, 2)
-        if five == fifteen == hour:
-            expected_native = (3, 1) if five == "BULLISH" else (1, 3)
-        assert (slots["long_slots"], slots["short_slots"]) == expected_native
-        assert slots["alignment"] == ("FULL" if five == fifteen == hour else "FALLBACK")
-
-    # Retain all original distance boundaries for the legacy allocator.
     monkeypatch.setattr(paper_risk, "NATIVE", False)
     intervals = {
         interval: {"status": "VALID", "direction": direction, "distance_percent": distance}

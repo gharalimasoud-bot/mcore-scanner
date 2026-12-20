@@ -162,11 +162,79 @@ def test_hard_loss_uses_executable_bid():
     assert e[0]["price"]==94 and t.remaining_quantity==0
     assert t.realized_pnl < -12.5
 
-def test_native_slots():
-    bullish={tf:{"status":"VALID","direction":"BULLISH"} for tf in ("1h","4h","1d")}
-    assert slot_allocation(bullish)["long_slots"]==3
-    assert slot_allocation(bullish)["short_slots"]==1
-    assert slot_allocation({})["long_slots"]==2
+@pytest.mark.parametrize("daily,four_hour,hour,expected", [
+    ("BULLISH", "BULLISH", "BULLISH", (4, 0)),
+    ("BULLISH", "BULLISH", "BEARISH", (2, 2)),
+    ("BULLISH", "BEARISH", "BULLISH", (3, 1)),
+    ("BULLISH", "BEARISH", "BEARISH", (1, 3)),
+    ("BEARISH", "BULLISH", "BULLISH", (3, 1)),
+    ("BEARISH", "BULLISH", "BEARISH", (1, 3)),
+    ("BEARISH", "BEARISH", "BULLISH", (2, 2)),
+    ("BEARISH", "BEARISH", "BEARISH", (0, 4)),
+])
+def test_native_slots(daily, four_hour, hour, expected):
+    intervals = {
+        tf: {"status": "VALID", "direction": direction}
+        for tf, direction in zip(("1d", "4h", "1h"), (daily, four_hour, hour))
+    }
+    slots = slot_allocation(intervals)
+    assert (slots["long_slots"], slots["short_slots"]) == expected
+    assert slots["long_slots"] + slots["short_slots"] == 4
+
+
+@pytest.mark.parametrize("hour", [
+    {"status": "VALID", "direction": "NEUTRAL"},
+    {"status": "MISSING"},
+    {"status": "INVALID"},
+    None,
+])
+def test_native_slots_fallback(hour):
+    intervals = {tf: {"status": "VALID", "direction": "BULLISH"} for tf in ("1d", "4h")}
+    if hour is not None:
+        intervals["1h"] = hour
+    slots = slot_allocation(intervals)
+    assert (slots["long_slots"], slots["short_slots"]) == (2, 2)
+    assert slots["alignment"] == "FALLBACK"
+
+
+def test_native_slot_reallocation_only_gates_new_entries(monkeypatch):
+    from app.trading import native_execution as execution
+
+    active = [
+        {"symbol": symbol, "direction": "LONG", "entry_price": 100,
+         "stop_loss": 90, "target_index": 0}
+        for symbol in ("A", "B", "C")
+    ]
+    active.append({"symbol": "D", "direction": "SHORT", "entry_price": 100,
+                   "stop_loss": 98, "target_index": 1})
+    original = [row.copy() for row in active]
+
+    class ActiveTrades:
+        def execute(self, query):
+            assert query == "SELECT * FROM v093_trades WHERE status='ACTIVE'"
+            return self
+
+        def fetchall(self):
+            return active
+
+    directions = {tf: {"status": "VALID", "direction": "BEARISH"}
+                  for tf in ("1d", "4h", "1h")}
+    monkeypatch.setattr(service, "btc_snapshot",
+                        lambda *_: dict(slot_allocation(directions), intervals=directions))
+    monkeypatch.setattr(execution, "_entry_reject", lambda db, setup, reason, *args: reason)
+    monkeypatch.setattr(execution, "quote_valid", lambda *_: False)
+
+    def try_entry(direction):
+        scores = {"long_score": 70, "short_score": 60}
+        if direction == "SHORT":
+            scores = {"long_score": 60, "short_score": 70}
+        monkeypatch.setattr(service, "get_evaluation_for_source", lambda *_: scores)
+        setup = {"score": 70, "direction_score": 70, "symbol": "NEW", "direction": direction}
+        return execution._activate(ActiveTrades(), setup, 100, (99, 100, END), END, 0.05)
+
+    assert try_entry("LONG") == "DIRECTION_CAPACITY_FULL"
+    assert try_entry("SHORT") == "ENTRY_QUOTE_STALE"
+    assert active == original
 
 
 def test_main_full_lifecycle_persistence(fresh,monkeypatch):
