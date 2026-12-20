@@ -234,7 +234,8 @@ def market_candles(symbol: str, interval: str = "1m", limit: int = Query(default
 
 @app.get("/api/v093/setups")
 def v093_setups():
-    items = list_v093_setups()
+    from app.exchange.toobit import stable_base
+    items = [r for r in list_v093_setups() if not stable_base(r["symbol"])]
     if NATIVE:
         engine = ENGINE_RUNTIME["engine"]
         now = time.time_ns() // 1_000_000
@@ -408,10 +409,11 @@ def v093_overview():
         activated = db.execute(
             "SELECT value FROM trading_meta WHERE key=?", (f"activated_at_ms:{STRATEGY_REVISION}",)
         ).fetchone()[0]
-        waiting = db.execute(
-            """SELECT COUNT(*) FROM ob_setups WHERE status IN ('WAITING_5M_CONFIRMATION','WAITING_1M_RETEST')
+        from app.exchange.toobit import stable_base
+        waiting = sum(1 for r in db.execute(
+            """SELECT symbol FROM ob_setups WHERE status IN ('WAITING_5M_CONFIRMATION','WAITING_1M_RETEST')
                AND created_at_ms>?""", (now_ms - SIGNAL_TTL_MS,)
-        ).fetchone()[0]
+        ) if not stable_base(r[0]))
         initial_row = db.execute(
             "SELECT value FROM trading_meta WHERE key='initial_equity'"
         ).fetchone()
