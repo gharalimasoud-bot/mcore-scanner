@@ -15,6 +15,31 @@ MODULES = ("native_execution", "native_setups", "native_retirement", "dynamic",
            "recovery", "v093_service")
 
 
+RELEASE_PREFIX = "strategy_release:"
+# Verified entries from before releases were explicitly tagged for the chart.
+HISTORICAL_RELEASES = {
+    "v0.980": "v0.980",
+    "v0.980-native-main": "v0.980-native-main",
+    "C2 adaptive TP1 · e76ec74": "C2 adaptive TP1 · e76ec74",
+    "C2 adaptive TP1/2/3 · b86bb1a": "C2 adaptive TP1/2/3 · b86bb1a",
+    "Single-use OB · first exit · 1H close · 1a5e0ab": "Single-use OB · first exit · 1H close · 1a5e0ab",
+    "C2 Hybrid · ATR floors 1/2/3 · 651267a": "C2 Hybrid · ATR floors 1/2/3 · 651267a",
+    "OB retries · 1H body >50% after 15m · badc12a": "OB retries · 1H body >50% after 15m · badc12a",
+    "C2 Dynamic · ATR 2/3/4+ · 50/75% exits · swing SL · 3a50fb6": "C2 Dynamic · ATR 2/3/4+ · 50/75% exits · swing SL · 3a50fb6",
+    "C2 · Entry-only barrier veto · Keep active TP1 · fa52f11": "C2 · Entry-only barrier veto · Keep active TP1 · fa52f11",
+    "C2 · Entry DIR 60–80 inclusive · Setup DIR ≥60 · Ledger corrected · 337b319a": "C2 · Entry DIR 60–80 inclusive · Setup DIR ≥60 · 337b319a",
+    "C2 · 75% exits: 4H external swing, 4H/1D OB, previous day/week · 884ef528": "C2 · 75% exits: 4H external swing, 4H/1D OB, previous day/week · 884ef528",
+    "Strategy · native_execution, native_setups · ccf7b215": "Exclude stablecoins from setups and entry · 5b064a4",
+    "Strategy · paper_risk · 9c608f5f": "BTC SMA50 entry slot allocation · 5e352db",
+}
+
+
+def snapshot_release(revision):
+    if revision.startswith(RELEASE_PREFIX):
+        return revision.removeprefix(RELEASE_PREFIX) or None
+    return HISTORICAL_RELEASES.get(revision)
+
+
 def signature(root=ROOT):
     files = [root / "trading" / (name + ".py") for name in MODULES]
     for folder in ("signals", "strategy"):
@@ -40,22 +65,18 @@ def record(current=None, stamp=None):
         label = None
         if row:
             previous = json.loads(row[0])
-            changed = sorted(k for k in current.keys() | previous.keys()
-                             if current.get(k) != previous.get(k))
-            stamp = time.time_ns() // 1_000_000 if stamp is None else stamp
-            title = current.get("release") if "release" in changed else None
-            if not title:
-                title = "Strategy · " + ", ".join(Path(k).stem for k in changed[:3])
-                if len(changed) > 3:
-                    title += f" +{len(changed)-3}"
-            code = hashlib.sha256(raw.encode()).hexdigest()[:8]
-            label = f"{title} · {code}"
-            key = "activated_at_ms:" + label
-            if db.execute("SELECT 1 FROM trading_meta WHERE key=?", (key,)).fetchone():
-                # Returning to a previous strategy is a new activation.
-                label += f" · {stamp}"
-            db.execute("INSERT INTO trading_meta(key,value) VALUES(?,?)",
-                       ("activated_at_ms:" + label, str(stamp)))
+            # Publish only a strategy release explicitly named in strategy_release.txt.
+            # A restart or a changed module alone does not establish a strategy change.
+            title = current.get("release")
+            if title and title != previous.get("release"):
+                stamp = time.time_ns() // 1_000_000 if stamp is None else stamp
+                code = hashlib.sha256(raw.encode()).hexdigest()[:8]
+                label = f"{title} · {code}"
+                key = "activated_at_ms:" + RELEASE_PREFIX + label
+                if db.execute("SELECT 1 FROM trading_meta WHERE key=?", (key,)).fetchone():
+                    label += f" · {stamp}"
+                    key = "activated_at_ms:" + RELEASE_PREFIX + label
+                db.execute("INSERT INTO trading_meta(key,value) VALUES(?,?)", (key, str(stamp)))
         db.execute("""INSERT INTO trading_meta(key,value) VALUES(?,?)
                       ON CONFLICT(key) DO UPDATE SET value=excluded.value""", (STATE, raw))
         return label

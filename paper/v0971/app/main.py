@@ -483,15 +483,19 @@ def v093_equity_history():
                ORDER BY CAST(value AS INTEGER), key"""
         ).fetchall()
     cutoff = int(cutoff_row[0]) if cutoff_row else None
+    from app.trading.strategy_markers import snapshot_release
+
+    activations = []
+    for row in rows:
+        revision = row["key"].partition(":")[2] or BASE_STRATEGY_REVISION
+        label = snapshot_release(revision) if NATIVE else revision
+        if label:
+            activations.append({"strategy_revision": label, "activated_at_ms": int(row["value"])})
     return {
         "snapshots": [dict(row, hour_start_ms=row["timestamp_ms"],
                            reconstructed=cutoff is not None and row["timestamp_ms"] <= cutoff)
                       for row in list_equity_snapshots()],
-        "activations": [
-            {"strategy_revision": row["key"].partition(":")[2] or BASE_STRATEGY_REVISION,
-             "activated_at_ms": int(row["value"])}
-            for row in rows
-        ],
+        "activations": activations,
     }
 
 

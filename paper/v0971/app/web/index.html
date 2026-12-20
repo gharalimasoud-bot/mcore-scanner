@@ -74,6 +74,9 @@ main{padding:22px 24px;max-width:1600px;margin:auto}.page{display:none}.page.act
 .position-panel .label{font-size:11px;color:var(--muted)}
 .position-panel .value{font-size:clamp(20px,2vw,27px);font-weight:800;margin-top:5px;font-variant-numeric:tabular-nums}
 .slot-lines{display:grid;grid-template-columns:1fr;gap:5px}
+.equity-intervals{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0}
+.equity-intervals button{padding:5px 10px;font-size:12px}
+.equity-intervals button[aria-pressed="true"]{border-color:var(--blue);color:var(--blue)}
 .pnl-snapshot{display:flex;flex-direction:column;align-items:stretch;gap:9px;margin-top:14px;max-width:320px}
 .pnl-snapshot-title{font-size:10px;font-weight:750;letter-spacing:.08em;color:var(--muted);text-transform:uppercase;margin-right:2px}
 .pnl-snapshot-item{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 14px;border-radius:9px;background:var(--panel2);border:1px solid var(--line);font-size:13px;min-height:54px}
@@ -276,6 +279,14 @@ main{padding:12px 18px;max-width:1700px}
 <div id="overviewCards" class="cards"></div>
 <div class="card equity-card">
 <div class="equity-heading"><div><div class="label">Whole Account Equity Curve</div><div class="muted small">Total equity change from initial balance · snapshots from installation onward</div></div><div id="equityCurrent" class="equity-current">—</div></div>
+<div id="equityIntervals" class="equity-intervals" role="group" aria-label="Snapshot interval">
+  <button type="button" value="1h" aria-pressed="true">1h</button>
+  <button type="button" value="6h" aria-pressed="false">6h</button>
+  <button type="button" value="12h" aria-pressed="false">12h</button>
+  <button type="button" value="1d" aria-pressed="false">1d</button>
+  <button type="button" value="1w" aria-pressed="false">1w</button>
+  <button type="button" value="1m" aria-pressed="false">1m</button>
+</div>
 <div class="equity-layout">
   <div class="equity-left">
     <div class="pnl-snapshot"><span class="pnl-snapshot-title">PNL Snapshot</span><div class="pnl-snapshot-item"><span>UPNL</span><strong id="overviewUpnl">—</strong></div><div class="pnl-snapshot-item"><span>RPNL</span><strong id="overviewRpnl">—</strong></div></div>
@@ -514,6 +525,30 @@ function mergeEquityPoints(points){
  for(const p of liveEquityPoints)merged.set(p.timestamp_ms,{...merged.get(p.timestamp_ms),...p});
  return [...merged.values()].sort((a,b)=>a.timestamp_ms-b.timestamp_ms).map(p=>({...p,live:p.timestamp_ms===liveEquityHour}));
 }
+const equityHourMs=3600000,equityDayMs=24*equityHourMs;
+const equityIntervalMs={"1h":equityHourMs,"6h":6*equityHourMs,"12h":12*equityHourMs,"1d":equityDayMs,"1w":7*equityDayMs};
+let equityInterval="1h";
+function equityBucket(timestamp,interval){
+ if(interval==="1m"){
+  const date=new Date(timestamp);
+  return date.getUTCFullYear()*12+date.getUTCMonth();
+ }
+ // Epoch day zero was Thursday. Offset three days for Monday-based UTC weeks.
+ return Math.floor((timestamp+(interval==="1w"?3*equityDayMs:0))/equityIntervalMs[interval]);
+}
+function sampleEquityPoints(points,interval){
+ const buckets=new Map();
+ for(const point of points)buckets.set(equityBucket(point.timestamp_ms,interval),point);
+ return [...buckets.values()];
+}
+$("equityIntervals").addEventListener("click",event=>{
+ const button=event.target.closest("button");
+ if(!button || button.value===equityInterval)return;
+ equityInterval=button.value;
+ for(const option of $("equityIntervals").querySelectorAll("button"))
+  option.setAttribute("aria-pressed",String(option===button));
+ showLiveEquity();
+});
 function showLiveEquity(){
  if(!equityView)return;
  equityView=[mergeEquityPoints(equityView[0]),equityView[1]];
@@ -526,7 +561,7 @@ function showLiveEquity(){
  for(const [id,value] of [["overviewUpnl",last.unrealized_pnl_usd],["overviewRpnl",last.realized_pnl_usd]]){
   $(id).textContent=usd(value);$(id).className=moneyClass(value);
  }
- $("equityMeta").textContent=points.length+" hourly points · "+(last.live?"LIVE · current UTC hour":"Awaiting current hour")+" · First: "+new Date(points[0].timestamp_ms).toLocaleString()+" · Latest: "+new Date(last.timestamp_ms).toLocaleString()+(points.some(p=>p.reconstructed)?" · Includes reconstructed ledger history":"");
+ $("equityMeta").textContent=sampleEquityPoints(points,equityInterval).length+" "+equityInterval+" points · "+(last.live?"LIVE · current UTC hour":"Awaiting current hour")+" · First: "+new Date(points[0].timestamp_ms).toLocaleString()+" · Latest: "+new Date(last.timestamp_ms).toLocaleString()+(points.some(p=>p.reconstructed)?" · Includes reconstructed ledger history":"");
 }
 async function pollLiveEquity(){
  if(liveEquityBusy||document.visibilityState!=="visible")return;
@@ -560,7 +595,8 @@ function updateEquityTooltip(){
 }
 equityCanvas.addEventListener("pointermove",event=>{equityPointer=event;updateEquityTooltip()});
 equityCanvas.addEventListener("pointerleave",()=>{equityPointer=null;updateEquityTooltip()});
-function drawEquityChart(points,activations){
+function drawEquityChart(history,activations){
+ const points=sampleEquityPoints(history,equityInterval);
  equityMarkerHits=[];
  if(!points.length)equityTooltip.hidden=true;
  const canvas=$("equityChart");if(!canvas)return;
@@ -572,9 +608,9 @@ function drawEquityChart(points,activations){
  ctx.font="11px -apple-system,BlinkMacSystemFont,Segoe UI,sans-serif";
  ctx.fillStyle="#9aabba";ctx.strokeStyle="#293747";ctx.lineWidth=1;
  if(!points.length&&!activations.length){ctx.fillText("No hourly equity snapshots yet.",left,Math.max(40,h/2));return;}
- const hourMs=3600000,last=points[points.length-1];
- const times=[...activations.map(marker=>marker.activated_at_ms),...points.map(point=>point.timestamp_ms)];
- const start=Math.min(...times),end=Math.max(...times)+Math.max(hourMs,(Math.max(...times)-start)*.01);
+ const last=points.at(-1);
+ const times=[...activations.map(marker=>marker.activated_at_ms),...history.map(point=>point.timestamp_ms)];
+ const start=Math.min(...times),end=Math.max(...times)+Math.max(equityHourMs,(Math.max(...times)-start)*.01);
  let min=0,max=0;
  for(const point of points){
   min=Math.min(min,point.change_percent);max=Math.max(max,point.change_percent);
@@ -592,7 +628,7 @@ function drawEquityChart(points,activations){
  ctx.beginPath();
  points.forEach((point,i)=>{
   const xx=x(point.timestamp_ms),yy=y(point.change_percent);
-  if(i===0 || point.hour_start_ms-points[i-1].hour_start_ms!==hourMs)ctx.moveTo(xx,yy);
+  if(i===0 || equityBucket(point.timestamp_ms,equityInterval)-equityBucket(points[i-1].timestamp_ms,equityInterval)!==1)ctx.moveTo(xx,yy);
   else ctx.lineTo(xx,yy);
  });
  ctx.strokeStyle="#7eb6ff";ctx.lineWidth=2.2;ctx.stroke();
@@ -636,7 +672,7 @@ async function loadEquityHistory(){
   const last=points[points.length-1],v=Number(last.change_percent)||0;
   $("equityCurrent").textContent=(v>0?"+":"")+v.toFixed(2)+"%";
   $("equityCurrent").className="equity-current "+(v>=0?"positive":"negative");
-  $("equityMeta").textContent=`${points.length.toLocaleString()} hourly points${points.some(p=>p.reconstructed)?" · Includes reconstructed ledger history":""} · First: ${new Date(points[0].timestamp_ms).toLocaleString()} · Latest: ${new Date(last.timestamp_ms).toLocaleString()}${d.ledger_first_ms==null?"":" · v0.962 from "+new Date(d.ledger_first_ms).toLocaleString()}`;
+  $("equityMeta").textContent=`${sampleEquityPoints(points,equityInterval).length.toLocaleString()} ${equityInterval} points${points.some(p=>p.reconstructed)?" · Includes reconstructed ledger history":""} · First: ${new Date(points[0].timestamp_ms).toLocaleString()} · Latest: ${new Date(last.timestamp_ms).toLocaleString()}${d.ledger_first_ms==null?"":" · v0.962 from "+new Date(d.ledger_first_ms).toLocaleString()}`;
  }else{
   $("equityCurrent").textContent="—";$("equityMeta").textContent="No hourly equity snapshots yet.";
  }
@@ -964,7 +1000,9 @@ const a=await api("/api/v093/trades/active?display=true");
 if(request < renderedActiveTradeRequest)return;
 renderedActiveTradeRequest = request;
 if(!Array.isArray(a?.trades))return;
-const active=a.trades;
+const active=[...a.trades].sort((first,second)=>
+ Number(first.target_index||0)-Number(second.target_index||0) ||
+ Number(second.opened_at_ms||0)-Number(first.opened_at_ms||0));
 updateWatch("trade",active);
 const activeRows=active.map(t=>{
 const tradeId=String(t.trade_id),isExpanded=expandedTradeEvents.has(tradeId),events=t.events||[];

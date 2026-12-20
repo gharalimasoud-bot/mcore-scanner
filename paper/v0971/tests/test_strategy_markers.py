@@ -18,10 +18,11 @@ def test_baseline_changes_restarts_and_rollbacks(tmp_path, monkeypatch):
     first = markers.record(b,40)
     assert first.startswith("New exits")
     assert markers.record(b,50) is None
-    assert "engine" in markers.record(c,60)
-    assert markers.record(b,70) != first
+    assert markers.record(c,60) is None
+    assert markers.record(b,70) is None
+    assert markers.record(a,80).startswith("start")
     with sqlite3.connect(path) as db:
-        assert db.execute("SELECT value FROM trading_meta WHERE key LIKE 'activated_at_ms:%' ORDER BY value").fetchall()==[("10",),("40",),("60",),("70",)]
+        assert db.execute("SELECT value FROM trading_meta WHERE key LIKE 'activated_at_ms:%' ORDER BY value").fetchall()==[("10",),("40",),("80",)]
 
 
 def test_automatic_detection(tmp_path,monkeypatch):
@@ -35,3 +36,12 @@ def test_automatic_detection(tmp_path,monkeypatch):
     assert old==markers.signature(tmp_path)
     module.write_text("distance=3")
     assert old!=markers.signature(tmp_path)
+
+def test_snapshot_shows_only_verified_strategy_releases():
+    assert markers.snapshot_release("strategy_release:New entry rules") == "New entry rules"
+    assert markers.snapshot_release("Strategy · native_execution, native_setups · ccf7b215") == "Exclude stablecoins from setups and entry · 5b064a4"
+    assert markers.snapshot_release("Strategy · storage maintenance · abc123") is None
+    assert markers.snapshot_release("v0.980-native-setup-preview") is None
+    assert markers.snapshot_release("Strategy · paper_risk · 9c608f5f") == "BTC SMA50 entry slot allocation · 5e352db"
+    corrected = "C2 · Entry DIR 60–80 inclusive · Setup DIR ≥60 · Ledger corrected · 337b319a"
+    assert markers.snapshot_release(corrected) == "C2 · Entry DIR 60–80 inclusive · Setup DIR ≥60 · 337b319a"
