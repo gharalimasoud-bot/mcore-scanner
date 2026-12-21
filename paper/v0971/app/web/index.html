@@ -106,7 +106,10 @@ main{padding:12px 18px;max-width:1700px}
 .winloss-meta,.position-sides,.slot-lines{font-size:10px;margin-top:4px;gap:5px}
 .winloss-bar,.position-bar{height:5px;margin-top:4px}
 .position-layout{gap:6px}.position-panel{padding:7px 9px}.position-panel .label{font-size:10px}.position-panel .value{font-size:19px;margin-top:2px}.slot-lines{display:flex;justify-content:space-between}
-.overview-secondary-row{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:6px}.overview-secondary-row .overview-metric{min-height:84px;display:flex;flex-direction:column;justify-content:center}.overview-secondary-row .overview-metric .value{font-size:clamp(14px,1.35vw,18px)}
+.overview-metric[data-overview-page]{text-align:left;white-space:normal;gap:0}
+.overview-metric[data-overview-page]:is(:hover,:focus-visible){border-color:var(--blue)}
+.overview-metric[data-overview-page] .position-bar{width:100%}
+.overview-secondary-row{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:6px}.overview-secondary-row .overview-metric{min-height:84px;display:flex;flex-direction:column;justify-content:center}.overview-secondary-row .overview-metric .value{font-size:clamp(14px,1.35vw,18px)}
 .equity-card{padding:9px 12px;margin-bottom:7px}.equity-heading{align-items:center}.equity-heading .muted{display:none}.equity-current{font-size:17px}
 .pnl-snapshot{margin:0;gap:6px}.pnl-snapshot-title{font-size:9px}.pnl-snapshot-item{padding:3px 7px;font-size:10px}.pnl-snapshot-item strong{font-size:11px}
 .chart-wrap{height:220px;margin-top:6px}.chart-wrap canvas{height:220px!important}
@@ -307,7 +310,7 @@ main{padding:12px 18px;max-width:1700px}
 </div>
 <div class="card"><div class="label">Strategy status</div><div id="strategyStatus" class="value" style="font-size:16px">Waiting for market data…</div><div class="muted small">Fresh signals only · no historical strategy replay · USD amounts</div></div>
 </section>
-<section id="watchlist" class="page"><div class="heading"><h1>Watchlist</h1><span class="muted small">Active trades and signals · One chart per symbol</span></div><div id="watchTable"></div></section>
+<section id="watchlist" class="page"><div class="heading"><h1>Watchlist</h1><span class="muted small">Awaiting 15m confirmation</span></div><div id="watchTable"></div></section>
 <section id="signals" class="page"><div class="heading"><h1>Order Block Signals</h1><button id="signalReload">Refresh</button></div><div id="signalTable"></div></section>
 <section id="active" class="page"><div class="heading"><h1>Active Trades</h1><button id="activeReload">Refresh</button></div><div id="activeTable"></div></section>
 <section id="history" class="page"><div class="heading"><h1>Trade History</h1><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><button id="historyReload">Refresh</button><button id="historyDownload">Download Excel</button></div></div><div class="card" style="display:flex;gap:12px;align-items:end;flex-wrap:wrap;margin-bottom:16px"><label>From (local)<br><input id="historyStart" type="datetime-local"></label><label>To (local)<br><input id="historyEnd" type="datetime-local"></label><span class="muted small">Leave dates empty to export all history. Failed setups remain in the Excel report.</span></div><div id="historyTable"></div><div class="heading" style="margin-top:26px"><h1>Setup History</h1></div><div class="muted small">Failed/rejected setups are retained in storage and Excel exports, but hidden from this screen.</div><div id="setupHistoryTable"></div></section>
@@ -340,6 +343,10 @@ function chartLink(kind, id, symbol, label="Chart"){
 function chartSymbol(kind, id, symbol){
   return chartLink(kind,id,symbol,String(symbol||"").replace(/-SWAP-USDT$/i,""));
 }
+const isApprovedSignal = setup => setup.status === "WAITING_1M_RETEST" && setup.retest_confirmed_at_ms != null;
+const isWaitingSetup = setup => setup.status === "WAITING_5M_CONFIRMATION" ||
+  (setup.status === "WAITING_1M_RETEST" && !isApprovedSignal(setup));
+
 function watchRecords(){
   const unique = new Map();
   for(const [kind,rows] of Object.entries(watchRows)){
@@ -357,11 +364,10 @@ function updateWatch(kind, rows){
   if($("chart").classList.contains("active") && !requestedChart) showChart();
 }
 function renderWatch(){
-  const records = watchRecords();
-  updateLiveTable($("watchTable"),["Symbol","Side","Source","Entry","Live price"],records.map(({kind,id,symbol,row})=>{
-    const trade = kind==="trade";
-    return [symbol,`<tr data-live-symbol="${esc(symbol)}"><td>${chartSymbol(kind,id,symbol)}</td><td class="${row.direction==="LONG"?"long":"short"}">${esc(row.direction)}</td><td>${trade?"Active":status(row.status)}</td><td>${n(trade?row.entry_price:row.entry)}</td><td>${livePriceCell}</td></tr>`];
-  }),"watch-table");
+  const records = watchRows.setup.filter(isWaitingSetup);
+  updateLiveTable($("watchTable"),["Symbol","Side","Source","Entry","Live price"],records.map(row=>[
+    row.ob_id,`<tr data-live-symbol="${esc(row.symbol)}"><td>${chartSymbol("setup",row.ob_id,row.symbol)}</td><td class="${row.direction==="LONG"?"long":"short"}">${esc(row.direction)}</td><td>${status(row.status)}</td><td>${n(row.entry)}</td><td>${livePriceCell}</td></tr>`
+  ]),"watch-table");
 }
 function chartAsset(path){
   return new Promise((resolve,reject)=>{
@@ -423,6 +429,11 @@ $("tabs").addEventListener("click",event=>{
   if(button)showPage(button.dataset.page);
 });
 document.querySelector("main").addEventListener("click",event=>{
+  const overviewCard=event.target.closest("[data-overview-page]");
+  if(overviewCard){
+    showPage(overviewCard.dataset.overviewPage);
+    return;
+  }
   const button=event.target.closest("[data-chart-kind]");
   if(!button)return;
   event.preventDefault();
@@ -687,14 +698,16 @@ function updateUtcClock(){
 async function loadOverview(){
  const [d,setupData,activeData,closedData]=await Promise.all([api("/api/v093/overview"),api("/api/v093/setups"),api("/api/v093/trades/active"),api("/api/v093/trades/history")]);
  const btc=d.btc_sma_snapshot||{},limits=d.slot_limits||{};
- const waitingRows=(setupData.setups||[]).filter(x=>["WAITING_5M_CONFIRMATION","WAITING_1M_RETEST"].includes(x.status));
- const waitingLong=waitingRows.filter(x=>x.direction==="LONG").length,waitingShort=waitingRows.filter(x=>x.direction==="SHORT").length;
+ const setups=setupData.setups||[];
+ const waitingRows=setups.filter(isWaitingSetup),approvedRows=setups.filter(isApprovedSignal);
  const allTrades=[...(activeData.trades||[]),...(closedData.trades||[])];
  const totalLong=allTrades.filter(x=>x.direction==="LONG").length,totalShort=allTrades.filter(x=>x.direction==="SHORT").length;
  const wins=Number(d.winning_trades||0),losses=Number(d.losing_trades||0),performanceTotal=wins+losses;
  const winPct=performanceTotal?wins/performanceTotal*100:0,lossPct=performanceTotal?losses/performanceTotal*100:0;
- const longCount=Number(d.open_long||0),shortCount=Number(d.open_short||0),positionTotal=longCount+shortCount;
- const longPct=positionTotal?longCount/positionTotal*100:0,shortPct=positionTotal?shortCount/positionTotal*100:0;
+ const longCount=Number(d.open_long||0),shortCount=Number(d.open_short||0);
+ const positionMetric=(label,page,total,long,short)=>`<button type="button" class="overview-metric" data-overview-page="${page}"><span class="label">${label}</span><span class="value">${n(total)}</span><span class="position-sides"><span class="positive">Long ${n(long)}</span><span class="negative">Short ${n(short)}</span></span><span class="position-bar" aria-hidden="true"><i class="long-fill" style="width:${total?long/total*100:0}%"></i><i class="short-fill" style="width:${total?short/total*100:0}%"></i></span></button>`;
+ const setupMetric=(label,page,rows)=>positionMetric(label,page,rows.length,
+  rows.filter(row=>row.direction==="LONG").length,rows.filter(row=>row.direction==="SHORT").length);
  const totalSlots=limits.LONG==null||limits.SHORT==null?null:Number(limits.LONG)+Number(limits.SHORT),totalTrades=Number(d.closed_trades||0)+Number(d.active_positions||0);
  const metric=(label,value,cls="")=>`<div class="overview-metric"><div class="label">${esc(label)}</div><div class="value ${cls}">${esc(value)}</div></div>`;
  const btcLive=d.btc_price==null?"—":"$"+n(d.btc_price);
@@ -711,8 +724,9 @@ async function loadOverview(){
    <div class="overview-secondary-row">
     <div class="overview-metric"><div class="label">Win Rate</div><div class="value">${Number(d.win_rate_percent||0).toFixed(2)}%</div><div class="winloss-meta"><span class="positive">Win ${wins}</span><span class="negative">Lose ${losses}</span></div><div class="winloss-bar" role="img" aria-label="${wins} wins and ${losses} losses"><i class="win" style="width:${winPct}%"></i><i class="lose" style="width:${lossPct}%"></i></div></div>
     <div class="overview-metric"><div class="label">Total Trades</div><div class="value">${n(totalTrades)}</div><div class="winloss-meta"><span class="positive">Long ${n(totalLong)}</span><span class="negative">Short ${n(totalShort)}</span></div><div class="position-bar" role="img" aria-label="${totalLong} long and ${totalShort} short trades"><i class="long-fill" style="width:${totalTrades?totalLong/totalTrades*100:0}%"></i><i class="short-fill" style="width:${totalTrades?totalShort/totalTrades*100:0}%"></i></div></div>
-    <div class="overview-metric"><div class="label">Waiting Setups</div><div class="value">${n(waitingRows.length)}</div><div class="winloss-meta"><span class="positive">Long ${n(waitingLong)}</span><span class="negative">Short ${n(waitingShort)}</span></div><div class="position-bar" role="img" aria-label="${waitingLong} long and ${waitingShort} short waiting setups"><i class="long-fill" style="width:${waitingRows.length?waitingLong/waitingRows.length*100:0}%"></i><i class="short-fill" style="width:${waitingRows.length?waitingShort/waitingRows.length*100:0}%"></i></div></div>
-    <div class="overview-metric"><div class="label">Active Positions</div><div class="value">${n(d.active_positions)}</div><div class="position-sides"><span class="positive">Long ${n(longCount)}</span><span class="negative">Short ${n(shortCount)}</span></div><div class="position-bar" role="img" aria-label="${longCount} long and ${shortCount} short active positions"><i class="long-fill" style="width:${longPct}%"></i><i class="short-fill" style="width:${shortPct}%"></i></div></div>
+    ${setupMetric("Waiting Setups","watchlist",waitingRows)}
+    ${setupMetric("Approved Signals","signals",approvedRows)}
+    ${positionMetric("Active Positions","active",Number(d.active_positions||0),longCount,shortCount)}
     <div class="overview-metric"><div class="label">Entry slots used / limit</div><div class="value">${n(d.active_trades)} / ${n(totalSlots)}</div><div class="slot-lines"><span class="positive">Long (${n(d.active_long_trades)} / ${n(limits.LONG)})</span><span class="negative">Short (${n(d.active_short_trades)} / ${n(limits.SHORT)})</span>${d.capacity_status?`<span>Remaining L/S: ${n(d.capacity_status.remaining.long)} / ${n(d.capacity_status.remaining.short)}</span><span>Excess L/S: ${n(d.capacity_status.excess.long)} / ${n(d.capacity_status.excess.short)}</span>`:""}</div></div>
    </div>
   </section>`;
@@ -726,7 +740,7 @@ async function loadOverview(){
  const improvement=d.strategy_improvement_at_ms?new Date(Number(d.strategy_improvement_at_ms)).toLocaleString():"—";
  const floors=d.setup_score_minimums;
  const scoreGates=floors?` · Direction ≥${floors.direction} · Raw OB ≥${floors.raw_ob} · Combined ≥${floors.combined}`:"";
- $("strategyStatus").textContent=`${strategyLabel(d.strategy_revision)} · 1H BOS · 15m confirmation · Live entry${scoreGates} · ${d.waiting_setups} setups waiting · ${d.active_positions} active positions · ${d.active_trades} capacity slots used · Last strategy improvement: ${improvement}`;
+ $("strategyStatus").textContent=`${strategyLabel(d.strategy_revision)} · 1H BOS · 15m confirmation · Live entry${scoreGates} · ${waitingRows.length} setups waiting · ${approvedRows.length} approved signals · ${d.active_positions} active positions · ${d.active_trades} capacity slots used · Last strategy improvement: ${improvement}`;
 }
 const directionHighlight = direction => direction==="LONG" ? "stage-long" : direction==="SHORT" ? "stage-short" : "";
 const timingSamples = window.mcoreBookTiming = [];
@@ -980,11 +994,10 @@ function updateLiveTable(container, headers, groups, classes) {
 }
 
 let signalRequest=0, renderedSignalRequest=0;
-async function loadSignals(){const request=++signalRequest;const d=await api("/api/v093/setups");if(request<renderedSignalRequest)return;renderedSignalRequest=request;if(!Array.isArray(d?.setups))return;const rows=d.setups;updateWatch("setup",rows);const openSignalIds=[...document.querySelectorAll("#signalTable details[open]")].map(el=>el.dataset.obId);expandedSignalDetails.clear();openSignalIds.forEach(id=>expandedSignalDetails.add(id));updateLiveTable($("signalTable"),["SYMBOL","SIDE","STATUS","OB RANGE","FIXED ENTRY","LIVE PRICE","DISTANCE","OB SCORE","DIRECTION SCORE","TOTAL SCORE","SCORE DETAILS","RETESTS","CREATED UTC","1H BOS CLOSE","15M CONFIRM","STOP","MARGIN"],rows.map(x=>{
- const awaitingEntry=x.status==="WAITING_1M_RETEST" && x.retest_confirmed_at_ms!=null;
- const rowClass=awaitingEntry ? directionHighlight(x.direction) : "";
+async function loadSignals(){const request=++signalRequest;const d=await api("/api/v093/setups");if(request<renderedSignalRequest)return;renderedSignalRequest=request;if(!Array.isArray(d?.setups))return;updateWatch("setup",d.setups);const rows=d.setups.filter(isApprovedSignal);const openSignalIds=[...document.querySelectorAll("#signalTable details[open]")].map(el=>el.dataset.obId);expandedSignalDetails.clear();openSignalIds.forEach(id=>expandedSignalDetails.add(id));updateLiveTable($("signalTable"),["SYMBOL","SIDE","STATUS","OB RANGE","FIXED ENTRY","LIVE PRICE","DISTANCE","OB SCORE","DIRECTION SCORE","TOTAL SCORE","SCORE DETAILS","RETESTS","CREATED UTC","1H BOS CLOSE","15M CONFIRM","STOP","MARGIN"],rows.map(x=>{
+ const rowClass=directionHighlight(x.direction);
  const entryBlock=x.native_entry_reason?`<div class="muted small" title="${esc(x.native_entry_reason_at_ms?new Date(x.native_entry_reason_at_ms).toISOString():"")}">Last block: ${esc(x.native_entry_reason.replaceAll("_"," "))}</div>`:"";
- return [x.ob_id, `<tr class="${rowClass}" data-live-symbol="${esc(x.symbol)}" data-live-entry="${esc(x.entry)}"><td><b>${chartSymbol("setup",x.ob_id,x.symbol)}</b></td><td class="${x.direction==="LONG"?"long":"short"}">${esc(x.direction)}</td><td>${awaitingEntry ? '<span class="tag">15m Confirmed · Awaiting Live Entry</span>' : status(x.status)}${entryBlock}</td><td>${n(x.ob_low)} – ${n(x.ob_high)}</td><td class="entry">${n(x.entry)}</td><td>${livePriceCell}</td><td data-live-distance>—</td><td>${n(x.score)}</td><td>${n(x.direction_score)}</td><td>${n(x.total_score)}</td><td><details data-ob-id="${esc(x.ob_id)}"><summary>${n(x.quality_score)} / 100 · full breakdown</summary><div class="performance-details">${Object.entries(x.score_parts||{}).map(([k,v])=>`<div>OB · ${esc(k.replaceAll('_',' '))}: <b>${(v==null?'—':typeof v==='object'?(v.earned_points??v.score)==null?'—':n(v.earned_points??v.score):typeof v==='number'?n(v):esc(String(v)))}</b></div>`).join('')}${directionDetails(x)}</div></details></td><td>${n(x.touch_count)}</td><td>${x.created_at_ms?new Date(x.created_at_ms).toISOString().replace("T"," ").slice(0,16):"—"}</td><td>${x.five_min_confirmed_at_ms?new Date(x.five_min_confirmed_at_ms).toISOString().replace("T"," ").slice(0,16):"—"}</td><td>${x.retest_confirmed_at_ms?new Date(x.retest_confirmed_at_ms).toISOString().replace("T"," ").slice(0,16):"—"}</td><td>${n(x.initial_stop)}</td><td>${usd(x.margin_usd)}${chartLink("setup",x.ob_id,x.symbol)}</td></tr>`];
+ return [x.ob_id, `<tr class="${rowClass}" data-live-symbol="${esc(x.symbol)}" data-live-entry="${esc(x.entry)}"><td><b>${chartSymbol("setup",x.ob_id,x.symbol)}</b></td><td class="${x.direction==="LONG"?"long":"short"}">${esc(x.direction)}</td><td><span class="tag">15m Confirmed · Awaiting Retest</span>${entryBlock}</td><td>${n(x.ob_low)} – ${n(x.ob_high)}</td><td class="entry">${n(x.entry)}</td><td>${livePriceCell}</td><td data-live-distance>—</td><td>${n(x.score)}</td><td>${n(x.direction_score)}</td><td>${n(x.total_score)}</td><td><details data-ob-id="${esc(x.ob_id)}"><summary>${n(x.quality_score)} / 100 · full breakdown</summary><div class="performance-details">${Object.entries(x.score_parts||{}).map(([k,v])=>`<div>OB · ${esc(k.replaceAll('_',' '))}: <b>${(v==null?'—':typeof v==='object'?(v.earned_points??v.score)==null?'—':n(v.earned_points??v.score):typeof v==='number'?n(v):esc(String(v)))}</b></div>`).join('')}${directionDetails(x)}</div></details></td><td>${n(x.touch_count)}</td><td>${x.created_at_ms?new Date(x.created_at_ms).toISOString().replace("T"," ").slice(0,16):"—"}</td><td>${x.five_min_confirmed_at_ms?new Date(x.five_min_confirmed_at_ms).toISOString().replace("T"," ").slice(0,16):"—"}</td><td>${x.retest_confirmed_at_ms?new Date(x.retest_confirmed_at_ms).toISOString().replace("T"," ").slice(0,16):"—"}</td><td>${n(x.initial_stop)}</td><td>${usd(x.margin_usd)}${chartLink("setup",x.ob_id,x.symbol)}</td></tr>`];
  }),"signals-compact");}
 let activeTradeRequest = 0, renderedActiveTradeRequest = 0;
 function planLines(t){
