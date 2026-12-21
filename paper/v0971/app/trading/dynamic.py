@@ -100,7 +100,8 @@ def removed_first(db, row):
 def prepare(row, activation, methods, prior, now, mark, removed=None, *, price_tick=None):
     filled = row["target_index"]
     old = json.loads(row["targets_json"])
-    keep = filled if prior is None else len(old)
+    rebuild = bool(prior and prior.get("rebuild_pending") == targets.TARGET_POLICY)
+    keep = filled if prior is None or rebuild else len(old)
     policy = dict(filled=filled, bucket=now//M15, active_position=True)
     # Grandfather the original pending TP1, never a new fill or a crossed quote.
     first = (old[0],methods[0]) if old and prior is None else removed
@@ -125,6 +126,10 @@ def prepare(row, activation, methods, prior, now, mark, removed=None, *, price_t
             raise ValueError("Dynamic targets collide on the price grid")
     if "barriers" not in policy:
         raise ValueError("Incomplete target context")
+    if rebuild:
+        if len(data["targets"]) < filled + 3:
+            raise ValueError("Incomplete replacement plan")
+        data["target_policy"] = targets.TARGET_POLICY
     data["old_methods"] = methods
     data["changes"] = [dict(target=i+1, old=old[i] if i<len(old) else None,
                             new=data["targets"][i] if i<len(data["targets"]) else None,
@@ -151,10 +156,11 @@ def publish(db, row, prior, data, policy, now, book, *, live=None, price_tick=No
     sign = ex.sign_of(row["direction"])
     old = json.loads(row["targets_json"])
     prices = data["targets"]
-    keep = row["target_index"] if prior is None else len(old)
+    rebuild = bool(prior and prior.get("rebuild_pending") == targets.TARGET_POLICY)
+    keep = row["target_index"] if prior is None or rebuild else len(old)
     if prices[:keep]!=old[:keep] or len(prices)<keep:
         raise ValueError("Attempted to change locked prices")
-    if prior is None or prices!=old:
+    if prior is None or rebuild or prices!=old:
         if not ex.quote_valid(book,now) or any(sign*(p-book[0 if sign==1 else 1])<=0
                                               for p in prices[keep:]):
             return False
@@ -199,7 +205,7 @@ def refresh(engine):
             with ledger.get_db() as db:
                 prior=policy_for(db,key)
                 removed=removed_first(db,row)
-                if prior and prior.get("exit_rule")==targets.EXIT_RULE and not removed and (prior.get("bucket"),prior["filled"])==(now//M15,row["target_index"]):
+                if prior and not prior.get("rebuild_pending") and prior.get("exit_rule")==targets.EXIT_RULE and not removed and (prior.get("bucket"),prior["filled"])==(now//M15,row["target_index"]):
                     continue
                 activation=migration.original(db,row)
                 methods=read_plan(db,row)["target_methods"]

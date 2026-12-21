@@ -134,6 +134,11 @@ def test_real_refresh_and_locked_prefix(sign,monkeypatch):
         long_score=50+sign*10,short_score=50-sign*10,target_profile=None))
     activation=dict(initial_risk=-5*ex.net_per_unit(100,row["initial_stop"],sign))
     methods=["PROJECTED","STRUCTURAL"]
+    flagged = {"rebuild_pending":st.TARGET_POLICY}
+    rebuilt,updated=d.prepare(row,activation,methods,flagged,now,100+sign*5)
+    assert rebuilt["targets"][0]==100+sign*5 and len(rebuilt["targets"])==4
+    assert sign*(rebuilt["targets"][1]-100)>5.2
+    assert updated["target_policy"]==st.TARGET_POLICY and "rebuild_pending" not in updated
     data,policy=d.prepare(row,activation,methods,None,now,100+sign*5)
     assert data["targets"][0]==100+sign*5 and data["target_details"][0]["method"]=="PROJECTED"
     assert len(data["targets"])==4 and sign*(data["targets"][1]-data["targets"][0])>=2
@@ -223,3 +228,19 @@ def test_daily_ob_closed_opposite_and_exit_only(sign):
     assert d.partial([100+.5*sign,100+2*sign],0,sign,policy["barriers"])==.75
     rows.append(bar(24,100,107,99,106))
     assert st.daily_exit_ob(rows,sign,now+st.DAY) is None
+
+def test_projected_first_and_dynamic_floors(sign, monkeypatch):
+    candidates = [dict(price=100+sign*v, scores=[score]*3, distance_atr=v)
+                  for v,score in [(2,55),(3,50),(4,59),(5,60)]]
+    def run():
+        return st.fallback_targets([],[],100,sign,1,.4,1,20,
+                                   candidates=candidates,dynamic={"filled":0})[1]
+    monkeypatch.setattr(st,"projected_wave",lambda *a:(100,2.5))
+    assert run()[0]["method"]=="PROJECTED"
+    monkeypatch.setattr(st,"projected_wave",lambda *a:None)
+    assert [x["score"] for x in run()]==[60,None,None]
+    for x in candidates:
+        x["scores"]=[0,0,0]
+    for x,band,score in zip(candidates,[0,1,2,2],[55,50,59,60]):
+        x["scores"][band]=score
+    assert [x["score"] for x in run()]==[55,50,60]

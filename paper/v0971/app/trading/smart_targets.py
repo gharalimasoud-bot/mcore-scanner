@@ -10,6 +10,8 @@ from app.trading.paper_risk import FEE_RATE
 DAY=86400000
 TF={"15m":900000,"1h":3600000,"4h":14400000,"1d":DAY,"1w":7*DAY}
 FLOORS=(75,70,80)
+DYNAMIC_FLOORS=(55,50,60)
+TARGET_POLICY="projected-first-55-50-60-v1"
 RR_MIN=(1.,1.5,2.)
 MAX_D=(2.,3.,4.)  # C1 only
 MIN_D=(1.,2.,3.)  # C2, all methods
@@ -263,6 +265,7 @@ def fallback_targets(levels,h1,entry,sign,quantity,risk,atr,gap,diagnostics=None
     end=dynamic["filled"]+3 if rolling else 3
     if rolling:
         dynamic["exit_rule"] = EXIT_RULE
+        dynamic["target_policy"] = TARGET_POLICY
         exit_levels = [*levels, daily_ob] if daily_ob is not None else levels
         dynamic["barriers"]=sorted({x.price for x in exit_levels if exit_barrier(x)
             and isfinite(x.price) and x.price>0 and sign*(x.price-entry)>0},reverse=sign<0)
@@ -318,30 +321,37 @@ def fallback_targets(levels,h1,entry,sign,quantity,risk,atr,gap,diagnostics=None
                 return f"PATH_BLOCKED_{barrier.kind.upper()}_{barrier.tf.upper()}"
             return None
 
-        for x in sorted(candidates,key=lambda x:(-x["scores"][band],x["distance_atr"])):
-            score=x["scores"][band]
-            why="SCORE" if score<FLOORS[band] else invalid(x["price"],True)
-            if not why:
-                selected.append({**x,"method":"STRUCTURAL","score":score,"target":j+1})
-                break
-            attempts.append(dict(method="STRUCTURAL",price=x["price"],reason=why,
-                                 score=score,minimum=FLOORS[band]))
-        if len(selected)>j:
+        floors = DYNAMIC_FLOORS if rolling else FLOORS
+        def structural():
+            for x in sorted(candidates,key=lambda x:(-x["scores"][band],x["distance_atr"])):
+                score=x["scores"][band]
+                why="SCORE" if score<floors[band] else invalid(x["price"],True)
+                if not why:
+                    return {**x,"method":"STRUCTURAL","score":score,"target":j+1}
+                attempts.append(dict(method="STRUCTURAL",price=x["price"],reason=why,
+                                     score=score,minimum=floors[band]))
+            if not candidates:
+                attempts.append(dict(method="STRUCTURAL",reason="NO_CANDIDATE_ABOVE_RR_1"))
+
+        def projected():
+            for p,k in projections:
+                p=round_exit_price(p,sign,price_tick)
+                why=invalid(p)
+                if not why:
+                    return dict(price=p,source="PROJECTED",method="PROJECTED",target=j+1,
+                        distance_atr=sign*(p-entry)/atr,net_rr=net_rr(p),coefficient=k,score=None)
+                attempts.append(dict(method="PROJECTED",price=p,coefficient=k,reason=why))
+
+        # A missing daily context cannot qualify a projection or fallback.
+        if rolling:
+            choice = projected() or structural()
+        else:
+            choice = structural() or projected()
+        if choice:
+            selected.append(choice)
             continue
-        if not candidates:
-            attempts.append(dict(method="STRUCTURAL",reason="NO_CANDIDATE_ABOVE_RR_1"))
         if context_error:
             return reject_slot(j,context_error,attempts=attempts)
-        for p,k in projections:
-            p=round_exit_price(p,sign,price_tick)
-            why=invalid(p)
-            if not why:
-                selected.append(dict(price=p,source="PROJECTED",method="PROJECTED",target=j+1,
-                    distance_atr=sign*(p-entry)/atr,net_rr=net_rr(p),coefficient=k,score=None))
-                break
-            attempts.append(dict(method="PROJECTED",price=p,coefficient=k,reason=why))
-        if len(selected)>j:
-            continue
         if not projections:
             attempts.append(dict(method="PROJECTED",reason="NO_CONFIRMED_WAVE"))
 
