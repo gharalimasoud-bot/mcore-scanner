@@ -63,7 +63,7 @@ def closed_swings(row, candles, now):
             if p.kind==kind and p.pivot_timestamp>=row["opened_at_ms"] and p.confirmed_timestamp<=now]
 
 
-def refresh_stop(row, now):
+def refresh_stop(row, now, price_tick=None):
     """Stop management does not depend on quote availability or target discovery."""
     candles=ex.closed_source(row["symbol"],"15m",now,M15)
     if not candles:
@@ -72,6 +72,7 @@ def refresh_stop(row, now):
     with ledger.get_db() as db:
         db.execute("BEGIN IMMEDIATE")
         trade=ledger._load_trade(row["trade_id"])
+        trade.price_tick = price_tick
         if trade.status!="ACTIVE" or trade.target_index!=row["target_index"]:
             return
         if not ex.confirmed_stop_close(db,trade,row["opened_at_ms"],now):
@@ -96,7 +97,7 @@ def removed_first(db, row):
     return None
 
 
-def prepare(row, activation, methods, prior, now, mark, removed=None):
+def prepare(row, activation, methods, prior, now, mark, removed=None, *, price_tick=None):
     filled = row["target_index"]
     old = json.loads(row["targets_json"])
     keep = filled if prior is None else len(old)
@@ -104,6 +105,8 @@ def prepare(row, activation, methods, prior, now, mark, removed=None):
     # Grandfather the original pending TP1, never a new fill or a crossed quote.
     first = (old[0],methods[0]) if old and prior is None else removed
     sign = ex.sign_of(row["direction"])
+    if first is not None and isfinite(first[0]):
+        first = (ex.round_exit_price(first[0],sign,price_tick),first[1])
     restore = (not filled and not keep and first is not None and isfinite(first[0])
                and first[0]>0 and sign*(first[0]-mark)>0
                and sign*(first[0]-row["entry_price"])>0)
@@ -113,8 +116,13 @@ def prepare(row, activation, methods, prior, now, mark, removed=None):
                         for i,p in enumerate(old[:keep])]
         if restore:
             kw["locked"].append(dict(price=first[0],method=first[1],target=1,executed=False))
-        return targets.choose_adaptive_targets(m15, *args, dynamic=policy, **kw)
+        return targets.choose_adaptive_targets(m15, *args, dynamic=policy, price_tick=price_tick, **kw)
     data = migration.plan(row, activation, now, mark, selector=select)
+    if price_tick:
+        prices = data["targets"]
+        previous = ex.round_exit_price(old[keep-1],sign,price_tick) if keep else row["entry_price"]
+        if not ex.ordered_targets(prices[keep:],previous,sign):
+            raise ValueError("Dynamic targets collide on the price grid")
     if "barriers" not in policy:
         raise ValueError("Incomplete target context")
     data["old_methods"] = methods
@@ -127,7 +135,7 @@ def prepare(row, activation, methods, prior, now, mark, removed=None):
     return data, policy
 
 
-def publish(db, row, prior, data, policy, now, book, *, live=None):
+def publish(db, row, prior, data, policy, now, book, *, live=None, price_tick=None):
     key = row["trade_id"]
     # Revalidate the snapshot after computation, under the same lock as fills.
     db.execute("BEGIN IMMEDIATE")
@@ -168,6 +176,7 @@ def publish(db, row, prior, data, policy, now, book, *, live=None):
     store(db,key,policy)
     if row["target_index"]>=3:
         trade=ledger._load_trade(key)
+        trade.price_tick = price_tick
         if not ex.confirmed_stop_close(db,trade,row["opened_at_ms"],now):
             event=tighten(trade,now,policy["swings"])
             if event:
@@ -186,6 +195,7 @@ def refresh(engine):
     for key,row in rows.items():
         try:
             symbol=row["symbol"]
+            tick = getattr(engine, "native_price_ticks", {}).get(symbol)
             with ledger.get_db() as db:
                 prior=policy_for(db,key)
                 removed=removed_first(db,row)
@@ -194,17 +204,19 @@ def refresh(engine):
                 activation=migration.original(db,row)
                 methods=read_plan(db,row)["target_methods"]
             if row["target_index"]>=3 and (not prior or prior.get("bucket")!=now//M15):
-                refresh_stop(row,now)
+                refresh_stop(row,now,tick)
+            if hasattr(engine, "native_price_ticks") and tick is None:
+                continue
             generation=engine.connection_generation
             book=engine.execution_books.get(symbol)
             if not ex.quote_valid(book,now):
                 continue
             mark=book[0 if row["direction"]=="LONG" else 1]
-            data,policy=prepare(row,activation,methods,prior,now,mark,removed)
+            data,policy=prepare(row,activation,methods,prior,now,mark,removed,price_tick=tick)
             if not engine.running or generation!=engine.connection_generation:
                 continue
             with ledger.get_db() as db:
-                publish(db,row,prior,data,policy,clock(),book,
+                publish(db,row,prior,data,policy,clock(),book,price_tick=tick,
                         live=lambda: engine.execution_books.get(symbol)
                         if engine.running and generation==engine.connection_generation else None)
         except Exception:

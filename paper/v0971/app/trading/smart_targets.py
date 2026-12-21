@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from math import isfinite, nextafter, inf
 from bisect import bisect_right
 from functools import lru_cache
+from app.exchange.toobit import round_exit_price
 from app.strategy import ob_hybrid as st
 from app.trading.paper_risk import FEE_RATE
 
@@ -123,7 +124,7 @@ def collect_levels(series,daily,profile,entry,sign,now,atr):
                 out.append(Level(p,kind,"1h",now,4 if kind=="poc" else 5))
     return [x for x in out if isfinite(x.price) and x.price>0 and sign*(x.price-entry)>0]
 
-def structural_candidates(levels,entry,sign,quantity,risk,atr,gap):
+def structural_candidates(levels,entry,sign,quantity,risk,atr,gap,price_tick=None):
     if not all(isfinite(x) and x>0 for x in (entry,quantity,risk,atr)):
         return []
     # Cluster by bounded span rather than transitive chains.
@@ -136,7 +137,7 @@ def structural_candidates(levels,entry,sign,quantity,risk,atr,gap):
     candidates=[]
     for i,group in enumerate(groups):
         primary=max(group,key=lambda x:(x.strength,x.reaction,x.liquidity,-sign*x.price))
-        price=group[0].price-sign*.05*atr
+        price=round_exit_price(group[0].price-sign*.05*atr,sign,price_tick)
         d=sign*(price-entry)/atr
         if price<=0 or d<=0:
             continue
@@ -161,8 +162,8 @@ def structural_candidates(levels,entry,sign,quantity,risk,atr,gap):
     return candidates
 
 
-def rank_targets(levels,entry,sign,quantity,risk,atr,gap):
-    candidates=structural_candidates(levels,entry,sign,quantity,risk,atr,gap)
+def rank_targets(levels,entry,sign,quantity,risk,atr,gap,price_tick=None):
+    candidates=structural_candidates(levels,entry,sign,quantity,risk,atr,gap,price_tick)
     selected=[]
     for j in range(3):
         valid=[x for x in candidates if x["scores"][j]>=FLOORS[j] and x["net_rr"]>=RR_MIN[j]
@@ -173,12 +174,12 @@ def rank_targets(levels,entry,sign,quantity,risk,atr,gap):
         selected.append({**chosen,"score":chosen["scores"][j],"target":j+1})
     return [x["price"] for x in selected],selected
 
-def choose_targets(m15,h1,h4,daily,profile,entry,sign,quantity,risk,gap,now):
+def choose_targets(m15,h1,h4,daily,profile,entry,sign,quantity,risk,gap,now,*,price_tick=None):
     atr=st.atr(h1)
     if not atr or not isfinite(atr) or atr<=0:
         return [],[]
     levels=collect_levels({"15m":m15,"1h":h1,"4h":h4},daily,profile,entry,sign,now,atr)
-    return rank_targets(levels,entry,sign,quantity,risk,atr,gap)
+    return rank_targets(levels,entry,sign,quantity,risk,atr,gap,price_tick)
 
 
 # C2 uses the same structural scores as C1, with per-slot alternatives.
@@ -254,7 +255,7 @@ def daily_exit_ob(daily, sign, now):
 
 
 def fallback_targets(levels,h1,entry,sign,quantity,risk,atr,gap,diagnostics=None,
-                     *, candidates=(), locked=(), executable=None, quote_floor=None, context_error=None, dynamic=None, daily_ob=None):
+                     *, candidates=(), locked=(), executable=None, quote_floor=None, context_error=None, dynamic=None, daily_ob=None, price_tick=None):
     """Fill each open slot in priority order. Locked fills are never rescored."""
     selected=list(locked)
     rolling=dynamic is not None
@@ -332,6 +333,7 @@ def fallback_targets(levels,h1,entry,sign,quantity,risk,atr,gap,diagnostics=None
         if context_error:
             return reject_slot(j,context_error,attempts=attempts)
         for p,k in projections:
+            p=round_exit_price(p,sign,price_tick)
             why=invalid(p)
             if not why:
                 selected.append(dict(price=p,source="PROJECTED",method="PROJECTED",target=j+1,
@@ -344,7 +346,8 @@ def fallback_targets(levels,h1,entry,sign,quantity,risk,atr,gap,diagnostics=None
             attempts.append(dict(method="PROJECTED",reason="NO_CONFIRMED_WAVE"))
 
         def meets_floor(price):
-            return (sign*(price-entry)/atr>=minimum and sign*(price-previous)>=spacing and sign*(price-previous)>0
+            price=round_exit_price(price,sign,price_tick)
+            return (price>0 and sign*(price-entry)/atr>=minimum and sign*(price-previous)>=spacing and sign*(price-previous)>0
                     and (executable is None or sign*(price-executable)>0)
                     and (quote_floor is None or sign*(price-quote_floor)>=0)
                     and net_rr(price)>=floor)
@@ -379,6 +382,7 @@ def fallback_targets(levels,h1,entry,sign,quantity,risk,atr,gap,diagnostics=None
                 p=mid
             else:
                 near=mid
+        p=round_exit_price(p,sign,price_tick)
         d=sign*(p-entry)/atr
         rr=net_rr(p)
         if not isfinite(rr) or not isfinite(d) or not meets_floor(p):
@@ -391,14 +395,14 @@ def fallback_targets(levels,h1,entry,sign,quantity,risk,atr,gap,diagnostics=None
     return [x["price"] for x in selected],selected,None
 
 def choose_adaptive_targets(m15,h1,h4,daily,profile,entry,sign,quantity,risk,gap,now,
-                            diagnostics=None,*,locked=(),executable=None,quote_floor=None,dynamic=None):
+                            diagnostics=None,*,locked=(),executable=None,quote_floor=None,dynamic=None,price_tick=None):
     atr=st.atr(h1)
     if not atr or not isfinite(atr) or atr<=0:
         if diagnostics is not None:
             diagnostics.extend(dict(target=j+1,reason="C2_MISSING_ATR") for j in range(len(locked),3))
         return [x["price"] for x in locked],list(locked),None if locked else "C2_MISSING_ATR"
     levels=collect_levels({"15m":m15,"1h":h1,"4h":h4},daily,profile,entry,sign,now,atr)
-    candidates=structural_candidates(levels,entry,sign,quantity,risk,atr,gap)
+    candidates=structural_candidates(levels,entry,sign,quantity,risk,atr,gap,price_tick)
     today=now//DAY*DAY
     error=None
     if len(daily)<7 or daily[-1].timestamp!=today-DAY or any(
@@ -411,4 +415,4 @@ def choose_adaptive_targets(m15,h1,h4,daily,profile,entry,sign,quantity,risk,gap
             levels=levels+[Level(extreme,"range_extreme","1d",now,0,obstacle=5)]
     return fallback_targets(levels,h1,entry,sign,quantity,risk,atr,gap,diagnostics,
                             daily_ob=daily_exit_ob(daily,sign,now) if dynamic is not None else None,
-                            candidates=candidates,locked=locked,executable=executable,quote_floor=quote_floor,context_error=error,dynamic=dynamic)
+                            candidates=candidates,locked=locked,executable=executable,quote_floor=quote_floor,context_error=error,dynamic=dynamic,price_tick=price_tick)

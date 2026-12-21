@@ -255,3 +255,23 @@ def test_migration_beyond_executable_uses_visible_increment(sign):
     p,t,why=c2.fallback_targets([],[],100,sign,1,2,5,15,locked=[first],
                                executable=mark,quote_floor=bound)
     assert not why and p[1]==bound and sign*(p[2]-p[1])>=2.5
+
+
+@pytest.mark.parametrize("sign,expected", [(1, 101.05), (-1, 101.10)])
+def test_toobit_price_grid_rounds_toward_entry(sign, expected):
+    from app.exchange.toobit import price_tick, round_exit_price
+
+    tick = price_tick({"filters": [{"filterType": "PRICE_FILTER", "tickSize": "0.05"}]})
+    assert round_exit_price(101.076, sign, tick) == expected
+    assert round_exit_price(101.10, sign, tick) == 101.10
+
+
+@pytest.mark.parametrize("sign", [1, -1])
+def test_volatility_targets_on_grid_still_meet_floors(sign):
+    from app.exchange.toobit import round_exit_price
+
+    prices, details, reason = c2.fallback_targets([], [], 100, sign, 1, 2, 5, 10, price_tick="0.05")
+    assert reason is None
+    assert len(prices) == 3
+    assert all(round_exit_price(price, sign, "0.05") == price for price in prices)
+    assert all(item["net_rr"] >= floor for item, floor in zip(details, c2.RR_MIN))

@@ -3,6 +3,7 @@
 This module does not own market connections, API routes or database files.
 Paper fills use executable bid/ask quotes. The account is selected by caller.
 """
+from app.exchange.toobit import round_exit_price
 from math import isfinite, isclose, nextafter
 import json
 import uuid
@@ -41,7 +42,12 @@ def net_per_unit(entry, target, sign):
     return sign*(target-entry)-FEE_RATE*(entry+target)
 
 
-def structural_plan(symbol, ob, entry, now, margin, risk_fraction, target_context=None):
+def ordered_targets(prices, entry, sign):
+    return all(price > 0 and sign * (price - previous) > 0
+               for previous, price in zip([entry, *prices], prices))
+
+
+def structural_plan(symbol, ob, entry, now, margin, risk_fraction, target_context=None, *, price_tick=None):
     """Existing confirmed pivots and ATR, never historical or fictitious fills."""
     if not 0<risk_fraction<=HARD_LOSS:
         raise ValueError("risk fraction must be in (0,0.25]")
@@ -69,6 +75,9 @@ def structural_plan(symbol, ob, entry, now, margin, risk_fraction, target_contex
     capped=(entry*(sign+FEE_RATE)-budget/quantity)/(sign-FEE_RATE)
     if sign*(stop-capped)<0:
         stop=nextafter(capped,entry)
+    stop=round_exit_price(stop,sign,price_tick)
+    if stop <= 0:
+        return None,"INVALID_OR_TOO_CLOSE_STOP"
     distance=ledger.initial_stop_distance(entry,stop,ob.direction)
     if not ledger.initial_stop_meets_minimum(distance):
         return None,"INVALID_OR_TOO_CLOSE_STOP"
@@ -84,10 +93,11 @@ def structural_plan(symbol, ob, entry, now, margin, risk_fraction, target_contex
             targets,details,reason=choose_adaptive_targets(m15,h1,h4,daily,target_context.get("profile"),
                                         entry,sign,quantity,risk,target_context["gap"],now,
                                         diagnostics=target_context.setdefault("target_rejections",[]),
-                                        dynamic=target_context.setdefault("dynamic",{"filled":0}))
+                                        dynamic=target_context.setdefault("dynamic",{"filled":0}),
+                                        price_tick=price_tick)
         else:
             targets,details=choose_targets(m15,h1,h4,daily,target_context.get("profile"),entry,sign,
-                                           quantity,risk,target_context["gap"],now)
+                                           quantity,risk,target_context["gap"],now,price_tick=price_tick)
             reason="NO_C1_QUALIFIED_TP1"
         target_context["details"]=details
         if targets and target_context.get("dynamic") is not None:
@@ -111,6 +121,8 @@ def structural_plan(symbol, ob, entry, now, margin, risk_fraction, target_contex
             candidate=opposite.ob_candle.low if sign==1 else opposite.ob_candle.high
             if sign*(candidate-entry)>0:
                 levels.append(candidate)
+    if price_tick:
+        levels=[round_exit_price(level,sign,price_tick) for level in levels]
     targets=select_structural_targets(levels,entry,sign,quantity,risk,average)
     if not targets:
         return None,"NO_STRUCTURAL_TARGET_AT_1_5R"
@@ -165,7 +177,11 @@ def entry_quote(setup, previous, current, now, lab=False):
 
 def _tighten(trade,stop,stamp,reason):
     sign=sign_of(trade.direction)
-    if not isfinite(stop) or sign*(stop-trade.stop)<=0:
+    if not isfinite(stop):
+        return None
+    tick = getattr(trade, "price_tick", None)
+    stop = round_exit_price(stop, sign, tick)
+    if stop <= 0 or sign*(stop-round_exit_price(trade.stop, sign, tick))<=0:
         return None
     trade.stop=stop
     update={"timestamp":stamp,"stop":stop,"reason":reason,"cycle":1}
@@ -179,14 +195,15 @@ def confirmed_stop_close(db, trade, opened_at, as_of):
         return None
     effective=max(opened_at, max((u.get("timestamp", opened_at) for u in trade.stop_updates), default=opened_at))
     comparator="<" if trade.direction=="LONG" else ">"
+    stop = round_exit_price(trade.stop, sign_of(trade.direction), getattr(trade, "price_tick", None))
     row=db.execute(f"""SELECT timestamp,close FROM candles
         WHERE symbol=? AND interval='15m' AND timestamp>=?
         AND timestamp<=? AND close {comparator} ?
         ORDER BY timestamp LIMIT 1""",
-        (trade.symbol,effective//M15*M15,as_of//M15*M15-M15,trade.stop)).fetchone()
+        (trade.symbol,effective//M15*M15,as_of//M15*M15-M15,stop)).fetchone()
     if row is None:
         return None
-    return {"confirmed_at_ms":row["timestamp"]+M15,"candle_close":row["close"],"stop":trade.stop}
+    return {"confirmed_at_ms":row["timestamp"]+M15,"candle_close":row["close"],"stop":stop}
 
 
 def execute_quote(trade, book, now, confirmed_stop=None, observations=None):
@@ -214,7 +231,9 @@ def execute_quote(trade, book, now, confirmed_stop=None, observations=None):
     if policy and stamp//M15 < policy.get("bucket",0):
         evidence=policy.get("previous",policy)
     events=[]
-    while trade.target_index<len(trade.targets) and sign*(price-trade.targets[trade.target_index])>=0:
+    tick = getattr(trade, "price_tick", None)
+    while trade.target_index<len(trade.targets) and sign*(
+            price-round_exit_price(trade.targets[trade.target_index], sign, tick))>=0:
         i=trade.target_index
         before=trade.remaining_quantity
         if policy is not None:
@@ -319,7 +338,7 @@ def directional_exit(setup, previous, current):
             and sign*(price-setup["entry"]) > 0)
 
 
-def _activate(db,setup,price,book,now,risk_fraction,live=False,connected=lambda: True,observations=None):
+def _activate(db,setup,price,book,now,risk_fraction,live=False,connected=lambda: True,observations=None,price_tick=None):
     """Native admission and insertion into the existing v093 tables."""
     stamp=book[2]
     qualified,initial_reason=ledger.signal_score_gate(setup["score"],setup["direction_score"])
@@ -367,7 +386,9 @@ def _activate(db,setup,price,book,now,risk_fraction,live=False,connected=lambda:
         other=evaluation.get(("short" if direction=="LONG" else "long")+"_score")
         target_context={"engine":target_engine,"gap":same-other,"profile":evaluation.get("target_profile")}
     args=(setup["symbol"],ob,price,stamp,margin,risk_fraction)
-    plan,reason=structural_plan(*args,target_context) if target_context is not None else structural_plan(*args)
+    if target_context is not None:
+        args += (target_context,)
+    plan,reason=structural_plan(*args, **({"price_tick":price_tick} if price_tick else {}))
     if plan is None:
         return _entry_reject(db,setup,reason or "PLAN_UNAVAILABLE",stamp,{"entry":price,
             "target_rejections":(target_context or {}).get("target_rejections",[])})
@@ -375,6 +396,10 @@ def _activate(db,setup,price,book,now,risk_fraction,live=False,connected=lambda:
         return _entry_reject(db,setup,"QUOTE_EXPIRED_DURING_CHECK",stamp)
     stop,targets,risk=plan
     sign=sign_of(direction)
+    if price_tick:
+        targets=[round_exit_price(target,sign,price_tick) for target in targets]
+        if not ordered_targets(targets,price,sign):
+            return _entry_reject(db,setup,"TARGETS_COLLIDE_ON_PRICE_GRID",stamp)
     mark=book[0] if sign==1 else book[1]
     if sign*(mark-stop)<=0:
         return _entry_reject(db,setup,"SPREAD_BEYOND_STOP",stamp)
@@ -443,7 +468,7 @@ def _has_candidate(symbols):
         raise
 
 
-def process_native_books(books, previous, now, entry_enabled, risk_fraction, lab=False, live=False, eligible_symbols=None, connected=lambda: True, valid_symbol=lambda symbol: True):
+def process_native_books(books, previous, now, entry_enabled, risk_fraction, lab=False, live=False, eligible_symbols=None, connected=lambda: True, valid_symbol=lambda symbol: True, price_ticks=None):
     if not books:
         return
     symbols=json.dumps(list(books))
@@ -470,6 +495,7 @@ def process_native_books(books, previous, now, entry_enabled, risk_fraction, lab
             if not valid_symbol(row["symbol"]) or book[2]<=row["opened_at_ms"]:
                 continue
             trade=ledger._load_trade(row["trade_id"])
+            trade.price_tick = (price_ticks or {}).get(trade.symbol)
             last=db.execute("SELECT MAX(timestamp_ms) FROM v093_trade_events WHERE trade_id=?",(trade.trade_id,)).fetchone()[0]
             if last is not None and book[2]<=last:
                 continue
@@ -527,7 +553,11 @@ def process_native_books(books, previous, now, entry_enabled, risk_fraction, lab
                     }
                 _entry_reject(db,setup,reason,stamp,details)
                 continue
-            if _activate(db,setup,price,book,clock,risk_fraction,live=live,
+            tick = (price_ticks or {}).get(symbol)
+            if price_ticks is not None and tick is None:
+                _entry_reject(db,setup,"PRICE_TICK_UNAVAILABLE",stamp)
+                continue
+            if _activate(db,setup,price,book,clock,risk_fraction,live=live,price_tick=tick,
                          connected=lambda: connected() and valid_symbol(symbol),observations=observations):
                 if not retire(db,[key]):
                     raise RuntimeError("OB was already retired")

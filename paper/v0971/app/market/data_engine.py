@@ -118,6 +118,7 @@ class DataEngine:
         self.native_boot_ms = time.time_ns() // 1_000_000
         self.native_symbols = frozenset()
         self.native_quote_symbols = frozenset()
+        self.native_price_ticks = {}
         self.native_admission = NATIVE and os.environ.get("MCORE_NATIVE_ADMISSION", "0") == "1"
         self.native_risk_fraction = 0.25
         self.semaphore = asyncio.Semaphore(CONCURRENCY)
@@ -232,6 +233,7 @@ class DataEngine:
             try:
                 process_native_books(books,previous,received,allow,self.native_risk_fraction,
                                      live=True,eligible_symbols=self.native_symbols,
+                                     price_ticks=self.native_price_ticks,
                                      connected=lambda: generation==self.connection_generation,
                                      valid_symbol=lambda s: received > self.live_prices.invalidated.get(s, -1))
             except Exception:
@@ -512,6 +514,10 @@ class DataEngine:
             with get_db() as db:
                 held = frozenset(row["symbol"] for row in db.execute(
                     "SELECT DISTINCT symbol FROM v093_trades WHERE status='ACTIVE'"))
+            ticks = {symbol: self.native_price_ticks[symbol] for symbol in held
+                     if symbol not in eligible and symbol in self.native_price_ticks}
+            ticks.update({c["symbol"]: c["price_tick"] for c in contracts if c.get("price_tick")})
+            self.native_price_ticks = ticks
             self.native_symbols = eligible
             self.native_quote_symbols = eligible | held
             self.contracts = contracts

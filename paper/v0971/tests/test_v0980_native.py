@@ -1238,3 +1238,27 @@ def test_entry_dir_range_independent_of_setup(fresh, monkeypatch, side, score, r
         assert row["status"] == "ACTIVE"
         with database.get_db() as db:
             assert db.execute("SELECT direction_score FROM v093_trades").fetchone()[0] == score
+
+
+@pytest.mark.parametrize("direction,target,stop,bid,ask,rounded_stop", [
+    ("LONG", 101.076, 99.037, 101.05, 101.10, 99.0),
+    ("SHORT", 98.924, 101.013, 98.90, 98.95, 101.05),
+])
+def test_native_exit_grid_applies_to_book_trigger_and_stop(fresh, direction, target, stop, bid, ask, rounded_stop):
+    from app.trading.native_execution import _tighten, confirmed_stop_close
+
+    trade = Trade("grid", SYMBOL, direction, 100, 50, LEVERAGE)
+    trade.price_tick = "0.05"
+    trade.stop = 97 if direction == "LONG" else 103
+    trade.targets = [target]
+    assert _tighten(trade, stop, END, "test")["stop"] == rounded_stop
+    candle_close = rounded_stop - 0.05 if direction == "LONG" else rounded_stop + 0.05
+    add("15m", END, close=rounded_stop)
+    with database.get_db() as db:
+        assert confirmed_stop_close(db,trade,END,END+M) is None
+    add("15m", END+M, close=candle_close)
+    with database.get_db() as db:
+        assert confirmed_stop_close(db,trade,END,END+2*M)["stop"] == rounded_stop
+    events = execute_quote(trade,(bid,ask,END+1,END+1),END+1)
+    assert events[0]["type"] == "TP1"
+    assert events[0]["price"] == (bid if direction == "LONG" else ask)

@@ -1,5 +1,7 @@
 import asyncio
+from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR
 import time
+from math import isfinite
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any
@@ -190,6 +192,27 @@ def filter_crypto_contracts(exchange_data):
     ]
 
 
+def round_exit_price(price, sign, tick):
+    if tick is None or not isfinite(price):
+        return price
+    step = Decimal(tick)
+    rounding = ROUND_FLOOR if sign == 1 else ROUND_CEILING
+    steps = (Decimal(str(price)) / step).to_integral_value(rounding=rounding)
+    return float(steps * step)
+
+
+def price_tick(contract):
+    for rule in contract.get("filters", []):
+        if rule.get("filterType") == "PRICE_FILTER":
+            try:
+                tick = Decimal(str(rule.get("tickSize")))
+            except InvalidOperation:
+                return None
+            if tick.is_finite() and tick > 0:
+                return tick
+    return None
+
+
 async def market_snapshot(
     api: ToobitClient | None = None,
     server_time: int | None = None,
@@ -223,6 +246,7 @@ async def market_snapshot(
             result.append({
                 "symbol": symbol,
                 "underlying": contract.get("underlying"),
+                "price_tick": str(tick) if (tick := price_tick(contract)) else None,
                 "price": price_map.get(symbol),
                 "status": contract.get("status"),
                 "categories": contract.get("categories", []),

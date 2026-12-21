@@ -258,10 +258,21 @@ def v093_active_trades(display: bool = False):
         rows = list_v093_trades("ACTIVE", include_marks=False)
         engine = ENGINE_RUNTIME["engine"]
         now = time.time_ns() // 1_000_000
+        from app.exchange.toobit import round_exit_price
+
         for row in rows:
             symbol = row["symbol"]
             q = engine.live_prices.display_quote(symbol, now) if engine else None
             long = row["direction"] == "LONG"
+            tick = getattr(engine, "native_price_ticks", {}).get(symbol)
+            if tick:
+                sign = 1 if long else -1
+                filled = row["target_index"]
+                row["targets"] = row["targets"][:filled] + [
+                    round_exit_price(target,sign,tick) for target in row["targets"][filled:]
+                ]
+                if row["stop_loss"] is not None:
+                    row["stop_loss"] = round_exit_price(row["stop_loss"],sign,tick)
             side = "bid" if long else "ask"
             mark = engine.live_prices.marks.get(symbol) if engine else None
             if q and q[5] == "mid":
