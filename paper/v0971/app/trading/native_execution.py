@@ -232,6 +232,17 @@ def execute_quote(trade, book, now, confirmed_stop=None, observations=None):
         evidence=policy.get("previous",policy)
     events=[]
     tick = getattr(trade, "price_tick", None)
+    # Repair existing TP1 stops rounded one tick to the unprotected side.
+    # Do not override a confirmed stop breach or move a stop past the live mark.
+    if tick is not None and trade.target_index and trade.remaining_quantity>0:
+        be=trade.entry*(sign+FEE_RATE)/(sign-FEE_RATE)
+        old_be=round_exit_price(be,sign,tick)
+        protected_be=round_exit_price(be,-sign,tick)
+        if (not ledger.native_capacity_released(trade.direction,trade.entry,trade.stop,trade.target_index)
+                and isclose(trade.stop,old_be,rel_tol=1e-12,abs_tol=0)
+                and sign*(price-protected_be)>0):
+            event=_tighten(trade,protected_be,stamp,"native_tp1_tick_break_even_repair")
+            if event: events.append(event)
     while trade.target_index<len(trade.targets) and sign*(
             price-round_exit_price(trade.targets[trade.target_index], sign, tick))>=0:
         i=trade.target_index
@@ -255,6 +266,7 @@ def execute_quote(trade, book, now, confirmed_stop=None, observations=None):
             "closed_quantity":trade.initial_quantity-trade.remaining_quantity})
         if i==0 and trade.remaining_quantity>0:
             be=trade.entry*(sign+FEE_RATE)/(sign-FEE_RATE)
+            be=round_exit_price(be,-sign,tick)
             event=_tighten(trade,be,stamp,"native_tp1_fee_adjusted_entry")
             if event: events.append(event)
         if policy is not None and i>=2:

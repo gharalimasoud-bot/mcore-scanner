@@ -1262,3 +1262,38 @@ def test_native_exit_grid_applies_to_book_trigger_and_stop(fresh, direction, tar
     events = execute_quote(trade,(bid,ask,END+1,END+1),END+1)
     assert events[0]["type"] == "TP1"
     assert events[0]["price"] == (bid if direction == "LONG" else ask)
+
+
+@pytest.mark.parametrize("direction,first,second,initial,expected", [
+    ("LONG", 104, 110, 98, 100.20),
+    ("SHORT", 96, 90, 102, 99.80),
+])
+def test_tp1_grid_break_even_releases_capacity(direction,first,second,initial,expected):
+    trade=Trade("grid-be",SYMBOL,direction,100,50,LEVERAGE)
+    trade.price_tick="0.05"
+    trade.stop=initial
+    trade.targets=[first,second]
+    events=execute_quote(trade,(first,first,END,END),END)
+    assert events[0]["type"]=="TP1"
+    assert trade.stop==pytest.approx(expected)
+    assert service.native_capacity_released(direction,trade.entry,trade.stop,trade.target_index)
+    assert trade.status=="ACTIVE"
+
+
+@pytest.mark.parametrize("direction,old,mark,expected", [
+    ("LONG",100.15,103,100.20),
+    ("SHORT",99.85,97,99.80),
+])
+def test_existing_tp1_grid_break_even_repair(direction,old,mark,expected):
+    trade=Trade("grid-repair",SYMBOL,direction,100,50,LEVERAGE)
+    trade.price_tick="0.05"
+    trade.stop=old
+    trade.targets=[mark,mark+(10 if direction=="LONG" else -10)]
+    trade.target_index=1
+    trade.remaining_quantity=trade.initial_quantity*.5
+    assert not service.native_capacity_released(direction,trade.entry,trade.stop,1)
+    events=execute_quote(trade,(mark,mark,END,END),END)
+    assert [e["type"] for e in events]==["STOP_UPDATED"]
+    assert trade.stop==pytest.approx(expected)
+    assert service.native_capacity_released(direction,trade.entry,trade.stop,1)
+    assert execute_quote(trade,(mark,mark,END+1,END+1),END+1)==[]
