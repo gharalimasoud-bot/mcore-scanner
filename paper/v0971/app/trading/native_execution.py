@@ -206,6 +206,13 @@ def confirmed_stop_close(db, trade, opened_at, as_of):
     return {"confirmed_at_ms":row["timestamp"]+M15,"candle_close":row["close"],"stop":stop}
 
 
+HALF_R_REASON = "native_half_r_fee_adjusted_entry"
+
+
+def protective_entry(entry, sign, tick):
+    return round_exit_price(entry*(sign+FEE_RATE)/(sign-FEE_RATE), -sign, tick)
+
+
 def execute_quote(trade, book, now, confirmed_stop=None, observations=None):
     """Modify the existing Trade instance; caller persists events atomically."""
     if trade.status!="ACTIVE" or trade.stop is None or not quote_valid(book,now):
@@ -243,6 +250,16 @@ def execute_quote(trade, book, now, confirmed_stop=None, observations=None):
                 and sign*(price-protected_be)>0):
             event=_tighten(trade,protected_be,stamp,"native_tp1_tick_break_even_repair")
             if event: events.append(event)
+    # TP1 retains its own fill and stop handling on a simultaneous crossing.
+    if (policy is not None and not trade.target_index and trade.initial_stop
+            and (not trade.targets or sign*(price-round_exit_price(trade.targets[0],sign,tick)) < 0)):
+        risk = -trade.initial_quantity * net_per_unit(trade.entry, trade.initial_stop, sign)
+        if risk > 0 and net >= risk * .5:
+            protected = protective_entry(trade.entry, sign, tick)
+            if sign*(price-protected) > 0:
+                event = _tighten(trade, protected, stamp, HALF_R_REASON)
+                if event:
+                    events.append(event)
     while trade.target_index<len(trade.targets) and sign*(
             price-round_exit_price(trade.targets[trade.target_index], sign, tick))>=0:
         i=trade.target_index

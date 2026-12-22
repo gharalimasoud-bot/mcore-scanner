@@ -1297,13 +1297,16 @@ def list_v093_trades(status: str | None = None, *, include_marks: bool = True, c
         with get_db() as db:
             from app.trading.target_audit import read_plan
             d.update(read_plan(db,r))
-            ev = db.execute("SELECT event_type,timestamp_ms,price,pnl,details_json FROM v093_trade_events WHERE trade_id=? ORDER BY id",
+            ev = db.execute("SELECT event_type,timestamp_ms,price,pnl,details_json FROM v093_trade_events WHERE trade_id=? ORDER BY timestamp_ms,id",
                             (d["trade_id"],)).fetchall()
             if include_marks:
                 latest = db.execute("SELECT close,timestamp FROM candles WHERE symbol=? AND interval='1m' ORDER BY timestamp DESC LIMIT 1",
                                     (d["symbol"],)).fetchone()
                 ticker = db.execute("SELECT last_price,event_time_ms FROM market_tickers WHERE symbol=? AND price_received_at_ms>=?", (d["symbol"],int(time.time()*1000)-30_000)).fetchone()
         d["events"] = [dict(e, details={k:v for k,v in json.loads(e["details_json"] or "{}").items() if k != "leverage"}) for e in ev]
+        if any(e["event_type"]=="STOP_LOSS" and e["details"].get("estimated") for e in d["events"]):
+            d["fee_status"] = "ESTIMATED · 0.5R REPLAY"
+            d["estimated_fees"] = True
         if include_marks:
             d["current_price"] = float(ticker["last_price"]) if ticker and ticker["last_price"] else (float(latest["close"]) if latest else None)
             d["current_price_timestamp"] = int(ticker["event_time_ms"]) if ticker else (int(latest["timestamp"]) if latest else None)

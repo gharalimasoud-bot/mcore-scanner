@@ -244,3 +244,51 @@ def test_projected_first_and_dynamic_floors(sign, monkeypatch):
     for x,band,score in zip(candidates,[0,1,2,2],[55,50,59,60]):
         x["scores"][band]=score
     assert [x["score"] for x in run()]==[55,50,60]
+
+
+def test_half_r_before_tp1(sign):
+    t = trade(sign)
+    t.initial_stop = t.stop
+    t.price_tick = '0.01'
+    t.targets = [100+sign*8]
+    t.realized_pnl = -t.entry*t.initial_quantity*ex.FEE_RATE
+    def quote(move, stamp, confirmed=None):
+        p = t.entry+sign*move
+        return ex.execute_quote(t,(p,p,stamp,stamp),stamp,confirmed)
+    assert not quote(2.1,1)
+    events = quote(2.5,2)
+    assert [e["reason"] for e in events] == [ex.HALF_R_REASON]
+    assert 0 <= ex.net_per_unit(t.entry,t.stop,sign) < .011
+    assert t.target_index == 0 and t.initial_quantity == t.remaining_quantity
+    assert not ex.ledger.native_capacity_released(t.direction,t.entry,t.stop,0)
+    assert not quote(3,3)
+    assert not quote(-.5,4)
+    assert quote(-.5,ex.M15+1,{"confirmed_at_ms":ex.M15})[0]["type"]=="STOP_LOSS"
+    assert t.remaining_quantity==0
+
+
+def test_half_r_replay_confirmation(sign):
+    import sqlite3
+    from app.trading.half_r_replay import decide
+    db = sqlite3.connect(":memory:")
+    db.execute("CREATE TABLE candles(symbol,interval,timestamp,open,high,low,close)")
+    step = ex.M15
+    def bar(i,o,h,l,c):
+        db.execute("INSERT INTO candles VALUES('X','15m',?,?,?,?,?)",(i*step,o,h,l,c))
+    for j in range(24):
+        bar(j,100.,100.01,99.99,100.)
+    bar(24,100.,104.,96.,100.+sign)
+    bar(25,100.,101.,99.,100.-sign)
+    bar(26,100.-sign,101.,99.,100.)
+    row=dict(opened_at_ms=24*step,closed_at_ms=None,cycle_number=1,recovery_activated_at_ms=None,
+             direction=trade(sign).direction,target_index=0,entry_price=100,initial_quantity=1,
+             initial_stop=100-sign*4,symbol="X")
+    import json
+    events=[dict(event_type="INITIAL_STOP_SET",details_json=json.dumps(
+        dict(risk=-ex.net_per_unit(100,row["initial_stop"],sign))))]
+    mark=dict(first=24*step,high=3)
+    assert decide(db,row,events,None,27*step)[0]=="skip_coverage"
+    assert decide(db,row,events,mark,25*step)[0]=="armed"
+    result,(_,event)=decide(db,row,events,mark,27*step)
+    assert result=="exit" and event["timestamp"]==26*step
+    assert event["price"]==pytest.approx(100-sign*1.01)

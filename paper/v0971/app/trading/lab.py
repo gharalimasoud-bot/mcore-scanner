@@ -186,4 +186,9 @@ def load():
     with closing(sqlite3.connect(database.DB_PATH.as_uri()+"?mode=ro",uri=True)) as db:
         db.row_factory = sqlite3.Row
         db.execute("BEGIN")
-        return report(db, read(snapshot()))
+        marks = read(snapshot())
+        # Original lifetime extrema may postdate an earlier reconstructed exit.
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='half_r_replay_v1'").fetchone():
+            for (key,) in db.execute("SELECT trade_id FROM half_r_replay_v1 WHERE result='exit'"):
+                marks.pop(key,None)
+        return report(db, marks)
