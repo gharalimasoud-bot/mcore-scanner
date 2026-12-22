@@ -415,9 +415,15 @@ function showPage(page){
   const button=$("tabs").querySelector('[data-page="'+page+'"]');
   document.querySelectorAll("#tabs button").forEach(x=>x.classList.toggle("active",x===button));
   document.querySelectorAll(".page").forEach(x=>x.classList.toggle("active",x.id===page));
-  if(page==="chart")showChart();
+  if(page==="chart"){
+    showChart();
+    if(!requestedChart)loadTrades().then(()=>{if(!requestedChart) return loadSignals();});
+  }
   else chartView?.hide();
   if(page==="watchlist")renderWatch();
+  if(page==="active")loadTrades();
+  reconnectLiveRows();
+  syncLiveSubscription();
   if(page==="lab")loadLab();
   watchHistory(page==="history");
   if(page==="history")loadHistoryPage("setups");
@@ -696,18 +702,15 @@ function updateUtcClock(){
  el.textContent=now.toISOString().replace("T"," ").slice(0,19)+" UTC";
 }
 async function loadOverview(){
- const [d,setupData,activeData,closedData]=await Promise.all([api("/api/v093/overview"),api("/api/v093/setups"),api("/api/v093/trades/active"),api("/api/v093/trades/history")]);
+ const d=await api("/api/v093/overview");
  const btc=d.btc_sma_snapshot||{},limits=d.slot_limits||{};
- const setups=setupData.setups||[];
- const waitingRows=setups.filter(isWaitingSetup),approvedRows=setups.filter(isApprovedSignal);
- const allTrades=[...(activeData.trades||[]),...(closedData.trades||[])];
- const totalLong=allTrades.filter(x=>x.direction==="LONG").length,totalShort=allTrades.filter(x=>x.direction==="SHORT").length;
+ const waiting=d.setup_counts?.waiting||{LONG:0,SHORT:0},approved=d.setup_counts?.approved||{LONG:0,SHORT:0};
+ const totalLong=d.total_long||0,totalShort=d.total_short||0;
  const wins=Number(d.winning_trades||0),losses=Number(d.losing_trades||0),performanceTotal=wins+losses;
  const winPct=performanceTotal?wins/performanceTotal*100:0,lossPct=performanceTotal?losses/performanceTotal*100:0;
  const longCount=Number(d.open_long||0),shortCount=Number(d.open_short||0);
  const positionMetric=(label,page,total,long,short)=>`<button type="button" class="overview-metric" data-overview-page="${page}"><span class="label">${label}</span><span class="value">${n(total)}</span><span class="position-sides"><span class="positive">Long ${n(long)}</span><span class="negative">Short ${n(short)}</span></span><span class="position-bar" aria-hidden="true"><i class="long-fill" style="width:${total?long/total*100:0}%"></i><i class="short-fill" style="width:${total?short/total*100:0}%"></i></span></button>`;
- const setupMetric=(label,page,rows)=>positionMetric(label,page,rows.length,
-  rows.filter(row=>row.direction==="LONG").length,rows.filter(row=>row.direction==="SHORT").length);
+ const setupMetric=(label,page,counts)=>positionMetric(label,page,counts.LONG+counts.SHORT,counts.LONG,counts.SHORT);
  const totalSlots=limits.LONG==null||limits.SHORT==null?null:Number(limits.LONG)+Number(limits.SHORT),totalTrades=Number(d.closed_trades||0)+Number(d.active_positions||0);
  const metric=(label,value,cls="")=>`<div class="overview-metric"><div class="label">${esc(label)}</div><div class="value ${cls}">${esc(value)}</div></div>`;
  const btcLive=d.btc_price==null?"—":"$"+n(d.btc_price);
@@ -725,8 +728,8 @@ async function loadOverview(){
    <div class="overview-secondary-row">
     <div class="overview-metric"><div class="label">Win Rate · excl. 0.5R exits</div><div class="value">${Number(d.win_rate_percent||0).toFixed(2)}%</div><div class="winloss-meta"><span class="positive">Win ${wins}</span><span class="negative">Lose ${losses}</span></div><div class="winloss-bar" role="img" aria-label="${wins} wins and ${losses} losses"><i class="win" style="width:${winPct}%"></i><i class="lose" style="width:${lossPct}%"></i></div></div>
     <div class="overview-metric"><div class="label">Total Trades</div><div class="value">${n(totalTrades)}</div><div class="winloss-meta"><span class="positive">Long ${n(totalLong)}</span><span class="negative">Short ${n(totalShort)}</span></div><div class="position-bar" role="img" aria-label="${totalLong} long and ${totalShort} short trades"><i class="long-fill" style="width:${totalTrades?totalLong/totalTrades*100:0}%"></i><i class="short-fill" style="width:${totalTrades?totalShort/totalTrades*100:0}%"></i></div></div>
-    ${setupMetric("Waiting Setups","watchlist",waitingRows)}
-    ${setupMetric("Approved Signals","signals",approvedRows)}
+    ${setupMetric("Waiting Setups","watchlist",waiting)}
+    ${setupMetric("Approved Signals","signals",approved)}
     ${positionMetric("Active Positions","active",Number(d.active_positions||0),longCount,shortCount)}
     <div class="overview-metric"><div class="label">Entry slots used / limit</div><div class="value">${n(d.active_trades)} / ${n(totalSlots)}</div><div class="slot-lines"><span class="positive">Long (${n(d.active_long_trades)} / ${n(limits.LONG)})</span><span class="negative">Short (${n(d.active_short_trades)} / ${n(limits.SHORT)})</span>${d.capacity_status?`<span>Remaining L/S: ${n(d.capacity_status.remaining.long)} / ${n(d.capacity_status.remaining.short)}</span><span>Excess L/S: ${n(d.capacity_status.excess.long)} / ${n(d.capacity_status.excess.short)}</span>`:""}</div></div>
    </div>
@@ -741,7 +744,7 @@ async function loadOverview(){
  const improvement=d.strategy_improvement_at_ms?new Date(Number(d.strategy_improvement_at_ms)).toLocaleString():"—";
  const floors=d.setup_score_minimums;
  const scoreGates=floors?` · Direction ≥${floors.direction} · Raw OB ≥${floors.raw_ob} · Combined ≥${floors.combined}`:"";
- $("strategyStatus").textContent=`${strategyLabel(d.strategy_revision)} · 1H BOS · 15m confirmation · Live entry${scoreGates} · ${waitingRows.length} setups waiting · ${approvedRows.length} approved signals · ${d.active_positions} active positions · ${d.active_trades} capacity slots used · Last strategy improvement: ${improvement}`;
+ $("strategyStatus").textContent=`${strategyLabel(d.strategy_revision)} · 1H BOS · 15m confirmation · Live entry${scoreGates} · ${waiting.LONG+waiting.SHORT} setups waiting · ${approved.LONG+approved.SHORT} approved signals · ${d.active_positions} active positions · ${d.active_trades} capacity slots used · Last strategy improvement: ${improvement}`;
 }
 const directionHighlight = direction => direction==="LONG" ? "stage-long" : direction==="SHORT" ? "stage-short" : "";
 const timingSamples = window.mcoreBookTiming = [];
@@ -882,7 +885,7 @@ function retryLiveStream(stream) {
 }
 
 function openLiveStream() {
- if(!liveSubscription || liveStream) return;
+ if(document.visibilityState!=="visible" || !liveSubscription || liveStream) return;
  const stream = new EventSource("/api/market/prices/stream?" +
    new URLSearchParams({symbols: liveSubscription, view:"book"}));
  liveStream = stream;
@@ -932,7 +935,7 @@ function syncLiveSubscription() {
 
 function reconnectLiveRows() {
  liveRows.clear();
- for(const row of document.querySelectorAll("[data-live-symbol]")) {
+ for(const row of document.querySelectorAll(".page.active [data-live-symbol]")) {
   const symbol = row.dataset.liveSymbol;
   if(!liveRows.has(symbol)) liveRows.set(symbol, []);
   liveRows.get(symbol).push({
@@ -1019,8 +1022,29 @@ function updateLiveTable(container, headers, groups, classes) {
  if(changed) reconnectLiveRows();
 }
 
+// Only retain the last complete manifest in this tab. The response is
+// merged against the exact snapshot sent, even on overlapping reloads.
+const rowCaches=new Map();
+async function dashboardRows(path,kind,request){
+ const previous=rowCaches.get(kind)?.rows || new Map();
+ const known=[...previous.keys()].join(",");
+ const d=await api(path+(path.includes("?")?"&":"?")+"known="+(known.length<=6000?known:""));
+ if(!Array.isArray(d.versions))return d;
+ const available=new Map(previous);
+ for(const row of d[kind])available.set(row._version,row);
+ const rows=new Map();
+ for(const version of d.versions){
+  if(!available.has(version)){
+   rowCaches.delete(kind);
+   throw Error("Incomplete dashboard update");
+  }
+  rows.set(version,available.get(version));
+ }
+ if(request>(rowCaches.get(kind)?.request||0))rowCaches.set(kind,{request,rows});
+ return {...d,[kind]:[...rows.values()]};
+}
 let signalRequest=0, renderedSignalRequest=0;
-async function loadSignals(){const request=++signalRequest;const d=await api("/api/v093/setups");if(request<renderedSignalRequest)return;renderedSignalRequest=request;if(!Array.isArray(d?.setups))return;updateWatch("setup",d.setups);const rows=d.setups.filter(isApprovedSignal);const openSignalIds=[...document.querySelectorAll("#signalTable details[open]")].map(el=>el.dataset.obId);expandedSignalDetails.clear();openSignalIds.forEach(id=>expandedSignalDetails.add(id));updateLiveTable($("signalTable"),["SYMBOL","SIDE","STATUS","OB RANGE","FIXED ENTRY","LIVE PRICE","DISTANCE","OB SCORE","DIRECTION SCORE","TOTAL SCORE","SCORE DETAILS","RETESTS","CREATED UTC","1H BOS CLOSE","15M CONFIRM","STOP","MARGIN"],rows.map(x=>{
+async function loadSignals(){const request=++signalRequest;const d=await dashboardRows("/api/v093/setups","setups",request);if(request<renderedSignalRequest)return;renderedSignalRequest=request;if(!Array.isArray(d?.setups))return;updateWatch("setup",d.setups);const rows=d.setups.filter(isApprovedSignal);const openSignalIds=[...document.querySelectorAll("#signalTable details[open]")].map(el=>el.dataset.obId);expandedSignalDetails.clear();openSignalIds.forEach(id=>expandedSignalDetails.add(id));updateLiveTable($("signalTable"),["SYMBOL","SIDE","STATUS","OB RANGE","FIXED ENTRY","LIVE PRICE","DISTANCE","OB SCORE","DIRECTION SCORE","TOTAL SCORE","SCORE DETAILS","RETESTS","CREATED UTC","1H BOS CLOSE","15M CONFIRM","STOP","MARGIN"],rows.map(x=>{
  const rowClass=directionHighlight(x.direction);
  const entryBlock=x.native_entry_reason?`<div class="muted small" title="${esc(x.native_entry_reason_at_ms?new Date(x.native_entry_reason_at_ms).toISOString():"")}">Last block: ${esc(x.native_entry_reason.replaceAll("_"," "))}</div>`:"";
  return [x.ob_id, `<tr class="${rowClass}" data-live-symbol="${esc(x.symbol)}" data-live-entry="${esc(x.entry)}"><td><b>${chartSymbol("setup",x.ob_id,x.symbol)}</b></td><td class="${x.direction==="LONG"?"long":"short"}">${esc(x.direction)}</td><td><span class="tag">15m Confirmed · Awaiting Retest</span>${entryBlock}</td><td>${n(x.ob_low)} – ${n(x.ob_high)}</td><td class="entry">${n(x.entry)}</td><td>${livePriceCell}</td><td data-live-distance>—</td><td>${n(x.score)}</td><td>${n(x.direction_score)}</td><td>${n(x.total_score)}</td><td><details data-ob-id="${esc(x.ob_id)}"><summary>${n(x.quality_score)} / 100 · full breakdown</summary><div class="performance-details">${Object.entries(x.score_parts||{}).map(([k,v])=>`<div>OB · ${esc(k.replaceAll('_',' '))}: <b>${(v==null?'—':typeof v==='object'?(v.earned_points??v.score)==null?'—':n(v.earned_points??v.score):typeof v==='number'?n(v):esc(String(v)))}</b></div>`).join('')}${directionDetails(x)}</div></details></td><td>${n(x.touch_count)}</td><td>${x.created_at_ms?new Date(x.created_at_ms).toISOString().replace("T"," ").slice(0,16):"—"}</td><td>${x.five_min_confirmed_at_ms?new Date(x.five_min_confirmed_at_ms).toISOString().replace("T"," ").slice(0,16):"—"}</td><td>${x.retest_confirmed_at_ms?new Date(x.retest_confirmed_at_ms).toISOString().replace("T"," ").slice(0,16):"—"}</td><td>${n(x.initial_stop)}</td><td>${usd(x.margin_usd)}${chartLink("setup",x.ob_id,x.symbol)}</td></tr>`];
@@ -1035,7 +1059,7 @@ function targetNotes(t){
 }
 async function loadTrades(){
 const request = ++activeTradeRequest;
-const a=await api("/api/v093/trades/active?display=true");
+const a=await dashboardRows("/api/v093/trades/active?display=true","trades",request);
 if(request < renderedActiveTradeRequest)return;
 renderedActiveTradeRequest = request;
 if(!Array.isArray(a?.trades))return;
@@ -1128,7 +1152,7 @@ let historyStream;
 function watchHistory(visible) {
   historyStream?.close();
   historyStream = null;
-  if (!visible) return;
+  if (!visible || document.visibilityState!=="visible") return;
   const stream = new EventSource("/api/v093/trades/history/stream");
   historyStream = stream;
   let version;
@@ -1140,29 +1164,29 @@ function watchHistory(visible) {
     version = event.data;
     loadHistoryPage("trades", 1);
   };
-  stream.onerror = () => {
-    if (historyStream === stream) loadHistoryPage("trades", 1);
-  };
+  // EventSource reconnects automatically and sends the current version.
+  // Never download a full page for every transient connection failure.
 }
 function loadHistory() {
   return Promise.all([loadHistoryPage("trades"), loadHistoryPage("setups")]);
 }
 async function refresh(force=false){
- if(refreshInFlight)return;
+ if(refreshInFlight||document.visibilityState!=="visible")return;
  refreshInFlight=true;
  try{
-  const now=Date.now(),jobs=[loadTrades(),api("/api/engine/status")];
+  const now=Date.now(),jobs=[api("/api/engine/status?compact=true")];
+  if($("active").classList.contains("active"))jobs.push(loadTrades());
   if(force||now-lastOverviewRefresh>=15000){
    jobs.push(loadOverview().then(()=>{lastOverviewRefresh=Date.now();}));
   }
-  if(force||now-lastEquityRefresh>=15000){
+  if(force||Math.floor(now/3600000)!==Math.floor(lastEquityRefresh/3600000)){
    jobs.push(loadEquityHistory().then(()=>{lastEquityRefresh=Date.now();}));
   }
   const signalsVisible=$("signals").classList.contains("active")||$("watchlist").classList.contains("active");
-  if(force||(signalsVisible&&now-lastSignalsRefresh>=signalRefreshMs)){
+  if(signalsVisible&&(force||now-lastSignalsRefresh>=signalRefreshMs)){
    jobs.push(loadSignals().then(()=>{lastSignalsRefresh=Date.now();}));
   }
-  const results=await Promise.all(jobs),engine=results[1];
+  const results=await Promise.all(jobs),engine=results[0];
   $("apiStatus").textContent=`API CONNECTED · ${engine.websocket_connected&&!engine.websocket_stale?"FEED CONNECTED":"AWAITING MARKET DATA"} · ${engine.contracts} contracts`;
   $("apiStatus").className=engine.websocket_connected&&!engine.websocket_stale?"status ok":"status";
   $("lastUpdated").textContent="Updated "+new Date().toLocaleTimeString();
@@ -1263,5 +1287,26 @@ $("labReload").onclick=loadLab;
 $("refresh").onclick=()=>refresh(true);$("signalReload").onclick=()=>loadSignals().then(()=>{lastSignalsRefresh=Date.now();});$("activeReload").onclick=()=>loadTrades();$("historyReload").onclick=()=>{loadHistory();};
 $("historyDownload").onclick=()=>{const params=new URLSearchParams();const from=$("historyStart").value;const to=$("historyEnd").value;if(from)params.set("start_ms",String(new Date(from).getTime()));if(to)params.set("end_ms",String(new Date(to).getTime()));if(from&&to&&new Date(to)<new Date(from)){alert("End date must be after start date.");return;}window.location.href="/api/v961/history/export"+(params.toString()?"?"+params.toString():"");};
 updateUtcClock();setInterval(updateUtcClock,1000);
-refresh(true);pollLiveEquity();setInterval(pollLiveEquity,1000);setInterval(()=>{if(document.visibilityState!=="visible")return;refresh();},1000);
+function pauseDashboard(){
+ clearTimeout(liveSubscribeTimer);
+ closeLiveStream();
+ setLiveTransport("offline");
+ watchHistory(false);
+}
+function resumeDashboard(){
+ if(document.visibilityState!=="visible")return;
+ reconnectLiveRows();
+ syncLiveSubscription();
+ if(!liveStream && liveSubscription){setLiveTransport("connecting");openLiveStream();}
+ if($("history").classList.contains("active")&&!historyStream){
+  watchHistory(true);
+  loadHistoryPage("setups");
+ }
+ refresh(true);
+ pollLiveEquity();
+}
+document.addEventListener("visibilitychange",()=>document.visibilityState==="visible"?resumeDashboard():pauseDashboard());
+window.addEventListener("pagehide",pauseDashboard);
+window.addEventListener("pageshow",event=>{if(event.persisted)resumeDashboard();});
+resumeDashboard();setInterval(pollLiveEquity,1000);setInterval(()=>{if(document.visibilityState!=="visible")return;refresh();},1000);
 </script></body></html>

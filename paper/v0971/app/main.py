@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import logging
 import time
@@ -13,7 +14,7 @@ from app.core.database import init_db, get_db
 from app.strategy.native_mode import NATIVE
 from app.market.data_engine import DataEngine
 from app.market.candle_repository import load_closed_candles
-from app.signals.evaluation_repository import SIGNAL_TTL_MS, evaluation_counts, get_recent_evaluations
+from app.signals.evaluation_repository import evaluation_counts, get_recent_evaluations
 from app.trading import v093_service as ledger
 from app.trading.v093_service import (
     HARD_LOSS_MARGIN_FRACTION, STRATEGY_REVISION, expire_unactivated_setups, init_v093_schema, list_v093_setups, page_v093_setup_history, list_v093_trades,
@@ -124,10 +125,14 @@ def health():
 
 
 @app.get("/api/engine/status")
-def engine_status():
+def engine_status(compact: bool = False):
     engine, task = ENGINE_RUNTIME["engine"], ENGINE_RUNTIME["task"]
     ws = engine.ws_client if engine else None
     now_ms = int(time.time() * 1000)
+    if compact:
+        return {"contracts": len(engine.contracts) if engine else 0,
+                "websocket_connected": bool(ws and ws.connected),
+                "websocket_stale": bool(not ws or not ws.last_message_ms or now_ms-ws.last_message_ms > 30_000)}
     return {"running": bool(task and not task.done() and engine and engine.running),
             "paper_only": True,
             "native_hourly": NATIVE,
@@ -232,8 +237,30 @@ def market_candles(symbol: str, interval: str = "1m", limit: int = Query(default
         for c in candles
     ]}
 
+# Quote updates travel separately on the unbuffered book stream. Versions
+# describe complete ledger rows, including nested events, stops and targets.
+_DISPLAY_FIELDS = frozenset({"current_price", "current_price_timestamp", "current_price_source",
+                            "unrealized_pnl", "unrealized_pnl_percent"})
+
+
+def _dashboard_rows(kind, rows, known):
+    if known is None:
+        return {kind: rows}
+    previous = set(known.split(","))
+    versions, changed = [], []
+    for row in rows:
+        static = {k: v for k, v in row.items() if k not in _DISPLAY_FIELDS}
+        encoded = json.dumps(static, sort_keys=True, separators=(",", ":")).encode()
+        version = hashlib.blake2s(encoded, digest_size=12).hexdigest()
+        versions.append(version)
+        if version not in previous:
+            changed.append(dict(row, _version=version))
+    # The complete ordered manifest also communicates removals and reordering.
+    return {kind: changed, "versions": versions}
+
+
 @app.get("/api/v093/setups")
-def v093_setups():
+def v093_setups(known: str | None = None):
     from app.exchange.toobit import stable_base
     items = [r for r in list_v093_setups() if not stable_base(r["symbol"])]
     if NATIVE:
@@ -244,7 +271,7 @@ def v093_setups():
             row["current_price_source"] = q[5] if q else "unavailable"
             row["current_price"] = q[0] if q else None
             row["current_price_timestamp"] = q[1] if q else None
-    return {"count": len(items), "setups": items}
+    return {"count": len(items), **_dashboard_rows("setups", items, known)}
 
 
 @app.get("/api/v093/setups/history")
@@ -253,7 +280,7 @@ def v093_setup_history(page: int | None = Query(default=None, ge=1)):
 
 
 @app.get("/api/v093/trades/active")
-def v093_active_trades(display: bool = False):
+def v093_active_trades(display: bool = False, known: str | None = None):
     if NATIVE:
         rows = list_v093_trades("ACTIVE", include_marks=False)
         engine = ENGINE_RUNTIME["engine"]
@@ -286,7 +313,7 @@ def v093_active_trades(display: bool = False):
             pnl = None if price is None else ((price-row["entry_price"])*(1 if long else -1)-price*FEE_RATE)*row["remaining_quantity"]
             row.update(current_price=price, current_price_timestamp=stamp, current_price_source=source,
                        unrealized_pnl=pnl, unrealized_pnl_percent=100*pnl/row["margin_usd"] if pnl is not None and row["margin_usd"] else None)
-        return {"trades": rows, "exit_fee_rate": FEE_RATE}
+        return {**_dashboard_rows("trades", rows, known), "exit_fee_rate": FEE_RATE}
     if display:
         return {"trades": list_v093_trades("ACTIVE", include_marks=False), "exit_fee_rate": FEE_RATE}
     return {"trades": list_v093_trades("ACTIVE")}
@@ -435,10 +462,15 @@ def v093_overview():
             "SELECT value FROM trading_meta WHERE key=?", (f"activated_at_ms:{STRATEGY_REVISION}",)
         ).fetchone()[0]
         from app.exchange.toobit import stable_base
-        waiting = sum(1 for r in db.execute(
-            """SELECT symbol FROM ob_setups WHERE status IN ('WAITING_5M_CONFIRMATION','WAITING_1M_RETEST')
-               AND created_at_ms>?""", (now_ms - SIGNAL_TTL_MS,)
-        ) if not stable_base(r[0]))
+        setup_counts = {"waiting": {"LONG": 0, "SHORT": 0}, "approved": {"LONG": 0, "SHORT": 0}}
+        for symbol, direction, status, confirmed in db.execute(
+            """SELECT symbol,direction,status,retest_confirmed_at_ms FROM ob_setups
+               WHERE status IN ('WAITING_5M_CONFIRMATION','WAITING_1M_RETEST')
+               AND created_at_ms>?""", (now_ms - ledger.SETUP_TTL_MS,)
+        ):
+            if not stable_base(symbol):
+                approved = status == "WAITING_1M_RETEST" and confirmed is not None
+                setup_counts["approved" if approved else "waiting"][direction] += 1
         initial_row = db.execute(
             "SELECT value FROM trading_meta WHERE key='initial_equity'"
         ).fetchone()
@@ -470,7 +502,10 @@ def v093_overview():
         "open_short": open_short,
         "btc_price": float(btc_row[0]) if btc_row and btc_row[0] is not None else None,
         "active_margin_usd": margin,
-        "waiting_setups": waiting,
+        "waiting_setups": sum(sum(side.values()) for side in setup_counts.values()),
+        "setup_counts": setup_counts,
+        "total_long": sum(t.get("direction") == "LONG" for t in trades),
+        "total_short": sum(t.get("direction") == "SHORT" for t in trades),
         "closed_trades": len(closed),
         "win_rate_percent": (wins / performance_total * 100.0) if performance_total else 0.0,
         "recovery": {
