@@ -375,6 +375,19 @@ def _overview_trade_summary(trade):
     }
 
 
+def _half_r_exit(trade):
+    """Classify the protective stop itself, never a small ordinary loss."""
+    if (trade.get("status") != "STOPPED OUT" or trade.get("target_index")
+            or float(trade.get("realized_pnl") or 0) >= 0):
+        return False
+    updates = trade.get("stop_updates") or []
+    events = trade.get("events") or []
+    if not updates or updates[-1].get("reason") != "native_half_r_fee_adjusted_entry":
+        return False
+    return (any(e.get("event_type") == "STOP_LOSS" for e in events)
+            and not any(e.get("event_type") == "TP1" for e in events))
+
+
 @app.get("/api/v093/overview")
 def v093_overview():
     trades = list_v093_trades()
@@ -399,9 +412,10 @@ def v093_overview():
         if str(t["trade_id"]) in tp1_trade_ids
         or (t["status"] != "ACTIVE" and float(t.get("realized_pnl") or 0) > 0)
     )
+    protected = {t["trade_id"]: float(t["realized_pnl"]) for t in closed if _half_r_exit(t)}
     losses = sum(
         1 for t in closed
-        if str(t["trade_id"]) not in tp1_trade_ids
+        if t["trade_id"] not in protected and str(t["trade_id"]) not in tp1_trade_ids
         and float(t.get("realized_pnl") or 0) < 0
     )
     recovery_trades = [trade for trade in trades if trade["management_mode"] == "RECOVERY"]
@@ -466,6 +480,8 @@ def v093_overview():
             "realized_net_pnl_usd": sum(trade["net_realized_pnl"] for trade in recovery_trades),
             "fees_usd": sum(trade["total_fees"] for trade in recovery_trades),
         },
+        "half_r_exits": len(protected),
+        "half_r_pnl_usd": sum(protected.values()),
         "winning_trades": wins,
         "losing_trades": losses,
         "best_trade": best,

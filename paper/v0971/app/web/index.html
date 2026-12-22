@@ -62,7 +62,7 @@ main{padding:22px 24px;max-width:1600px;margin:auto}.page{display:none}.page.act
 .btc-live-chip{display:inline-flex;align-items:center;gap:7px;padding:4px 11px;border:1px solid rgba(126,182,255,.42);border-radius:20px;background:rgba(126,182,255,.09);color:var(--blue);font-size:12px;font-weight:750;font-variant-numeric:tabular-nums}
 .btc-live-chip span{font-size:10px;color:var(--muted);letter-spacing:.04em}
 .account-group,.positions-group{display:flex;flex-direction:column;justify-content:space-between;gap:10px}
-.account-row{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+.account-row{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px}
 .overview-metric{height:100%}
 .overview-metric .value{font-size:clamp(15px,1.5vw,20px)}
 .winloss-meta,.position-sides,.slot-lines{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-top:7px;font-size:11px;font-variant-numeric:tabular-nums}
@@ -131,7 +131,7 @@ main{padding:12px 18px;max-width:1700px}
 #historyTable,#setupHistoryTable{width:100%;min-width:0;overflow:visible}
 #historyTable .table-wrap,#setupHistoryTable .table-wrap{display:none}
 @media(max-width:900px){.history-trade-list,.setup-history-list{grid-template-columns:1fr}}
-@media(max-width:700px){main{padding:10px 9px}.merged-overview-group .account-row{grid-template-columns:repeat(3,minmax(0,1fr))}.overview-secondary-row{grid-template-columns:repeat(2,minmax(0,1fr))}.overview-metric{padding:5px}.overview-metric .value{font-size:14px}.chart-wrap,.chart-wrap canvas{height:180px!important}.history-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.history-extra{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:700px){main{padding:10px 9px}.merged-overview-group .account-row{grid-template-columns:repeat(2,minmax(0,1fr))}.overview-secondary-row{grid-template-columns:repeat(2,minmax(0,1fr))}.overview-metric{padding:5px}.overview-metric .value{font-size:14px}.chart-wrap,.chart-wrap canvas{height:180px!important}.history-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.history-extra{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-height:850px) and (min-width:900px){.chart-wrap,.chart-wrap canvas{height:200px!important}.equity-card{padding:7px 10px}.merged-overview-group{padding:8px}.performance-grid{margin:4px 0}}
 
 
@@ -720,9 +720,10 @@ async function loadOverview(){
  $("overviewCards").innerHTML=`
   <section class="overview-group account-group merged-overview-group">
    <h2 class="overview-group-title">Account &amp; Positions</h2>
-   <div class="account-row">${metric("Equity",usd(accountEquity))}${metric("TPNL",usd(Number(d.realized_pnl_usd||0)+Number(d.unrealized_pnl_usd||0)),moneyClass(Number(d.realized_pnl_usd||0)+Number(d.unrealized_pnl_usd||0)))}${metric("Used Margin",usd(d.active_margin_usd))}</div>
+   <div class="account-row">${metric("Equity",usd(accountEquity))}${metric("TPNL",usd(Number(d.realized_pnl_usd||0)+Number(d.unrealized_pnl_usd||0)),moneyClass(Number(d.realized_pnl_usd||0)+Number(d.unrealized_pnl_usd||0)))}${metric("Used Margin",usd(d.active_margin_usd))}
+    <div class="overview-metric" title="Pre-TP1 losses at the 0.5R break-even stop. Included in TPNL, excluded from Win Rate."><div class="label">0.5R Protected Exits · ${n(d.half_r_exits||0)}</div><div class="value ${moneyClass(Number(d.half_r_pnl_usd||0))}">${usd(Number(d.half_r_pnl_usd||0))}</div></div></div>
    <div class="overview-secondary-row">
-    <div class="overview-metric"><div class="label">Win Rate</div><div class="value">${Number(d.win_rate_percent||0).toFixed(2)}%</div><div class="winloss-meta"><span class="positive">Win ${wins}</span><span class="negative">Lose ${losses}</span></div><div class="winloss-bar" role="img" aria-label="${wins} wins and ${losses} losses"><i class="win" style="width:${winPct}%"></i><i class="lose" style="width:${lossPct}%"></i></div></div>
+    <div class="overview-metric"><div class="label">Win Rate · excl. 0.5R exits</div><div class="value">${Number(d.win_rate_percent||0).toFixed(2)}%</div><div class="winloss-meta"><span class="positive">Win ${wins}</span><span class="negative">Lose ${losses}</span></div><div class="winloss-bar" role="img" aria-label="${wins} wins and ${losses} losses"><i class="win" style="width:${winPct}%"></i><i class="lose" style="width:${lossPct}%"></i></div></div>
     <div class="overview-metric"><div class="label">Total Trades</div><div class="value">${n(totalTrades)}</div><div class="winloss-meta"><span class="positive">Long ${n(totalLong)}</span><span class="negative">Short ${n(totalShort)}</span></div><div class="position-bar" role="img" aria-label="${totalLong} long and ${totalShort} short trades"><i class="long-fill" style="width:${totalTrades?totalLong/totalTrades*100:0}%"></i><i class="short-fill" style="width:${totalTrades?totalShort/totalTrades*100:0}%"></i></div></div>
     ${setupMetric("Waiting Setups","watchlist",waitingRows)}
     ${setupMetric("Approved Signals","signals",approvedRows)}
