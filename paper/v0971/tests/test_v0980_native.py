@@ -163,23 +163,24 @@ def test_hard_loss_uses_executable_bid():
     assert t.realized_pnl < -12.5
 
 @pytest.mark.parametrize("daily,four_hour,hour,expected", [
-    ("BULLISH", "BULLISH", "BULLISH", (4, 0)),
-    ("BULLISH", "BULLISH", "BEARISH", (2, 2)),
-    ("BULLISH", "BEARISH", "BULLISH", (3, 1)),
-    ("BULLISH", "BEARISH", "BEARISH", (1, 3)),
-    ("BEARISH", "BULLISH", "BULLISH", (3, 1)),
-    ("BEARISH", "BULLISH", "BEARISH", (1, 3)),
-    ("BEARISH", "BEARISH", "BULLISH", (2, 2)),
-    ("BEARISH", "BEARISH", "BEARISH", (0, 4)),
+    ("BULLISH", "BULLISH", "BULLISH", (8, 2)),
+    ("BULLISH", "BULLISH", "BEARISH", (5, 5)),
+    ("BULLISH", "BEARISH", "BULLISH", (6, 4)),
+    ("BULLISH", "BEARISH", "BEARISH", (4, 6)),
+    ("BEARISH", "BULLISH", "BULLISH", (6, 4)),
+    ("BEARISH", "BULLISH", "BEARISH", (4, 6)),
+    ("BEARISH", "BEARISH", "BULLISH", (5, 5)),
+    ("BEARISH", "BEARISH", "BEARISH", (2, 8)),
 ])
 def test_native_slots(daily, four_hour, hour, expected):
     intervals = {
         tf: {"status": "VALID", "direction": direction}
         for tf, direction in zip(("1d", "4h", "1h"), (daily, four_hour, hour))
     }
+    intervals["1h"]["distance_percent"] = 1
     slots = slot_allocation(intervals)
     assert (slots["long_slots"], slots["short_slots"]) == expected
-    assert slots["long_slots"] + slots["short_slots"] == 4
+    assert slots["long_slots"] + slots["short_slots"] == 10
 
 
 @pytest.mark.parametrize("hour", [
@@ -193,8 +194,20 @@ def test_native_slots_fallback(hour):
     if hour is not None:
         intervals["1h"] = hour
     slots = slot_allocation(intervals)
-    assert (slots["long_slots"], slots["short_slots"]) == (2, 2)
+    assert (slots["long_slots"], slots["short_slots"]) == (5, 5)
     assert slots["alignment"] == "FALLBACK"
+
+
+@pytest.mark.parametrize("distance,expected", [(0, 7), (.01, 8), (4, 8), (4.01, 7), (None, 7)])
+@pytest.mark.parametrize("side", ["BULLISH", "BEARISH"])
+def test_ten_slot_distance(side, distance, expected):
+    from app.trading import native_execution as execution
+    assert execution.MAX_POSITIONS == service.MAX_OPEN_TRADES == 10
+    intervals = {tf: dict(status="VALID", direction=side) for tf in ("1h", "4h", "1d")}
+    intervals["1h"]["distance_percent"] = -distance if distance and side == "BEARISH" else distance
+    result = slot_allocation(intervals)
+    assert result["same_direction_slots"] == expected
+    assert result["opposite_direction_slots"] == 10 - expected
 
 
 def test_native_slot_reallocation_only_gates_new_entries(monkeypatch):
@@ -235,6 +248,11 @@ def test_native_slot_reallocation_only_gates_new_entries(monkeypatch):
     assert try_entry("LONG") == "DIRECTION_CAPACITY_FULL"
     assert try_entry("SHORT") == "ENTRY_QUOTE_STALE"
     assert active == original
+    # Nine used slots plus a TP1-protected position still allow the tenth.
+    active.extend(dict(active[0], symbol=str(i), direction="SHORT") for i in range(6))
+    assert try_entry("SHORT") == "ENTRY_QUOTE_STALE"
+    active.append(dict(active[-1], symbol="LAST"))
+    assert try_entry("SHORT") == "MAX_POSITIONS"
 
 
 def test_main_full_lifecycle_persistence(fresh,monkeypatch):

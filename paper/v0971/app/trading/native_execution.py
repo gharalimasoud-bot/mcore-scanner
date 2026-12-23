@@ -16,12 +16,11 @@ from app.strategy import ob_hybrid as structure
 from app.trading import v093_service as ledger
 from app.trading.native_retirement import retire
 from app.trading.native_setups import hourly_validity, closed_source, HOUR, M15, PENDING
-from app.trading.paper_risk import FEE_RATE, MARGIN_FRACTION, MAX_MARGIN_FRACTION
+from app.trading.paper_risk import FEE_RATE, MARGIN_FRACTION, MAX_MARGIN_FRACTION, MAX_POSITIONS
 from app.trading.recovery import net_liquidation_pnl
 
 QUOTE_AGE = 5000
 LEVERAGE = 5
-MAX_POSITIONS = 4
 HARD_LOSS = .25
 MIN_RR = 1.5
 

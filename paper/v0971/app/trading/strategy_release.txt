@@ -1,1 +1,1 @@
-v0.981 · Market Breadth 35% · 15m or rolling 1h at entry
+v0.981 · 10 entry slots · BTC SMA50 8/2, 7/3, 6/4, 5/5

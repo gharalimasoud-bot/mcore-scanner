@@ -67,9 +67,9 @@ from app.strategy.ob_hybrid import (
 
 INITIAL_EQUITY = 1000.0
 from app.trading.paper_risk import (
-    BTC_SYMBOL, FEE_RATE, MARGIN_FRACTION, MAX_MARGIN_FRACTION, btc_intervals, slot_allocation,
+    BTC_SYMBOL, FEE_RATE, MARGIN_FRACTION, MAX_MARGIN_FRACTION, MAX_POSITIONS, btc_intervals, slot_allocation,
 )
-MAX_OPEN_TRADES = 4 if NATIVE else 10
+MAX_OPEN_TRADES = MAX_POSITIONS
 SETUP_TTL_MS = SIGNAL_TTL_MS
 BASE_STRATEGY_REVISION = "v0.980" if NATIVE else "v0.971"
 STRATEGY_REVISION = "v0.981-native-main" if NATIVE else "v0.971-bos-retest-live-entry-hard-loss-reweighted-sl05-recovery"

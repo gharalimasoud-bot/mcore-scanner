@@ -5,48 +5,21 @@ from app.strategy.native_mode import NATIVE
 INITIAL_EQUITY = 1000.0
 MARGIN_FRACTION = 0.05
 MAX_MARGIN_FRACTION = 0.50
-MAX_POSITIONS = 4 if NATIVE else 10
+MAX_POSITIONS = 10
 FEE_RATE = 0.0008
 BTC_SYMBOL = "BTC-SWAP-USDT"
 INTERVALS = ({"1h": 3_600_000, "4h": 14_400_000, "1d": 86_400_000} if NATIVE else {"5m": 300_000, "15m": 900_000, "1h": 3_600_000})
 
-
-# Keys are the closed-candle SMA50 directions in 1D, 4H, 1H order.
-NATIVE_SLOT_LIMITS = {
-    ("BULLISH", "BULLISH", "BULLISH"): (4, 0),
-    ("BULLISH", "BULLISH", "BEARISH"): (2, 2),
-    ("BULLISH", "BEARISH", "BULLISH"): (3, 1),
-    ("BULLISH", "BEARISH", "BEARISH"): (1, 3),
-    ("BEARISH", "BULLISH", "BULLISH"): (3, 1),
-    ("BEARISH", "BULLISH", "BEARISH"): (1, 3),
-    ("BEARISH", "BEARISH", "BULLISH"): (2, 2),
-    ("BEARISH", "BEARISH", "BEARISH"): (0, 4),
-}
 
 def slot_allocation(intervals):
     def direction(interval):
         item = intervals.get(interval) or {}
         return item.get("direction") if item.get("status") == "VALID" else None
 
-    if NATIVE:
-        directions = tuple(direction(tf) for tf in ("1d", "4h", "1h"))
-        limits = NATIVE_SLOT_LIMITS.get(directions)
-        long_slots, short_slots = limits if limits is not None else (2, 2)
-        bias = "MIXED"
-        if long_slots > short_slots:
-            bias = "BULLISH"
-        elif short_slots > long_slots:
-            bias = "BEARISH"
-        alignment = "FALLBACK"
-        if limits is not None:
-            alignment = "FULL" if len(set(directions)) == 1 else "PARTIAL"
-        return {"bias": bias, "alignment": alignment, "reason": alignment.lower(),
-                "same_direction_slots": max(long_slots, short_slots),
-                "opposite_direction_slots": min(long_slots, short_slots),
-                "long_slots": long_slots, "short_slots": short_slots}
-    bias = direction("5m")
-    higher = direction("15m"), direction("1h")
-    distance = (intervals.get("5m") or {}).get("distance_percent")
+    primary, middle, slow = ("1h", "4h", "1d") if NATIVE else ("5m", "15m", "1h")
+    bias = direction(primary)
+    higher = direction(middle), direction(slow)
+    distance = (intervals.get(primary) or {}).get("distance_percent")
     aligned = bias in ("BULLISH", "BEARISH")
     if not aligned or bias not in higher:
         bias, same, opposite, alignment = "MIXED", 5, 5, "FALLBACK"
