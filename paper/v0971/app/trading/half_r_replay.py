@@ -122,6 +122,12 @@ def rebuild_snapshots(db, now):
         WHERE trade_id IN (SELECT trade_id FROM half_r_replay_v1 WHERE result='exit')""").fetchone()[0]
     if start is None:
         return
+    rebuild_from(db, now, start)
+
+
+def rebuild_from(db, now, start):
+    hour = 3600000
+    current = now//hour*hour
     ledger = []
     for t in db.execute("SELECT * FROM v093_trades"):
         fills = list(db.execute("""SELECT timestamp_ms,pnl,details_json,event_type
@@ -132,8 +138,8 @@ def rebuild_snapshots(db, now):
             raise ValueError('Unreconciled ledger '+t['symbol'])
         ledger.append((t,fee,fills))
     changed = 0
-    for snap in db.execute("SELECT * FROM half_r_original_snapshots WHERE timestamp_ms>=? ORDER BY timestamp_ms",
-                           (start//hour*hour,)):
+    for snap in db.execute("SELECT * FROM v093_equity_snapshots WHERE timestamp_ms>=? ORDER BY timestamp_ms",
+                           (start//hour*hour,)).fetchall():
         bucket = snap['timestamp_ms']
         end = min(now+1,bucket+hour)
         realized = floating = 0.

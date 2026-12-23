@@ -121,7 +121,7 @@ async def shutdown():
 def health():
     with get_db() as db:
         db.execute("SELECT 1").fetchone()
-    return {"status": "OK", "service": "M-CORE v0.980" if NATIVE else "M-CORE v0.971"}
+    return {"status": "OK", "service": "M-CORE v0.981" if NATIVE else "M-CORE v0.971"}
 
 
 @app.get("/api/engine/status")
@@ -452,6 +452,10 @@ def v093_overview():
                         for trade in recovery_trades)
     recovery_closed = sum(trade["status"] != "ACTIVE" for trade in recovery_trades)
     performance_total = wins + losses
+    if NATIVE:
+        wins = sum(float(t['realized_pnl'] or 0)>0 for t in closed)
+        losses = sum(float(t['realized_pnl'] or 0)<0 for t in closed)
+        performance_total = len(closed)
     best = max(summaries, key=lambda t: t["realized_pnl_usd"]) if summaries else None
     worst = min(summaries, key=lambda t: t["realized_pnl_usd"]) if summaries else None
 
@@ -531,7 +535,9 @@ def v093_equity_live():
         rows=db.execute("""SELECT timestamp_ms,initial_equity_usd,equity_usd,
             realized_pnl_usd,unrealized_pnl_usd,change_percent
             FROM v093_equity_snapshots ORDER BY timestamp_ms DESC LIMIT 2""").fetchall()
-    return {"snapshots":[dict(row,hour_start_ms=row["timestamp_ms"]) for row in reversed(rows)],
+        from app.trading.breadth import snapshot
+        breadth = snapshot(db,now) if NATIVE else None
+    return {"breadth":breadth,"snapshots":[dict(row,hour_start_ms=row["timestamp_ms"]) for row in reversed(rows)],
             "current_hour_ms":now//3_600_000*3_600_000,
             "server_ms":now}
 

@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>M-CORE v0.980</title>
+<title>M-CORE v0.981</title>
 <style>
 
 :root{color-scheme:dark;--bg:#0b1017;--panel:#121b25;--panel2:#182431;--line:#293747;--text:#e8eef5;--muted:#9aabba;--green:#3bd59a;--red:#ff6b78;--blue:#7eb6ff}
@@ -273,7 +273,8 @@ main{padding:12px 18px;max-width:1700px}
 </style>
 </head>
 <body>
-<header><div class="brand">M-CORE <small>v0.980 · OB HYBRID · OB≥60 · DIR≥60</small></div><div id="apiStatus" class="status">Connecting…</div></header>
+<header><div class="brand">M-CORE <small>v0.981 · OB HYBRID · OB≥60 · DIR≥60</small></div><div id="apiStatus" class="status">Connecting…</div></header>
+<div id="breadthNotice" hidden role="status" aria-live="polite" style="background:#352711;color:#ffd880;text-align:center;padding:9px 14px;font-size:13px"></div>
 <nav id="tabs"><button class="active" data-page="overview">Overview</button><button data-page="watchlist">Watchlist</button><button data-page="signals">Signals</button><button data-page="active">Active</button><button data-page="history">History</button><button data-page="chart">Chart</button><button data-page="lab">Lab</button></nav>
 <main>
 <section id="overview" class="page active">
@@ -507,12 +508,13 @@ function directionDetails(record){
  return '<div class="dir-panel"><div class="dir-row"><strong>Direction · '+esc(side)+'</strong><b>'+esc(fmt(score))+' / 100</b></div>'+(items.length?'<div class="dir-reason">Raw points: '+esc(fmt(earned))+' / '+esc(fmt(max))+' · Coverage: '+esc(fmt(max))+'% · Normalized score: '+esc(fmt(score))+'</div>'+rows+'<div class="dir-reason">Premium / Discount: visual only · 0 points</div>':'<div class="dir-reason">Detailed evidence unavailable for this record.</div>')+'</div>';
 }
 
-const usesExecutionLedger = revision => ["v0.980","v0.980-native-main","v0.980-native-setup-preview","v0.971", "v0962", "v0963", "v0963-direction65", "v0963-direction65-rsi5m", "v0963-direction65-rsi5m-ob65", "v0963-direction65-rsi5m-ob65-structural-stop",
+const usesExecutionLedger = revision => ["v0.981-native-main","v0.980","v0.980-native-main","v0.980-native-setup-preview","v0.971", "v0962", "v0963", "v0963-direction65", "v0963-direction65-rsi5m", "v0963-direction65-rsi5m-ob65", "v0963-direction65-rsi5m-ob65-structural-stop",
  "v0963-direction65-rsi5m-ob65-structural-stop-ttl180-mtf",
  "v0963-direction65-rsi5m-ob65-structural-stop-ttl180-mtf-tp1-margin80",
  "v0963-direction65-rsi5m-ob65-structural-stop-ttl180-mtf-tp1-margin80-close60",
  "v0963-direction65-rsi5m-ob65-structural-stop-ttl180-mtf-tp1-margin80-close60-live-retest"].includes(revision);
 const strategyLabel = revision => ({
+  "v0.981-native-main": "M-CORE v0.981 Main",
   "v0.980-native-main": "M-CORE v0.980 Main",
   "v0.980-native-setup-preview": "M-CORE v0.980 Preview",
   "v0.980": "M-CORE v0.980",
@@ -586,6 +588,11 @@ async function pollLiveEquity(){
  try{
   const d=await api("/api/v093/equity-live");
   if(d.server_ms<liveEquityServerMs)return;
+  const b=d.breadth, notice=$("breadthNotice");
+  const message=!b ? "" : !b.ready ? "Entries paused · waiting for closed market candles" :
+    b.blocked.map(side=>side+" entries blocked · Market Breadth below "+b.limit+"% · 15m "+b[side][0].toFixed(2)+"% · 1h "+b[side][1].toFixed(2)+"%").join("  |  ");
+  if(notice.textContent!==message)notice.textContent=message;
+  notice.hidden=!message;
   liveEquityServerMs=d.server_ms;liveEquityHour=d.current_hour_ms;liveEquityPoints=d.snapshots||[];
   if(!equityView)equityView=[[],[]];
   showLiveEquity();
@@ -706,7 +713,7 @@ async function loadOverview(){
  const btc=d.btc_sma_snapshot||{},limits=d.slot_limits||{};
  const waiting=d.setup_counts?.waiting||{LONG:0,SHORT:0},approved=d.setup_counts?.approved||{LONG:0,SHORT:0};
  const totalLong=d.total_long||0,totalShort=d.total_short||0;
- const wins=Number(d.winning_trades||0),losses=Number(d.losing_trades||0),performanceTotal=wins+losses;
+ const wins=Number(d.winning_trades||0),losses=Number(d.losing_trades||0),performanceTotal=Number(d.closed_trades||0);
  const winPct=performanceTotal?wins/performanceTotal*100:0,lossPct=performanceTotal?losses/performanceTotal*100:0;
  const longCount=Number(d.open_long||0),shortCount=Number(d.open_short||0);
  const positionMetric=(label,page,total,long,short)=>`<button type="button" class="overview-metric" data-overview-page="${page}"><span class="label">${label}</span><span class="value">${n(total)}</span><span class="position-sides"><span class="positive">Long ${n(long)}</span><span class="negative">Short ${n(short)}</span></span><span class="position-bar" aria-hidden="true"><i class="long-fill" style="width:${total?long/total*100:0}%"></i><i class="short-fill" style="width:${total?short/total*100:0}%"></i></span></button>`;
@@ -724,9 +731,9 @@ async function loadOverview(){
   <section class="overview-group account-group merged-overview-group">
    <h2 class="overview-group-title">Account &amp; Positions</h2>
    <div class="account-row">${metric("Equity",usd(accountEquity))}${metric("TPNL",usd(Number(d.realized_pnl_usd||0)+Number(d.unrealized_pnl_usd||0)),moneyClass(Number(d.realized_pnl_usd||0)+Number(d.unrealized_pnl_usd||0)))}${metric("Used Margin",usd(d.active_margin_usd))}
-    <div class="overview-metric" title="Pre-TP1 losses at the 0.5R break-even stop. Included in TPNL, excluded from Win Rate."><div class="label">0.5R Protected Exits · ${n(d.half_r_exits||0)}</div><div class="value ${moneyClass(Number(d.half_r_pnl_usd||0))}">${usd(Number(d.half_r_pnl_usd||0))}</div></div></div>
+    <div class="overview-metric" title="Pre-TP1 losses at the 0.5R break-even stop. Included in TPNL, included in closed trade count."><div class="label">0.5R Protected Exits · ${n(d.half_r_exits||0)}</div><div class="value ${moneyClass(Number(d.half_r_pnl_usd||0))}">${usd(Number(d.half_r_pnl_usd||0))}</div></div></div>
    <div class="overview-secondary-row">
-    <div class="overview-metric"><div class="label">Win Rate · excl. 0.5R exits</div><div class="value">${Number(d.win_rate_percent||0).toFixed(2)}%</div><div class="winloss-meta"><span class="positive">Win ${wins}</span><span class="negative">Lose ${losses}</span></div><div class="winloss-bar" role="img" aria-label="${wins} wins and ${losses} losses"><i class="win" style="width:${winPct}%"></i><i class="lose" style="width:${lossPct}%"></i></div></div>
+    <div class="overview-metric"><div class="label">Win Rate · net positive / closed</div><div class="value">${Number(d.win_rate_percent||0).toFixed(2)}%</div><div class="winloss-meta"><span class="positive">Win ${wins}</span><span class="negative">Lose ${losses}</span></div><div class="winloss-bar" role="img" aria-label="${wins} wins and ${losses} losses"><i class="win" style="width:${winPct}%"></i><i class="lose" style="width:${lossPct}%"></i></div></div>
     <div class="overview-metric"><div class="label">Total Trades</div><div class="value">${n(totalTrades)}</div><div class="winloss-meta"><span class="positive">Long ${n(totalLong)}</span><span class="negative">Short ${n(totalShort)}</span></div><div class="position-bar" role="img" aria-label="${totalLong} long and ${totalShort} short trades"><i class="long-fill" style="width:${totalTrades?totalLong/totalTrades*100:0}%"></i><i class="short-fill" style="width:${totalTrades?totalShort/totalTrades*100:0}%"></i></div></div>
     ${setupMetric("Waiting Setups","watchlist",waiting)}
     ${setupMetric("Approved Signals","signals",approved)}

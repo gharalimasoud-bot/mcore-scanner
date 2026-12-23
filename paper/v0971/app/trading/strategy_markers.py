@@ -10,7 +10,7 @@ from app.core.database import get_db
 
 STATE = "native_strategy_marker_state_v1"
 ROOT = Path(__file__).resolve().parents[1]
-MODULES = ("native_execution", "native_setups", "native_retirement", "dynamic",
+MODULES = ("breadth", "native_execution", "native_setups", "native_retirement", "dynamic",
            "smart_targets", "paper_risk", "cyclic_exits", "hybrid_migration",
            "recovery", "v093_service")
 

@@ -383,6 +383,11 @@ def _activate(db,setup,price,book,now,risk_fraction,live=False,connected=lambda:
     if not 60 <= entry_dir <= 80:
         reason = "ENTRY_DIR_BELOW_60" if entry_dir < 60 else "ENTRY_DIR_ABOVE_80"
         return _entry_reject(db,setup,reason,stamp,{"direction_score":entry_dir})
+    from app.trading.breadth import snapshot
+    breadth = snapshot(db, stamp)
+    if not breadth['ready'] or direction in breadth['blocked']:
+        reason = 'MARKET_BREADTH_35' if breadth['ready'] else 'BREADTH_DATA_PENDING'
+        return _entry_reject(db,setup,reason,stamp,breadth)
     active=db.execute("SELECT * FROM v093_trades WHERE status='ACTIVE'").fetchall()
     used=[r for r in active if not ledger.native_capacity_released(r["direction"],r["entry_price"],r["stop_loss"],r["target_index"])]
     if len(used)>=MAX_POSITIONS:

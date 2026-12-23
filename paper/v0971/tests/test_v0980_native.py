@@ -1297,3 +1297,38 @@ def test_existing_tp1_grid_break_even_repair(direction,old,mark,expected):
     assert trade.stop==pytest.approx(expected)
     assert service.native_capacity_released(direction,trade.entry,trade.stop,1)
     assert execute_quote(trade,(mark,mark,END+1,END+1),END+1)==[]
+
+@pytest.fixture(autouse=True)
+def neutral_market_for_legacy_scenarios(monkeypatch,request):
+    # Older unit fixtures only have a single BTC candle, no cross-market feed.
+    if not request.node.name.startswith("test_breadth_"):
+        from app.trading import breadth
+        monkeypatch.setattr(breadth,"snapshot",lambda db,stamp:dict(ready=True,blocked=[]))
+
+
+@pytest.mark.parametrize('side',['LONG','SHORT'])
+@pytest.mark.parametrize('votes',[0,6,7,10])
+def test_breadth_entry(fresh,monkeypatch,side,votes):
+    from app.trading import native_execution as ex
+    from app.trading.breadth import snapshot
+    arm_side(side)
+    monkeypatch.setattr(service,'get_evaluation_for_source',lambda *a:{
+        'long_score':70 if side=='LONG' else 10,'short_score':70 if side=='SHORT' else 10})
+    monkeypatch.setattr(service,'btc_snapshot',lambda *a:{
+        'intervals':{'1h':{'status':'VALID'}},'long_slots':3,'short_slots':3})
+    plan=(98,[104],5) if side=='LONG' else (100,[94],5)
+    monkeypatch.setattr(ex,'structural_plan',lambda *a:(plan,None))
+    with database.get_db() as db:
+        assert not snapshot(db,END+M)['ready']
+        for i in range(20):
+            close=101 if (i<votes)==(side=='LONG') else 99
+            for j in range(-3,2):
+                db.execute("INSERT INTO candles VALUES(?, '15m',?,100,110,90,?,1,1,1)",
+                           ('X'+str(i),END+j*M,close if j<=0 else 200-close))
+        assert snapshot(db,END+M)[side]==[votes*5]*2
+    cross(side,END+M+2)
+    row=setup_row()
+    if votes<7:
+        assert row['native_entry_reason']=='MARKET_BREADTH_35' and row['status']==native.PENDING
+    else:
+        assert row['status']=='ACTIVE'

@@ -58,6 +58,7 @@ def init_db():
             trades INTEGER NOT NULL,
             PRIMARY KEY(symbol,interval,timestamp)
         );
+        CREATE INDEX IF NOT EXISTS idx_breadth_time ON candles(timestamp,symbol,open,close) WHERE interval='15m';
         CREATE INDEX IF NOT EXISTS idx_candles_lookup
             ON candles(symbol,interval,timestamp);
         """)
