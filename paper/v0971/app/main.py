@@ -415,6 +415,13 @@ def _half_r_exit(trade):
             and not any(e.get("event_type") == "TP1" for e in events))
 
 
+def _native_closed_results(closed, protected):
+    eligible = [t for t in closed if t["trade_id"] not in protected]
+    wins = sum(float(t["realized_pnl"] or 0) > 0 for t in eligible)
+    losses = sum(float(t["realized_pnl"] or 0) < 0 for t in eligible)
+    return wins, losses, len(eligible)
+
+
 @app.get("/api/v093/overview")
 def v093_overview():
     trades = list_v093_trades()
@@ -453,9 +460,7 @@ def v093_overview():
     recovery_closed = sum(trade["status"] != "ACTIVE" for trade in recovery_trades)
     performance_total = wins + losses
     if NATIVE:
-        wins = sum(float(t['realized_pnl'] or 0)>0 for t in closed)
-        losses = sum(float(t['realized_pnl'] or 0)<0 for t in closed)
-        performance_total = len(closed)
+        wins, losses, performance_total = _native_closed_results(closed, protected)
     best = max(summaries, key=lambda t: t["realized_pnl_usd"]) if summaries else None
     worst = min(summaries, key=lambda t: t["realized_pnl_usd"]) if summaries else None
 
