@@ -58,9 +58,9 @@ def test_fresh_account_and_hourly_marker(fresh):
     assert strategy.record_equity_snapshot(hour + 3_600_000)
     history = v093_equity_history()
     assert [point["timestamp_ms"] for point in history["snapshots"]] == [hour, hour + 3_600_000]
-    assert [row["strategy_revision"] for row in history["activations"]] == [
-        ("v0.980" if NATIVE else "v0.971"), strategy.STRATEGY_REVISION,
-    ]
+    # Native chart markers require an explicit release, not a schema revision.
+    expected = ["v0.980"] if NATIVE else ["v0.971", strategy.STRATEGY_REVISION]
+    assert [row["strategy_revision"] for row in history["activations"]] == expected
     assert overview["setup_score_minimums"] == {"raw_ob": 60, "direction": 60, "combined": 100}
 
 
@@ -99,7 +99,11 @@ def test_score_boundaries_at_admission_and_entry(fresh, monkeypatch, raw_ob, dir
     history = v093_equity_history()
     assert history["snapshots"] == snapshots
     assert history["activations"][0] == original
-    assert history["activations"][1]["strategy_revision"] == strategy.STRATEGY_REVISION
+    if NATIVE:
+        assert history["activations"] == [original]
+        assert v093_overview()["strategy_improvement_at_ms"] > 0
+    else:
+        assert history["activations"][1]["strategy_revision"] == strategy.STRATEGY_REVISION
     strategy.init_v093_schema()
     assert v093_equity_history()["activations"] == history["activations"]
     with strategy.get_db() as db:

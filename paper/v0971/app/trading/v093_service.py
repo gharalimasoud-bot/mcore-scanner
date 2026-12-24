@@ -72,7 +72,7 @@ from app.trading.paper_risk import (
 MAX_OPEN_TRADES = MAX_POSITIONS
 SETUP_TTL_MS = SIGNAL_TTL_MS
 BASE_STRATEGY_REVISION = "v0.980" if NATIVE else "v0.971"
-STRATEGY_REVISION = "v0.981-native-main" if NATIVE else "v0.971-bos-retest-live-entry-hard-loss-reweighted-sl05-recovery"
+STRATEGY_REVISION = "v0.982-native-main" if NATIVE else "v0.971-bos-retest-live-entry-hard-loss-reweighted-sl05-recovery"
 HARD_LOSS_MARGIN_FRACTION = 0.25
 QUOTE_MAX_AGE_MS = 30_000
 SIGNAL_MIN_OB_SCORE = 60.0

@@ -190,7 +190,7 @@ def _tighten(trade,stop,stamp,reason):
 
 def confirmed_stop_close(db, trade, opened_at, as_of):
     """First closed 15m breach after the current stop became effective."""
-    if trade.stop is None:
+    if trade.stop is None or live_ob_stop(trade):
         return None
     effective=max(opened_at, max((u.get("timestamp", opened_at) for u in trade.stop_updates), default=opened_at))
     comparator="<" if trade.direction=="LONG" else ">"
@@ -205,7 +205,12 @@ def confirmed_stop_close(db, trade, opened_at, as_of):
     return {"confirmed_at_ms":row["timestamp"]+M15,"candle_close":row["close"],"stop":stop}
 
 
-HALF_R_REASON = "native_half_r_fee_adjusted_entry"
+HALF_R_REASON = "native_half_r_live_ob"
+
+
+def live_ob_stop(trade):
+    return (not trade.target_index and bool(trade.stop_updates)
+            and trade.stop_updates[-1].get("reason") == HALF_R_REASON)
 
 
 def protective_entry(entry, sign, tick):
@@ -223,12 +228,15 @@ def execute_quote(trade, book, now, confirmed_stop=None, observations=None):
     if observations is not None:
         observations.append((trade.trade_id,stamp,net))
     hard=net<=-HARD_LOSS*trade.margin_usd
-    if hard or (confirmed_stop is not None and confirmed_stop["confirmed_at_ms"]<=stamp):
+    armed = live_ob_stop(trade)
+    touched = armed and stamp > trade.stop_updates[-1]["timestamp"] and sign*(price-trade.stop) <= 0
+    if hard or touched or (not armed and confirmed_stop is not None and confirmed_stop["confirmed_at_ms"]<=stamp):
         pnl=trade._close_fraction(1,price)
         trade.status="STOPPED OUT"
         return [{"type":"HARD_LOSS_25_PERCENT_MARGIN" if hard else "STOP_LOSS",
                  "timestamp":stamp,"price":price,"pnl":pnl,"net_pnl":trade.realized_pnl,
-                 **({"confirmation_15m":confirmed_stop} if not hard else {})}]
+                 **({} if hard else {"reason": HALF_R_REASON, "ob_edge": trade.stop} if touched
+                    else {"confirmation_15m":confirmed_stop})}]
     # Pre-migration queued quotes can still stop a trade, never fill a new TP.
     if stamp<=getattr(trade,"targets_effective_after_ms",0):
         return []
@@ -254,8 +262,8 @@ def execute_quote(trade, book, now, confirmed_stop=None, observations=None):
             and (not trade.targets or sign*(price-round_exit_price(trade.targets[0],sign,tick)) < 0)):
         risk = -trade.initial_quantity * net_per_unit(trade.entry, trade.initial_stop, sign)
         if risk > 0 and net >= risk * .5:
-            protected = protective_entry(trade.entry, sign, tick)
-            if sign*(price-protected) > 0:
+            protected = getattr(trade, "ob_edge", None)
+            if protected is not None and sign*(price-protected) > 0:
                 event = _tighten(trade, protected, stamp, HALF_R_REASON)
                 if event:
                     events.append(event)
@@ -516,8 +524,9 @@ def process_native_books(books, previous, now, entry_enabled, risk_fraction, lab
     observations=[]
     with ledger.get_db() as db:
         db.execute("BEGIN IMMEDIATE")
-        active=db.execute("""SELECT trade_id,symbol,opened_at_ms FROM v093_trades
-            WHERE status='ACTIVE' AND symbol IN (SELECT value FROM json_each(?))""",(symbols,)).fetchall()
+        active=db.execute("""SELECT t.trade_id,t.symbol,t.opened_at_ms,s.entry AS ob_edge
+            FROM v093_trades t LEFT JOIN ob_setups s ON s.ob_id=t.ob_id
+            WHERE t.status='ACTIVE' AND t.symbol IN (SELECT value FROM json_each(?))""",(symbols,)).fetchall()
         waiting=db.execute("""SELECT * FROM ob_setups WHERE status=?
             AND retest_confirmed_at_ms IS NOT NULL AND native_confirmation_cursor_ms IS NOT NULL
             AND symbol IN (SELECT value FROM json_each(?))""",(PENDING,symbols)).fetchall()
@@ -528,6 +537,7 @@ def process_native_books(books, previous, now, entry_enabled, risk_fraction, lab
             if not valid_symbol(row["symbol"]) or book[2]<=row["opened_at_ms"]:
                 continue
             trade=ledger._load_trade(row["trade_id"])
+            trade.ob_edge = row["ob_edge"]
             trade.price_tick = (price_ticks or {}).get(trade.symbol)
             last=db.execute("SELECT MAX(timestamp_ms) FROM v093_trade_events WHERE trade_id=?",(trade.trade_id,)).fetchone()[0]
             if last is not None and book[2]<=last:

@@ -252,18 +252,22 @@ def test_half_r_before_tp1(sign):
     t.price_tick = '0.01'
     t.targets = [100+sign*8]
     t.realized_pnl = -t.entry*t.initial_quantity*ex.FEE_RATE
+    t.ob_edge = 100-sign*.25
     def quote(move, stamp, confirmed=None):
         p = t.entry+sign*move
         return ex.execute_quote(t,(p,p,stamp,stamp),stamp,confirmed)
     assert not quote(2.1,1)
     events = quote(2.5,2)
     assert [e["reason"] for e in events] == [ex.HALF_R_REASON]
-    assert 0 <= ex.net_per_unit(t.entry,t.stop,sign) < .011
+    assert t.stop == t.ob_edge
     assert t.target_index == 0 and t.initial_quantity == t.remaining_quantity
     assert not ex.ledger.native_capacity_released(t.direction,t.entry,t.stop,0)
     assert not quote(3,3)
-    assert not quote(-.5,4)
-    assert quote(-.5,ex.M15+1,{"confirmed_at_ms":ex.M15})[0]["type"]=="STOP_LOSS"
+    assert not quote(-.1,4,{"confirmed_at_ms":3})
+    assert not ex.execute_quote(t,(99,101,5,5),6000)
+    event = quote(-.25,6)[0]
+    assert event["type"]=="STOP_LOSS" and event["price"] == t.ob_edge
+    assert "confirmation_15m" not in event
     assert t.remaining_quantity==0
 
 
@@ -292,3 +296,30 @@ def test_half_r_replay_confirmation(sign):
     result,(_,event)=decide(db,row,events,mark,27*step)
     assert result=="exit" and event["timestamp"]==26*step
     assert event["price"]==pytest.approx(100-sign*1.01)
+
+
+def test_ob_live_gap_and_tp1_handoff(sign):
+    t = trade(sign)
+    t.initial_stop = t.stop
+    t.ob_edge = 100-sign*.25
+    t.targets = [100+sign*8,100+sign*10]
+    p = 100+sign*3
+    ex.execute_quote(t,(p,p,1,1),1)
+    assert ex.live_ob_stop(t)
+    from copy import deepcopy
+    other = deepcopy(t)
+    hit = t.ob_edge-sign*.3
+    book = (hit,hit+1,2,2) if sign==1 else (hit-1,hit,2,2)
+    assert ex.execute_quote(t,book,2)[0]["price"] == hit
+    tp = other.targets[0]
+    ex.execute_quote(other,(tp,tp,2,2),2)
+    assert not ex.live_ob_stop(other)
+    assert ex.ledger.native_capacity_released(other.direction,other.entry,other.stop,1)
+    assert not ex.execute_quote(other,(hit,hit,3,3),3)
+
+
+def test_ob_replay_skips_pre_arm_wick_and_future_bar():
+    from app.trading.ob_edge_replay import first_touch
+    rows = [[0,60,101,103,98,102],[60,60,102,103,99,101]]
+    assert first_touch(rows,10,110,100,1,.01) is None
+    assert first_touch(rows,10,120,100,1,.01) == (119,99.99,60)

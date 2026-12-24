@@ -191,4 +191,7 @@ def load():
         if db.execute("SELECT 1 FROM sqlite_master WHERE name='half_r_replay_v1'").fetchone():
             for (key,) in db.execute("SELECT trade_id FROM half_r_replay_v1 WHERE result='exit'"):
                 marks.pop(key,None)
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='ob_edge_replay_v982'").fetchone():
+            for (key,) in db.execute("SELECT trade_id FROM ob_edge_replay_v982 WHERE result='estimated_exit'"):
+                marks.pop(key,None)
         return report(db, marks)

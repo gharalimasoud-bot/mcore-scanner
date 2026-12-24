@@ -121,7 +121,7 @@ async def shutdown():
 def health():
     with get_db() as db:
         db.execute("SELECT 1").fetchone()
-    return {"status": "OK", "service": "M-CORE v0.981" if NATIVE else "M-CORE v0.971"}
+    return {"status": "OK", "service": "M-CORE v0.982" if NATIVE else "M-CORE v0.971"}
 
 
 @app.get("/api/engine/status")
@@ -409,7 +409,7 @@ def _half_r_exit(trade):
         return False
     updates = trade.get("stop_updates") or []
     events = trade.get("events") or []
-    if not updates or updates[-1].get("reason") != "native_half_r_fee_adjusted_entry":
+    if not updates or updates[-1].get("reason") not in ("native_half_r_fee_adjusted_entry", "native_half_r_live_ob"):
         return False
     return (any(e.get("event_type") == "STOP_LOSS" for e in events)
             and not any(e.get("event_type") == "TP1" for e in events))

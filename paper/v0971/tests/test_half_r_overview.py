@@ -19,3 +19,9 @@ def test_native_win_rate_excludes_protected_but_keeps_net_pnl():
     assert _native_closed_results(closed, {4: -.25}) == (3, 1, 4)
     assert _native_closed_results(closed[-1:], {4: -.25}) == (0, 0, 0)
     assert sum(t["realized_pnl"] for t in closed) == 4.75
+
+
+def test_live_ob_protection_is_separate_from_win_rate():
+    assert _half_r_exit(dict(status="STOPPED OUT", target_index=0, realized_pnl=-.6,
+                             events=[dict(event_type="STOP_LOSS")],
+                             stop_updates=[dict(reason="native_half_r_live_ob")]))

@@ -10,8 +10,11 @@ from decimal import Decimal
 from pathlib import Path
 from math import isclose
 
-from app.trading.native_execution import (M15, FEE_RATE, HALF_R_REASON,
+from app.trading.native_execution import (M15, FEE_RATE,
                                            sign_of, net_per_unit, protective_entry)
+
+
+HALF_R_REASON = "native_half_r_fee_adjusted_entry"  # Historical replay only.
 
 
 def decide(db, t, events, mark, now):
