@@ -36,17 +36,19 @@ edit('trading/native_execution.py',
                 continue
             price=demo.pending(db,setup,price,book)
             if price is None:'''),
-('    margin=equity*MARGIN_FRACTION','''    margin=demo.size(setup["symbol"],price,equity)
+('    margin=equity*MARGIN_FRACTION','''    margin=demo.size(setup["symbol"],price,equity,db,setup["ob_id"])
     if margin is None:
         return _entry_reject(db,setup,"DEMO_LOT_OR_SPEC",stamp)'''),
 ('    trade.realized_pnl=-price*trade.initial_quantity*FEE_RATE','''    trade.realized_pnl=-price*trade.initial_quantity*demo.MAKER
-    db.execute("UPDATE demo_orders SET state='filled' WHERE ob_id=?",(setup['ob_id'],))'''),
+    demo.filled(db,setup["ob_id"],stamp)'''),
 ('"execution_quote":"ASK" if sign==1 else "BID"','"execution_quote":"SIMULATED_RESTING_LIMIT"'),
 ('        pnl=trade._close_fraction(1,price)','''        price,slip=demo.sweep(trade.symbol,sign,trade.remaining_quantity,price,stamp)
         pnl=trade._close_fraction(1,price)'''),
 ('"pnl":pnl,"net_pnl":trade.realized_pnl','"pnl":pnl,"net_pnl":trade.realized_pnl,"demo_slip":slip'),
 ('trade.targets[trade.target_index], sign, tick))>=0:', 'trade.targets[trade.target_index], sign, tick))>0:'),
 ('        pnl=trade._close_fraction(fraction,price)','''        fill=round_exit_price(trade.targets[i],sign,tick)
+        fraction=demo.split(trade.symbol,before,fraction)
+        if not fraction:break
         pnl=trade._close_fraction(fraction,fill,demo.MAKER)'''),
 ('"type":f"TP{i+1}","timestamp":stamp,"price":price','"type":f"TP{i+1}","timestamp":stamp,"price":fill'))
 edit('strategy/ob_hybrid.py',('def _close_fraction(self, fraction: float, price: float)','def _close_fraction(self, fraction: float, price: float, fee_rate=FEE_RATE)'),('fee = price * qty * FEE_RATE','fee = price * qty * fee_rate'))
@@ -80,7 +82,12 @@ async function demoStats984(){
   const res=await fetch("/api/demo-costs",{cache:"no-store",signal:AbortSignal.timeout(6000)});
   if(!res.ok)throw Error();
   const d=await res.json();
-  banner.textContent=title+" · Fees "+d.fees.toFixed(4)+" · Funding "+d.funding.toFixed(4)+" · Exit slippage "+d.slippage.toFixed(4)+" USDT · Unknown depth "+d.missing+" · Pending "+d.pending+((d.incomplete||d.stale)?" · Incomplete market data":"");
+  const value=(v,n=4)=>v==null?"—":Number(v).toFixed(n);
+  banner.textContent=[title,"Realized gross "+value(d.gross),"Realized net "+value(d.net),"Maker fees "+value(d.maker),"Taker fees "+value(d.taker),
+    "Funding paid "+value(d.paid),"Received "+value(d.received),"Net funding "+value(d.funding),"Depth slippage "+value(d.slippage)+" USDT",
+    "Unknown depth "+d.missing,"Maker entries "+value(d.fill_rate,1)+"%","Missed "+d.missed,"Pending "+d.pending,"Partial "+d.partials,
+    "Measured feed lag "+value(d.feed_lag_ms,0)+" ms","Depth RTT "+value(d.rtt_ms,0)+" ms","Simulated fill delay "+value(d.mean_fill_ms,0)+" ms",
+    "Snapshot max DD "+value(d.drawdown,2)+"%","Estimated fills and settlement marks"+((d.incomplete||d.stale)?" · Incomplete market data":"")].join(" · ");
  }catch{banner.textContent=title+" · Metrics unavailable"}
 }
 demoStats984();setInterval(demoStats984,10000);
@@ -95,3 +102,17 @@ for file in [page,app/'web/chart.js',app/'web/chart.html']:
 # Keep the demo ledger independent of Paper and disable mirrored live controls.
 edit('trading/strategy_markers.py',('        if row:\n            previous = json.loads(row[0])','        if row or current.get("release"):\n            previous = json.loads(row[0]) if row else {}'))
 edit('web/index.html',('</head>','<style>[data-close]{display:none!important}</style></head>'))
+edit('main.py',('M-CORE v0.982','M-CORE v0.984 Demo'),
+     ('100*pnl/row["margin_usd"] if pnl is not None and row["margin_usd"]','100*pnl/row["remaining_margin_usd"] if pnl is not None and row["remaining_margin_usd"]'))
+edit('trading/v093_service.py',('v0.982-native-main','v0.984-demo'),
+     ('be = entry * (sign + FEE_RATE)', 'from app.demo import MAKER\n    be = entry * (sign + MAKER)'),
+     ('100 * d["unrealized_pnl"] / d["margin_usd"] if d["margin_usd"]','100 * d["unrealized_pnl"] / d["remaining_margin_usd"] if d["remaining_margin_usd"]'),
+     ('                ticker = db.execute("SELECT last_price,event_time_ms FROM market_tickers WHERE symbol=? AND price_received_at_ms>=?', '                ticker = db.execute("SELECT bid,ask,updated_at_ms AS event_time_ms FROM market_tickers WHERE symbol=? AND updated_at_ms>=?'),
+     ('            d["current_price"] = float(ticker["last_price"]) if ticker and ticker["last_price"] else (float(latest["close"]) if latest else None)', '            d["current_price"] = ticker["bid" if d["direction"]=="LONG" else "ask"] if ticker else None'),
+     ('(d["current_price"] - d["entry_price"]) * sign * d["remaining_quantity"]','((d["current_price"] - d["entry_price"]) * sign - d["current_price"]*FEE_RATE) * d["remaining_quantity"]'))
+f=app/'trading/native_execution.py'
+f.write_text(f.read_text().replace('entry*(sign+FEE_RATE)/(sign-FEE_RATE)','entry*(sign+demo.MAKER)/(sign-FEE_RATE)'))
+edit('web/chart.html',('href="/"','href="/demo/"'))
+edit('web/index.html',('["v0.982-native-main",','["v0.984-demo","v0.982-native-main",'),
+     ('"v0.982-native-main":','"v0.984-demo":"M-CORE v0.984 Demo", "v0.982-native-main":'),
+     ('<title>M-CORE v0.982</title>','<title>M-CORE v0.984 Demo</title>'))

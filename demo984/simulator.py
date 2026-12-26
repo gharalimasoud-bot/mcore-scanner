@@ -10,6 +10,7 @@ MAKER=0.0002
 TAKER=0.0008
 specs={}
 books={}
+tapes={}
 health={'funding_check_ms':0,'spec_ms':0,'incomplete':True}
 now=lambda:time.time_ns()//1000000
 
@@ -19,37 +20,87 @@ def init():
         CREATE TABLE IF NOT EXISTS demo_funding(
           trade_id TEXT, settlement TEXT, ts INTEGER, qty REAL, mark REAL,
           rate REAL, cash REAL, PRIMARY KEY(trade_id,settlement));
+        CREATE UNIQUE INDEX IF NOT EXISTS demo_funding_time ON demo_funding(trade_id,ts);
+        CREATE TABLE IF NOT EXISTS demo_attempts(ob_id TEXT,ts INTEGER,symbol TEXT,spread REAL,lag INTEGER,
+          ahead REAL,cursor INTEGER,volume REAL DEFAULT 0,requested REAL,filled REAL,fill_ms INTEGER);
+        CREATE INDEX IF NOT EXISTS demo_attempt_key ON demo_attempts(ob_id,ts);
         CREATE TABLE IF NOT EXISTS demo_orders(
           ob_id TEXT PRIMARY KEY, ts INTEGER, price REAL, state TEXT);
         CREATE TABLE IF NOT EXISTS demo_checks(symbol TEXT PRIMARY KEY, through_ms INTEGER);
-        UPDATE demo_orders SET state='restart_cancel' WHERE state='pending';
+        UPDATE demo_orders SET state='restart_cancel' WHERE state IN ('pending','candidate');
         """)
 
 def pending(db,setup,quote,book):
-    """Simulate post-only at inside passive touch. Require a later trade-through proxy."""
     key=setup['ob_id']
-    bid,ask,t,_=book
+    bid,ask,t,received=book
     long=setup['direction']=='LONG'
+    symbol=setup.get('symbol')
     r=db.execute("select ts,price from demo_orders where ob_id=? and state='pending'",(key,)).fetchone()
     if r is None:
         if quote is not None and 0<bid<ask:
-            db.execute("insert or replace into demo_orders values(?,?,?,'pending')",
-                       (key,t,bid if long else ask))
+            limit=bid if long else ask
+            db.execute("insert or replace into demo_orders values(?,?,?,'pending')",(key,t,limit))
+            db.execute("insert into demo_attempts(ob_id,ts,symbol,spread,lag) values(?,?,?,?,?)",
+                       (key,t,symbol,ask-bid,max(0,received-t)))
         return None
     start,limit=r
     if t-start>15000 or t>=setup['expires_at_ms'] or t//900000!=start//900000:
         db.execute("update demo_orders set state='expired' where ob_id=?",(key,))
-    elif t-start>=350 and (ask<limit if long else bid>limit):
+        return None
+    if symbol not in specs or not setup.get('native_confirmation_cursor_ms')==t//900000*900000-900000:
+        return None
+    info=db.execute("select rowid,ahead,cursor,volume,lag from demo_attempts where ob_id=? and ts=? order by rowid desc limit 1",(key,start)).fetchone()
+    if not info:return None
+    row,ahead,cursor,volume,lag=info
+    s=specs[symbol]
+    sign=1 if long else -1
+    if ahead is None:
+        depth=books.get(symbol)
+        if not depth or int(depth['t'])<start+max(350,lag,health.get('rtt_ms',0)) or not 0<=t-int(depth['t'])<=5000:return None
+        levels=depth['b' if long else 'a']
+        if not depth['a'] or not depth['b'] or sign*(float(depth['a' if long else 'b'][0][0])-limit)<=0:
+            db.execute("update demo_orders set state='post_only' where ob_id=?",(key,))
+            return None
+        if sign*(limit-float(levels[-1][0]))<0:return None
+        ahead=sum(float(q) for px,q in levels if sign*(float(px)-limit)>=0)*float(s.mult)
+        cursor=max(t,int(depth['t']))
+        db.execute('update demo_attempts set ahead=?,cursor=? where rowid=?',(ahead,cursor,row))
+        return None
+    tape=tapes.get(symbol,[])
+    prints=[x for x in tape if cursor<int(x['t'])<=t and t-int(x['t'])<=5000]
+    if prints:
+        volume+=sum(float(x['q']) for x in prints if x['ibm'] is long and sign*(float(x['p'])-limit)<0)*float(s.mult)
+        db.execute('update demo_attempts set cursor=?,volume=? where rowid=?',(max(int(x['t']) for x in prints),volume,row))
+    if volume>ahead and (ask<limit if long else bid>limit):
         db.execute("update demo_orders set state='candidate' where ob_id=?",(key,))
         return limit
     return None
 
-def size(symbol,price,equity):
-    if symbol not in specs or not 0<=now()-health['spec_ms']<1800000:
-        return None
+def size(symbol,price,equity,db=None,key=None):
+    if symbol not in specs or not 0<=now()-health['spec_ms']<1800000:return None
     p=Decimal(str(price))
-    qty,error=specs[symbol].size(Decimal(str(equity)),p)
-    return None if error else float(qty*p/5)
+    s=specs[symbol]
+    qty,error=s.size(Decimal(str(equity)),p)
+    if error:return None
+    if db is not None:
+        r=db.execute("select a.rowid,a.volume-a.ahead from demo_attempts a join demo_orders o on o.ob_id=a.ob_id and o.ts=a.ts where a.ob_id=? and o.state='candidate' order by a.rowid desc limit 1",(key,)).fetchone()
+        if not r or r[1] is None:return None
+        available=Decimal(str(r[1]))//s.step*s.step
+        if available<=0:return None
+        db.execute("update demo_attempts set requested=?,filled=? where rowid=?",(float(qty),float(min(qty,available)),r[0]))
+        qty=min(qty,available)
+    return float(qty*p/5)
+
+def filled(db,key,stamp):
+    db.execute("update demo_attempts set fill_ms=? where rowid=(select max(rowid) from demo_attempts where ob_id=?)",(stamp,key))
+    db.execute("update demo_orders set state='filled' where ob_id=?",(key,))
+
+def split(symbol,before,fraction):
+    if symbol not in specs:return 0.
+    step=specs[symbol].step
+    units=round(Decimal(str(before))/step)
+    cut=int(units*Decimal(str(fraction)))
+    return cut/units if units and 0<cut<units else 0.
 
 def sweep(symbol,sign,q,top,ts):
     """Cost vs executable quote. No invented depth when stale or insufficient."""
@@ -107,7 +158,9 @@ async def funding(get,symbol,since,end):
 async def run():
     async with httpx.AsyncClient(base_url='https://api.toobit.com',timeout=30) as client:
         async def get(path,**args):
+            start=time.monotonic()
             res=await client.get(path,params=args)
+            if path.endswith('/depth'):health['rtt_ms']=round((time.monotonic()-start)*1000)
             res.raise_for_status()
             return res.json()
         while True:
@@ -125,9 +178,14 @@ async def run():
                     health['spec_ms']=now()
                 with get_db() as db:
                     active=[r[0] for r in db.execute("select distinct symbol from v093_trades where status='ACTIVE'")]
+                    watching={r[0] for r in db.execute("select distinct a.symbol from demo_attempts a join demo_orders o on o.ob_id=a.ob_id and o.ts=a.ts where o.state='pending' and a.ts>?",(now()-15000,))}
                 async def depth(sym):
                     books[sym]=await get('/quote/v1/depth',symbol=sym,limit=20)
-                await asyncio.gather(*(depth(s) for s in active))
+                    if sym in watching:
+                        tapes[sym]=await get('/quote/v1/trades',symbol=sym,limit=100)
+                for sym in sorted(set(active)|watching):
+                    await depth(sym)
+                    await asyncio.sleep(.08)
                 if now()-health['funding_check_ms']>=60000:
                     end=now()-120000
                     with get_db() as db:
@@ -141,7 +199,7 @@ async def run():
                         except httpx.HTTPStatusError:raise
                         except Exception:failed+=1
                     health.update(funding_check_ms=now(),incomplete=bool(failed))
-                await asyncio.sleep(2)
+                await asyncio.sleep(.55 if watching else 2)
             except Exception as exc:
                 health['incomplete']=True
                 await asyncio.sleep(120 if getattr(getattr(exc,'response',None),'status_code',0) in (418,429) else 10)
@@ -153,5 +211,18 @@ def stats():
         slips=[json.loads(r[0]).get('demo_slip') for r in db.execute(
           "SELECT details_json FROM v093_trade_events WHERE event_type IN ('STOP_LOSS','HARD_LOSS_25_PERCENT_MARGIN')")]
         pending_count=db.execute("SELECT count(*) FROM demo_orders WHERE state='pending' AND ts>?",(now()-15000,)).fetchone()[0]
-        return dict(health,fees=fees,funding=funding_total,slippage=sum(x for x in slips if x is not None),
+        paid,received=db.execute("select coalesce(sum(max(0,-cash)),0),coalesce(sum(max(0,cash)),0) from demo_funding").fetchone()
+        attempts,fills,delay,partials,lag,spread=db.execute("""select count(*),count(fill_ms),avg(fill_ms-ts),
+          coalesce(sum(fill_ms is not null and filled<requested),0),avg(lag),avg(spread) from demo_attempts""").fetchone()
+        net,entry=db.execute("select coalesce(sum(realized_pnl),0),coalesce(sum(entry_price*initial_quantity*?),0) from v093_trades",(MAKER,)).fetchone()
+        tp=sum(float(px)*json.loads(detail)['fill_quantity']*MAKER for px,detail in db.execute("select price,details_json from v093_trade_events where event_type glob 'TP[0-9]*'"))
+        peak=1000.
+        dd=0.
+        for (eq,) in db.execute('select equity_usd from v093_equity_snapshots order by timestamp_ms'):
+            peak=max(peak,eq)
+            dd=max(dd,100*(1-eq/peak))
+        return dict(health,gross=net+fees-funding_total,net=net,maker=entry+tp,taker=max(0,fees-entry-tp),
+                    paid=paid,received=received,fill_rate=100*fills/attempts if attempts else None,
+                    missed=max(0,attempts-fills-pending_count),attempts=attempts,partials=partials,mean_fill_ms=delay,
+                    feed_lag_ms=lag,mean_spread=spread,drawdown=dd,fees=fees,funding=funding_total,slippage=sum(x for x in slips if x is not None),
                     missing=slips.count(None),pending=pending_count,stale=now()-health['spec_ms']>1800000 or now()-health['funding_check_ms']>150000)

@@ -38,6 +38,23 @@ install -d -m755 "$target"
 cp -r release/app "$target/"
 chmod -R a+rX "$target/app"
 install -d -m700 -o mcore-sim984 "$target/data"
+# Initialize a new schema and import public candle rows only, from a consistent read-only snapshot.
+(
+ cd "$target"
+ MCORE_NATIVE_HOURLY=1 MCORE_NATIVE_ADMISSION=1 "$py" -B - <<'PYSEED'
+from app.core.database import init_db, DB_PATH
+import sqlite3,time
+assert DB_PATH.name=='simulation.db' and not DB_PATH.exists()
+init_db()
+with sqlite3.connect(DB_PATH,uri=True) as db:
+    db.execute("ATTACH DATABASE 'file:/opt/mcore-v0980-native/data/mcore-v0980-native.db?mode=ro' AS pub")
+    for interval,period in [('15m',900000),('1h',3600000),('4h',14400000),('1d',86400000)]:
+        db.execute("INSERT INTO main.candles SELECT * FROM pub.candles WHERE interval=? AND timestamp+?<=?",(interval,period,time.time_ns()//1000000))
+    print('Public candles',db.execute("select count(*) from main.candles").fetchone())
+    assert db.execute('pragma main.quick_check').fetchone()==('ok',)
+PYSEED
+ chown -R mcore-sim984 "$target/data"
+)
 cat > "/etc/systemd/system/$unit.service" <<EOF
 [Unit]
 Description=M-CORE simulated portfolio only
@@ -55,6 +72,8 @@ InaccessiblePaths=-/etc/credstore.encrypted -/opt/mcore-demo -/opt/mcore-v0980-n
 ReadWritePaths=$target/data
 Restart=on-failure
 RestartSec=20
+CPUQuota=85%
+MemoryMax=1G
 Nice=10
 UMask=0077
 [Install]
@@ -70,6 +89,11 @@ done
 curl -fsS "$url/api/demo-costs" | python3 -c 'import json,sys; assert json.load(sys.stdin)["spec_ms"]'
 curl -fsS "$url/api/v093/overview" > "$backup/initial.json"
 curl -fsS "$url/api/v093/equity-history?hourly=true" > "$backup/markers.json"
+python3 - "$backup/initial.json" <<'PYBAL'
+import sys,json
+d=json.load(open(sys.argv[1]))
+assert d['initial_equity_usd']==d['equity_usd']==1000 and not d['closed_trades'] and not d['active_positions']
+PYBAL
 python3 - "$site" <<'PY'
 from pathlib import Path
 import sys
@@ -78,6 +102,7 @@ s=f.read_text()
 key='    location = /api/engine/status {'
 assert s.count(key)==1
 f.write_text(s.replace(key,'''    location ^~ /demo/ {
+        auth_basic off;
         proxy_pass http://127.0.0.1:8194/;
         proxy_http_version 1.1;
         proxy_set_header Connection "";
@@ -91,7 +116,7 @@ f.write_text(s.replace(key,'''    location ^~ /demo/ {
 PY
 nginx -t && systemctl reload nginx || exit 1
 sleep 2
-check(){ curl --resolve 65.109.213.125:443:127.0.0.1 -fsS "https://65.109.213.125$1"; }
+check(){ curl -fsS "https://65.109.213.125$1"; }
 check /demo/ > "$backup/demo-check.html"
 grep -q 'id="mode984"' "$backup/demo-check.html"
 check /demo/api/demo-costs
