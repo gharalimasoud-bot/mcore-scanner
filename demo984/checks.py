@@ -114,7 +114,7 @@ class Tests(unittest.TestCase):
     demo.pending(self.db,self.setup,101,self.book)
     demo.books['ABC']=dict(t=1400,b=[[100,2]],a=[[101,1]])
     demo.pending(self.db,self.setup,None,(100,101,1500,1500))
-    demo.tapes['ABC']=[dict(t=1550,p='99',q='2',ibm=True)]
+    demo.tapes['ABC']=[dict(t=1550,p='100',q='2',ibm=True)]
     self.assertIsNone(demo.pending(self.db,self.setup,None,(98,99,1600,1600)))
     demo.tapes['ABC'].append(dict(t=1650,p='99',q='0.5',ibm=True))
     self.assertEqual(demo.pending(self.db,self.setup,None,(98,99,1700,1700)),100)
@@ -122,6 +122,26 @@ class Tests(unittest.TestCase):
         self.assertEqual(demo.size('ABC',100,1000,self.db,'a'),10)
     demo.filled(self.db,'a',1700)
     self.assertEqual(tuple(self.db.execute("select filled,requested from demo_attempts").fetchone()),(.5,2.5))
+ def test_hype_through_not_double_debited(self):
+    from unittest.mock import patch
+    demo.specs['ABC']=SimpleNamespace(mult=Decimal('1'),step=Decimal('0.1'),size=lambda equity,p:(Decimal('3.6'),''))
+    demo.pending(self.db,self.setup,69.336,(69.335,69.336,1000,1125))
+    demo.books['ABC']=dict(t=1400,b=[[69.335,'6793.2']],a=[[69.336,1]])
+    demo.pending(self.db,self.setup,None,(69.335,69.336,1500,1625))
+    demo.tapes['ABC']=[dict(t=1600,p='69.334',q='9',ibm=True)]
+    self.assertIsNone(demo.pending(self.db,self.setup,None,(69.334,69.335,1650,1775)))
+    self.assertEqual(demo.pending(self.db,self.setup,None,(69.332,69.333,1700,1825)),69.335)
+    with patch.dict(demo.health,spec_ms=demo.now()):
+        self.assertAlmostEqual(demo.size('ABC',69.335,1000,self.db,'a'),3.6*69.335/5)
+    self.assertEqual(self.db.execute("select through_qty,confirm_ms from demo_match").fetchone(),('9',1700))
+ def test_queue_rejects_bad_evidence(self):
+    demo.pending(self.db,self.setup,101,self.book)
+    demo.books['ABC']=dict(t=1400,b=[[100,2]],a=[[101,1]])
+    demo.pending(self.db,self.setup,None,(100,101,1500,1500))
+    demo.tapes['ABC']=[dict(t=1499,p='99',q='50',ibm=True),dict(t=1600,p='99',q='20',ibm=False),
+                       dict(t=1601,p='100',q='50',ibm=True),dict(t=1701,p='99',q='30',ibm=True)]
+    self.assertIsNone(demo.pending(self.db,self.setup,None,(98,99,1700,1700)))
+    self.assertIsNone(demo.pending(self.db,self.setup,None,(98,99,7000,7000)))
  def test_no_tape_no_fill(self):
     demo.pending(self.db,self.setup,101,self.book)
     self.assertIsNone(demo.pending(self.db,self.setup,None,(97,98,1500,1500)))

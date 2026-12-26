@@ -26,6 +26,10 @@ def init():
         CREATE INDEX IF NOT EXISTS demo_attempt_key ON demo_attempts(ob_id,ts);
         CREATE TABLE IF NOT EXISTS demo_orders(
           ob_id TEXT PRIMARY KEY, ts INTEGER, price REAL, state TEXT);
+        CREATE TABLE IF NOT EXISTS demo_match(
+          attempt INTEGER PRIMARY KEY, limit_price REAL NOT NULL, queued_ms INTEGER, initial_ahead TEXT,
+          remaining_ahead TEXT, through_ms INTEGER, through_qty TEXT, confirm_ms INTEGER,
+          confirm_bid REAL, confirm_ask REAL);
         CREATE TABLE IF NOT EXISTS demo_checks(symbol TEXT PRIMARY KEY, through_ms INTEGER);
         UPDATE demo_orders SET state='restart_cancel' WHERE state IN ('pending','candidate');
         """)
@@ -42,6 +46,7 @@ def pending(db,setup,quote,book):
             db.execute("insert or replace into demo_orders values(?,?,?,'pending')",(key,t,limit))
             db.execute("insert into demo_attempts(ob_id,ts,symbol,spread,lag) values(?,?,?,?,?)",
                        (key,t,symbol,ask-bid,max(0,received-t)))
+            db.execute("insert into demo_match(attempt,limit_price) values(last_insert_rowid(),?)",(limit,))
         return None
     start,limit=r
     if t-start>15000 or t>=setup['expires_at_ms'] or t//900000!=start//900000:
@@ -62,16 +67,40 @@ def pending(db,setup,quote,book):
             db.execute("update demo_orders set state='post_only' where ob_id=?",(key,))
             return None
         if sign*(limit-float(levels[-1][0]))<0:return None
-        ahead=sum(float(q) for px,q in levels if sign*(float(px)-limit)>=0)*float(s.mult)
+        # Better levels are not orders in our FIFO queue. A same-price trade
+        # consumes displayed size, but does not by itself prove our execution.
+        ahead=sum((Decimal(str(q))*s.mult for px,q in levels if Decimal(str(px))==Decimal(str(limit))),Decimal(0))
         cursor=max(t,int(depth['t']))
-        db.execute('update demo_attempts set ahead=?,cursor=? where rowid=?',(ahead,cursor,row))
+        db.execute('update demo_attempts set ahead=?,cursor=? where rowid=?',(float(ahead),cursor,row))
+        db.execute('update demo_match set queued_ms=?,initial_ahead=?,remaining_ahead=? where attempt=?',
+                   (cursor,str(ahead),str(ahead),row))
         return None
-    tape=tapes.get(symbol,[])
-    prints=[x for x in tape if cursor<int(x['t'])<=t and t-int(x['t'])<=5000]
+    match=db.execute('select remaining_ahead,through_ms,through_qty from demo_match where attempt=?',(row,)).fetchone()
+    if not match or match[0] is None:return None
+    ahead=Decimal(match[0])
+    last=match[1]
+    through=Decimal(match[2] or '0')
+    prints=sorted((x for x in tapes.get(symbol,[]) if cursor<int(x['t'])<=t and t-int(x['t'])<=5000),
+                  key=lambda x:int(x['t']))
+    for x in prints:
+        if x.get('ibm') is not long:continue
+        px,q=Decimal(str(x['p'])),Decimal(str(x['q']))*s.mult
+        if not px.is_finite() or not q.is_finite() or min(px,q)<=0:continue
+        delta=sign*(px-Decimal(str(limit)))
+        if delta==0:
+            ahead=max(Decimal(0),ahead-q)
+        elif delta<0:
+            # Trades strictly beyond the resting price already crossed that
+            # price level. Never deduct its original queue from this volume.
+            ahead=Decimal(0)
+            last=int(x['t'])
+            through+=q
     if prints:
-        volume+=sum(float(x['q']) for x in prints if x['ibm'] is long and sign*(float(x['p'])-limit)<0)*float(s.mult)
-        db.execute('update demo_attempts set cursor=?,volume=? where rowid=?',(max(int(x['t']) for x in prints),volume,row))
-    if volume>ahead and (ask<limit if long else bid>limit):
+        db.execute('update demo_attempts set cursor=?,volume=? where rowid=?',(int(prints[-1]['t']),float(through),row))
+        db.execute('update demo_match set remaining_ahead=?,through_ms=?,through_qty=? where attempt=?',
+                   (str(ahead),last,str(through),row))
+    if last is not None and 0<=t-last<=5000 and through>=s.step and (0<bid<ask) and (ask<limit if long else bid>limit):
+        db.execute('update demo_match set confirm_ms=?,confirm_bid=?,confirm_ask=? where attempt=?',(t,bid,ask,row))
         db.execute("update demo_orders set state='candidate' where ob_id=?",(key,))
         return limit
     return None
@@ -83,7 +112,7 @@ def size(symbol,price,equity,db=None,key=None):
     qty,error=s.size(Decimal(str(equity)),p)
     if error:return None
     if db is not None:
-        r=db.execute("select a.rowid,a.volume-a.ahead from demo_attempts a join demo_orders o on o.ob_id=a.ob_id and o.ts=a.ts where a.ob_id=? and o.state='candidate' order by a.rowid desc limit 1",(key,)).fetchone()
+        r=db.execute("select a.rowid,m.through_qty from demo_attempts a join demo_match m on m.attempt=a.rowid and m.confirm_ms is not null join demo_orders o on o.ob_id=a.ob_id and o.ts=a.ts where a.ob_id=? and o.state='candidate' order by a.rowid desc limit 1",(key,)).fetchone()
         if not r or r[1] is None:return None
         available=Decimal(str(r[1]))//s.step*s.step
         if available<=0:return None
