@@ -275,8 +275,22 @@ main{padding:12px 18px;max-width:1700px}
 <body>
 <header><div class="brand">M-CORE <small>v0.982 · OB HYBRID · OB≥60 · DIR≥60</small></div><div id="apiStatus" class="status">Connecting…</div></header>
 <div id="breadthNotice" hidden role="status" aria-live="polite" style="background:#352711;color:#ffd880;text-align:center;padding:9px 14px;font-size:13px"></div>
-<nav id="tabs"><button class="active" data-page="overview">Overview</button><button data-page="watchlist">Watchlist</button><button data-page="signals">Signals</button><button data-page="active">Active</button><button data-page="history">History</button><button data-page="chart">Chart</button><button data-page="lab">Lab</button></nav>
+<nav id="tabs"><button class="active" data-page="overview">Overview</button><button data-page="watchlist">Watchlist</button><button data-page="signals">Signals</button><button data-page="active">Active</button><button data-page="history">History</button><button data-page="chart">Chart</button><button data-page="lab">Lab</button><button data-page="toobitDemo">Toobit Demo</button></nav>
 <main>
+<section id="toobitDemo" class="page">
+ <div class="heading"><h1>Toobit Demo</h1><strong style="color:#ffd880">EXECUTION LOCKED</strong></div>
+ <div class="card"><h2>Virtual futures · Disconnected</h2>
+ <p>Private demo access and contract specifications remain unverified. No orders can be sent.</p>
+ <p class="muted">All other tabs show Paper data. No Paper balances or positions are included here.</p></div>
+ <div class="card"><h2>Planned allocation</h2>
+ <p>10,000 virtual USDT starting capital · 5% margin per position · 5× leverage</p>
+ <p class="muted">Initial margin 500 USDT · Initial notional 2,500 USDT</p></div>
+ <div class="card"><h2>Exchange account</h2>
+ <p>Equity, positions, fills, realized and unrealized PNL, fees and win rate are unavailable until private demo access is verified.</p></div>
+ <div class="card"><h2>Public demo quotes verified · 26 Dec 2026 UTC</h2>
+ <p>ADA · AVAX · BNB · BTC · DOGE · ETH · LINK · LTC · SOL · XRP</p>
+ <p class="muted">Quote availability only. No instruments approved for execution.</p></div>
+</section>
 <section id="overview" class="page active">
 <div class="heading"><h1>Account Overview</h1><button id="refresh">Refresh</button></div>
 <div id="btcSmaStrip" aria-label="BTC SMA50 trend by timeframe"></div>
