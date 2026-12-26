@@ -77,7 +77,7 @@ edit('trading/v093_service.py',
 ('query = """SELECT t.*,s.score AS ob_score,s.score_json AS ob_score_json,','query = """SELECT t.*, (select coalesce(sum(cash),0) from demo_funding where trade_id=t.trade_id) as funding_cash,s.score AS ob_score,s.score_json AS ob_score_json,'),
 ('d["fee_status"] = "PAPER FILLS"','d["fee_status"] = "SIMULATED VIP 0"'),('d["entry_fee"] = d["entry_price"] * d["initial_quantity"] * FEE_RATE','from app.demo import MAKER\n        d["entry_fee"] = d["entry_price"] * d["initial_quantity"] * MAKER'),
 ('d["gross_realized_pnl"] = d["realized_pnl"] + d["total_fees"]','''d["gross_realized_pnl"] = d["realized_pnl"] + d["total_fees"] - d["funding_cash"]'''))
-(app/'trading/strategy_release.txt').write_text('v0.984 Demo · Simulated maker fills and funding\n')
+(app/'trading/strategy_release.txt').write_text('v0.984 Demo · Before TP1: 0.5R live OB, 1.25R locks net +0.5R\n')
 def header(s,demo):
     options='<option value="/">Paper</option><option value="/demo/">Demo</option>'
     selected='/demo/' if demo else '/'

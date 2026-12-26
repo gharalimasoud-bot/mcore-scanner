@@ -59,3 +59,21 @@ def test_order_requires_paper_admission(fresh, monkeypatch, side, reason):
         cross(side,END+M+500)
         assert setup_row()['native_entry_reason']=='MARKET_BREADTH_35'
         assert not ledger.list_v093_trades()
+
+
+@pytest.mark.parametrize('sign', [1,-1])
+def test_profit_lock_after_maker_entry(sign):
+    from app.strategy.ob_hybrid import Trade
+    t=Trade('lock','ABC','LONG' if sign==1 else 'SHORT',100,20,5)
+    t.stop=t.initial_stop=100-sign*4
+    t.realized_pnl=-100*t.initial_quantity*demo.MAKER
+    t.dynamic={'barriers':[]}
+    t.price_tick='0.01'
+    t.targets=[100+sign*8]
+    p=100+sign*6
+    assert ex.execute_quote(t,(p,p,1,1),1)[0]['reason']==ex.LOCK_REASON
+    risk=-t.initial_quantity*ex.net_per_unit(100,t.initial_stop,sign)
+    assert not ex.execute_quote(t,(p,p,2,2),2)
+    result=ex.execute_quote(t,(t.stop,t.stop,3,3),3)[0]
+    assert result['reason']==ex.LOCK_REASON
+    assert .5*risk<=result['net_pnl']<.5*risk+.01*t.initial_quantity
