@@ -323,3 +323,49 @@ def test_ob_replay_skips_pre_arm_wick_and_future_bar():
     rows = [[0,60,101,103,98,102],[60,60,102,103,99,101]]
     assert first_touch(rows,10,110,100,1,.01) is None
     assert first_touch(rows,10,120,100,1,.01) == (119,99.99,60)
+
+
+def test_lock_exact_net_boundary_and_touch(sign):
+    t = trade(sign)
+    t.stop = t.initial_stop = 100-sign*4
+    t.targets = [100+sign*10]
+    t.ob_edge = 100-sign*.25
+    t.price_tick = '0.01'
+    t.realized_pnl = -100*t.initial_quantity*ex.FEE_RATE
+    risk = -t.initial_quantity * ex.net_per_unit(t.entry,t.initial_stop,sign)
+    trigger = ex.threshold_price(100,sign,t.initial_quantity,t.realized_pnl,1.25*risk)
+    def quote(p,stamp):
+        b = (p,p+.1) if sign==1 else (p-.1,p)
+        return ex.execute_quote(t,(*b,stamp,stamp),stamp)
+    assert quote(trigger-sign*.001,1)[0]["reason"] == ex.HALF_R_REASON
+    assert quote(trigger,2)[0]["reason"] == ex.LOCK_REASON
+    assert ex.live_ob_stop(t) and not t.target_index
+    assert not ex.ledger.native_capacity_released(t.direction,t.entry,t.stop,0)
+    assert not quote(t.stop,2)
+    assert not quote(trigger+sign,3)
+    assert ex.confirmed_stop_close(None,t,0,4) is None
+    assert t.initial_quantity*ex.net_per_unit(100,t.stop-sign*.01,sign) < .5*risk
+    event = quote(t.stop,4)[0]
+    assert event["reason"]==ex.LOCK_REASON and event["net_pnl"]>=.5*risk
+    assert event["profit_stop"] == t.stop and "confirmation_15m" not in event
+
+
+@pytest.mark.parametrize('barrier', [True,False])
+def test_profit_lock_tp_priority_and_handoff(sign,barrier):
+    from copy import deepcopy
+    t=trade(sign)
+    t.initial_stop=t.stop
+    t.ob_edge=100-sign*.25
+    t.targets=[100+sign*8,100+sign*10]
+    t.dynamic['barriers']=[100+sign*9] if barrier else []
+    direct=deepcopy(t)
+    def quote(obj,move,stamp):
+        p=100+sign*move
+        return ex.execute_quote(obj,(p,p,stamp,stamp),stamp)
+    assert quote(direct,8,1)[0]['type']=='TP1'
+    assert quote(t,6,1)[0]['reason']==ex.LOCK_REASON
+    old=t.stop
+    assert quote(t,8,2)[0]['fraction_remaining_closed']==(.75 if barrier else .5)
+    assert not ex.live_ob_stop(t) and t.stop==old
+    assert ex.ledger.native_capacity_released(t.direction,t.entry,t.stop,1)
+    assert not quote(t,0,3)
