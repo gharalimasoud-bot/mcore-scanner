@@ -1,0 +1,97 @@
+"""Generate an isolated application tree; never edit Paper's modules or database."""
+import shutil,sys
+from pathlib import Path
+src=Path(__file__).resolve().parent
+base=src.parent/'paper'/'v0971'/'app'
+out=Path(sys.argv[1]).resolve()
+out.mkdir(parents=True,exist_ok=False)
+app=out/'app'
+shutil.copytree(base,app,ignore=shutil.ignore_patterns('__pycache__','*.pyc'))
+def edit(name,*pairs):
+    f=app/name
+    s=f.read_text()
+    for before,after in pairs:
+        if s.count(before)!=1: raise RuntimeError((name,before))
+        s=s.replace(before,after)
+    f.write_text(s)
+shutil.copy(src/'simulator.py',app/'demo.py')
+(app/'trading/demo_sizing.py').write_text((src.parent/'live983/sizing.py').read_text().split('    def exits(')[0].replace('from parity import partial',''))
+edit('core/database.py',('DB_PATH = DATA_DIR / ("mcore-v0980-native.db" if NATIVE else "mcore-v0971.db")','DB_PATH = DATA_DIR / "simulation.db"'))
+edit('main.py',('    init_v093_schema()', '''    init_v093_schema()
+    demo.init()
+    app.state.simulator=asyncio.create_task(demo.run())'''),
+('    ledger.history_listener = None','''    app.state.simulator.cancel()
+    await asyncio.gather(app.state.simulator,return_exceptions=True)
+    ledger.history_listener = None'''),
+('@app.on_event("startup")','''from app import demo
+@app.get("/api/demo-costs")
+def costs():
+    return demo.stats()
+
+@app.on_event("startup")'''))
+edit('trading/native_execution.py',
+('import uuid','import uuid\nfrom app import demo'),
+('            if price is None and (lab or not directional_exit(setup, prior, book)):', '''            if not connected() or not entry_enabled or not quote_valid(book,clock) or not valid_symbol(symbol) or (eligible_symbols is not None and symbol not in eligible_symbols):
+                db.execute("UPDATE demo_orders SET state='offline' WHERE ob_id=?",(setup['ob_id'],))
+                continue
+            price=demo.pending(db,setup,price,book)
+            if price is None:'''),
+('    margin=equity*MARGIN_FRACTION','''    margin=demo.size(setup["symbol"],price,equity)
+    if margin is None:
+        return _entry_reject(db,setup,"DEMO_LOT_OR_SPEC",stamp)'''),
+('    trade.realized_pnl=-price*trade.initial_quantity*FEE_RATE','''    trade.realized_pnl=-price*trade.initial_quantity*demo.MAKER
+    db.execute("UPDATE demo_orders SET state='filled' WHERE ob_id=?",(setup['ob_id'],))'''),
+('"execution_quote":"ASK" if sign==1 else "BID"','"execution_quote":"SIMULATED_RESTING_LIMIT"'),
+('        pnl=trade._close_fraction(1,price)','''        price,slip=demo.sweep(trade.symbol,sign,trade.remaining_quantity,price,stamp)
+        pnl=trade._close_fraction(1,price)'''),
+('"pnl":pnl,"net_pnl":trade.realized_pnl','"pnl":pnl,"net_pnl":trade.realized_pnl,"demo_slip":slip'),
+('trade.targets[trade.target_index], sign, tick))>=0:', 'trade.targets[trade.target_index], sign, tick))>0:'),
+('        pnl=trade._close_fraction(fraction,price)','''        fill=round_exit_price(trade.targets[i],sign,tick)
+        pnl=trade._close_fraction(fraction,fill,demo.MAKER)'''),
+('"type":f"TP{i+1}","timestamp":stamp,"price":price','"type":f"TP{i+1}","timestamp":stamp,"price":fill'))
+edit('strategy/ob_hybrid.py',('def _close_fraction(self, fraction: float, price: float)','def _close_fraction(self, fraction: float, price: float, fee_rate=FEE_RATE)'),('fee = price * qty * FEE_RATE','fee = price * qty * fee_rate'))
+edit('trading/v093_service.py',
+('query = """SELECT t.*,s.score AS ob_score,s.score_json AS ob_score_json,','query = """SELECT t.*, (select coalesce(sum(cash),0) from demo_funding where trade_id=t.trade_id) as funding_cash,s.score AS ob_score,s.score_json AS ob_score_json,'),
+('d["fee_status"] = "PAPER FILLS"','d["fee_status"] = "SIMULATED VIP 0"'),('d["entry_fee"] = d["entry_price"] * d["initial_quantity"] * FEE_RATE','from app.demo import MAKER\n        d["entry_fee"] = d["entry_price"] * d["initial_quantity"] * MAKER'),
+('d["gross_realized_pnl"] = d["realized_pnl"] + d["total_fees"]','''d["gross_realized_pnl"] = d["realized_pnl"] + d["total_fees"] - d["funding_cash"]'''))
+(app/'trading/strategy_release.txt').write_text('v0.984 Demo · Simulated maker fills and funding\n')
+def header(s,demo):
+    options='<option value="/">Paper</option><option value="/demo/">Demo</option>'
+    selected='/demo/' if demo else '/'
+    options=options.replace('value="'+selected+'"','selected value="'+selected+'"')
+    widget=('<div class="mode984"><select aria-label="Portfolio mode" id="mode984" '
+            'onchange="location.assign(this.value)">'+options+'</select><div id="apiStatus" class="status">Connecting…</div></div>')
+    return s.replace('<div id="apiStatus" class="status">Connecting…</div>',widget).replace('</head>',"""<style>
+    .mode984{display:flex;align-items:center;gap:12px;min-width:0}
+    #mode984{font:600 14px system-ui;color:#e5f4ff;background:#172634;border:1px solid #496176;border-radius:8px;padding:7px 10px;cursor:pointer}
+    .mode984 .status{white-space:normal;overflow-wrap:anywhere}
+    @media(max-width:850px){header{flex-wrap:wrap;gap:6px}.mode984{width:100%;gap:10px}.mode984 .status{font-size:11px}}
+    #cost984{background:#102927;color:#98efce;padding:9px 16px;font-size:12px;line-height:1.55}
+    </style></head>""").replace('<button data-page="toobitDemo">Toobit Demo</button>','')
+page=app/'web/index.html'
+(out/'paper.html').write_text(header(page.read_text(),False))
+s=header(page.read_text(),True).replace('<button data-page="live983">LIVE</button>','')
+s=s.replace('</header>','''</header><div id="cost984" role="status">DEMO · Simulated only · 1,000 USDT</div>
+<script>
+async function demoStats984(){
+ const banner=document.getElementById("cost984");
+ const title="DEMO · 1,000 USDT start · No real orders · Estimated fees (VIP 0) 0.02% / 0.08%";
+ try{
+  const res=await fetch("/api/demo-costs",{cache:"no-store",signal:AbortSignal.timeout(6000)});
+  if(!res.ok)throw Error();
+  const d=await res.json();
+  banner.textContent=title+" · Fees "+d.fees.toFixed(4)+" · Funding "+d.funding.toFixed(4)+" · Exit slippage "+d.slippage.toFixed(4)+" USDT · Unknown depth "+d.missing+" · Pending "+d.pending+((d.incomplete||d.stale)?" · Incomplete market data":"");
+ }catch{banner.textContent=title+" · Metrics unavailable"}
+}
+demoStats984();setInterval(demoStats984,10000);
+</script>''').replace('v0.982 · OB HYBRID','v0.984 DEMO · OB HYBRID')
+page.write_text(s)
+for file in [page,app/'web/chart.js',app/'web/chart.html']:
+    text=file.read_text()
+    for path in ['/api/','/chart','/live983-status.json']:
+        for quote in (chr(34),chr(39),chr(96)):
+            text=text.replace(quote+path,quote+'/demo'+path)
+    file.write_text(text)
+# Keep the demo ledger independent of Paper and disable mirrored live controls.
+edit('trading/strategy_markers.py',('        if row:\n            previous = json.loads(row[0])','        if row or current.get("release"):\n            previous = json.loads(row[0]) if row else {}'))
+edit('web/index.html',('</head>','<style>[data-close]{display:none!important}</style></head>'))
