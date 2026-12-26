@@ -4,7 +4,7 @@ import pytest
 from app.strategy.native_mode import NATIVE
 from app.core import database
 from app.trading import v093_service as service
-from app.trading import native_setups as native
+from app.trading import dynamic, native_setups as native
 from app.strategy.ob_hybrid import OrderBlock, build_hourly_ob
 from app.signals.market_analyzer import analyze_symbol
 from app.signals.evaluation_repository import get_evaluation_for_source
@@ -23,6 +23,8 @@ def fresh(tmp_path, monkeypatch):
     database.init_db()
     service.init_v093_schema()
     native.init_native_setup_schema()
+    if dynamic.enabled():
+        dynamic.init()
     return tmp_path
 
 def add(tf,ts,close=99,high=101,low=97,op=99):
@@ -255,7 +257,20 @@ def test_native_slot_reallocation_only_gates_new_entries(monkeypatch):
     assert try_entry("SHORT") == "MAX_POSITIONS"
 
 
-def test_main_full_lifecycle_persistence(fresh,monkeypatch):
+def fixed_plan(plan):
+    """Match structural_plan's C2 output contract, including persisted policy."""
+    def build(symbol, ob, price, stamp, margin, risk, target_context=None, **kwargs):
+        if target_context and target_context["engine"] == "C2":
+            target_context["dynamic"] = dict(filled=0, bucket=stamp//M, barriers=[], swings=[])
+        return plan, None
+    return build
+
+
+@pytest.mark.parametrize("engine", ["LEGACY", "C2"])
+def test_main_full_lifecycle_persistence(fresh,monkeypatch,engine):
+    monkeypatch.setenv("MCORE_TARGET_ENGINE", engine)
+    if dynamic.enabled():
+        dynamic.init()
     from app.trading.native_execution import process_native_books
     from app.trading import native_execution as execution
     pending()
@@ -264,7 +279,7 @@ def test_main_full_lifecycle_persistence(fresh,monkeypatch):
     stamp=END+M+2
     monkeypatch.setattr(service,"get_evaluation_for_source",lambda *a:{"long_score":70,"short_score":40,"long_breakdown":{}})
     monkeypatch.setattr(service,"btc_snapshot",lambda *a:{"intervals":{tf:{"status":"VALID"} for tf in ("1h","4h","1d")},"long_slots":3,"short_slots":1})
-    monkeypatch.setattr(execution,"structural_plan",lambda *a:((98, [104,108,112], 5.9),None))
+    monkeypatch.setattr(execution,"structural_plan",fixed_plan((98, [104,108,112], 5.9)))
     prev={SYMBOL:(99.4,99.5,stamp-1,stamp-1)}
     curr={SYMBOL:(100.1,100.2,stamp,stamp)}
     process_native_books(prev,{},stamp,False,.15)
@@ -285,6 +300,10 @@ def test_main_full_lifecycle_persistence(fresh,monkeypatch):
     database.init_db()
     service.init_v093_schema()
     native.init_native_setup_schema()
+    if engine == "C2":
+        dynamic.init()
+        with database.get_db() as db:
+            assert dynamic.policy_for(db, rows[0]["trade_id"])["bucket"] == stamp//M
     assert service._load_trade(rows[0]["trade_id"]).remaining_quantity==rows[0]["remaining_quantity"]
     process_native_books({SYMBOL:(90,91,stamp+1,stamp+1)}, {},stamp+1,True,.15,connected=lambda:False)
     assert service.list_v093_trades()[0]["status"]=="ACTIVE"
@@ -294,14 +313,20 @@ def test_main_full_lifecycle_persistence(fresh,monkeypatch):
         q={SYMBOL:(price,price+.1,stamp+i,stamp+i)}
         process_native_books(q,{},stamp+i,True,.15)
         current=service.list_v093_trades()[0]
-        assert current["remaining_margin_usd"]==pytest.approx({1:25,2:12.5,3:0}[i])
+        assert current["remaining_margin_usd"]==pytest.approx(50/2**i if engine=="C2" else {1:25,2:12.5,3:0}[i])
         if i<3:
             assert current["capacity_released"]==1
     rows=service.list_v093_trades()
-    assert len(rows)==1 and rows[0]["status"]=="TARGET HIT"
-    assert rows[0]["remaining_quantity"]==0 and rows[0]["net_realized_pnl"]>0
+    assert len(rows)==1 and rows[0]["net_realized_pnl"]>0
+    if engine=="C2":
+        # A rolling plan retains a runner beyond its last known target.
+        assert rows[0]["status"]=="ACTIVE"
+        assert rows[0]["remaining_quantity"]==pytest.approx(rows[0]["initial_quantity"]/8)
+    else:
+        assert rows[0]["status"]=="TARGET HIT"
+        assert rows[0]["remaining_quantity"]==0
     assert [e["event_type"] for e in rows[0]["events"] if e["event_type"].startswith("TP")]==["TP1","TP2","TP3"]
-    assert setup_row()["status"]=="TARGET HIT"
+    assert setup_row()["status"]==rows[0]["status"]
     assert service.signal_score_gate(60,60)[0]
     assert not service.signal_score_gate(59.99,90)[0]
 
@@ -864,7 +889,11 @@ def test_outside_hour_before_confirmation_is_ignored(fresh,side,close):
 @pytest.mark.parametrize("side",["LONG","SHORT"])
 @pytest.mark.parametrize("block",["MAX_POSITIONS","INVALID_RISK_PLAN","C2_PATH_BLOCKED",
     "STALE","DISABLED","EXCLUDED","MISSING_HOURLY_CANDLE","SUCCESS"])
-def test_retry_after_retest_and_consumption_recovery(fresh,monkeypatch,side,block):
+@pytest.mark.parametrize("engine", ["LEGACY", "C2"])
+def test_retry_after_retest_and_consumption_recovery(fresh,monkeypatch,side,block,engine):
+    monkeypatch.setenv("MCORE_TARGET_ENGINE", engine)
+    if dynamic.enabled():
+        dynamic.init()
     import sqlite3
     from app.trading import native_execution as ex
     bars=4 if block=="MISSING_HOURLY_CANDLE" else 1
@@ -880,7 +909,7 @@ def test_retry_after_retest_and_consumption_recovery(fresh,monkeypatch,side,bloc
     plan=(98,[104],5) if side=="LONG" else (100,[94],5)
     monkeypatch.setattr(ex,"MAX_POSITIONS",0 if block=="MAX_POSITIONS" else 4)
     monkeypatch.setattr(ex,"structural_plan",lambda *a:
-        (None,block) if block in ("C2_PATH_BLOCKED","INVALID_RISK_PLAN") else (plan,None))
+        (None,block) if block in ("C2_PATH_BLOCKED","INVALID_RISK_PLAN") else fixed_plan(plan)(*a))
     cross(side,stamp,enabled=block!="DISABLED",delay=5001 if block=="STALE" else 0,
           eligible_symbols=set() if block=="EXCLUDED" else None)
     success=block=="SUCCESS"
@@ -890,7 +919,7 @@ def test_retry_after_retest_and_consumption_recovery(fresh,monkeypatch,side,bloc
             "STALE":"ENTRY_EXECUTION_FILTER","DISABLED":"ENTRY_DISABLED",
             "EXCLUDED":"ENTRY_DISABLED"}.get(block,block)
     monkeypatch.setattr(ex,"MAX_POSITIONS",4)
-    monkeypatch.setattr(ex,"structural_plan",lambda *a:(plan,None))
+    monkeypatch.setattr(ex,"structural_plan",fixed_plan(plan))
     native.init_native_setup_schema()
     if not success:
         assert setup_row()["status"]==native.PENDING
@@ -910,7 +939,13 @@ def test_retry_after_retest_and_consumption_recovery(fresh,monkeypatch,side,bloc
     assert len(service.list_v093_trades())==1
     price=105 if side=="LONG" else 93
     ex.process_native_books({SYMBOL:(price,price,stamp+11,stamp+11)}, {},stamp+11,True,.25)
-    assert service.list_v093_trades()[0]["status"]=="TARGET HIT"
+    trade=service.list_v093_trades()[0]
+    if engine=="C2":
+        assert trade["status"]=="ACTIVE" and trade["target_index"]==1
+        assert trade["remaining_quantity"]==pytest.approx(trade["initial_quantity"]/2)
+        assert trade["capacity_released"]
+    else:
+        assert trade["status"]=="TARGET HIT"
     native.init_native_setup_schema()
     cross(side,stamp+14)
     assert len(service.list_v093_trades())==1
@@ -976,6 +1011,8 @@ def test_failed_transaction_does_not_consume(fresh,monkeypatch):
 
 @pytest.mark.parametrize("side",["LONG","SHORT"])
 def test_hybrid_atomic_update_and_quote_watermark(fresh,monkeypatch,side):
+    # Migration starts with a pre-C2 position that has already hit TP1.
+    monkeypatch.setenv("MCORE_TARGET_ENGINE","LEGACY")
     from app.trading import hybrid_migration as m, native_execution as ex
     from app.trading.target_audit import read_plan
     from app.trading import lab
@@ -1182,6 +1219,8 @@ def test_entry_filter_records_exact_cause(fresh, cause):
 
 @pytest.mark.parametrize("side",["LONG","SHORT"])
 def test_dynamic_migration_restart_and_ledger(fresh,monkeypatch,side):
+    # Migration starts with a pre-C2 position that has already hit TP1.
+    monkeypatch.setenv("MCORE_TARGET_ENGINE","LEGACY")
     from app.trading import dynamic as d, native_execution as ex
     from app.trading.target_audit import read_plan
     import json
@@ -1350,3 +1389,39 @@ def test_breadth_entry(fresh,monkeypatch,side,votes):
         assert row['native_entry_reason']=='MARKET_BREADTH_35' and row['status']==native.PENDING
     else:
         assert row['status']=='ACTIVE'
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_c2_real_plan_restart_and_partial(fresh, monkeypatch, side):
+    """Use actual candle selection, plan generation, persistence and book execution."""
+    from app.trading import native_execution as ex
+    monkeypatch.setenv("MCORE_TARGET_ENGINE", "C2")
+    dynamic.init()
+    history()
+    if side == "SHORT":
+        # Mirror the upward series around the OB midpoint for a bearish setup.
+        with database.get_db() as db:
+            db.execute("UPDATE candles SET open=198-open, close=198-close, high=198-low, low=198-high WHERE symbol=?", (SYMBOL,))
+    arm_side(side)
+    long = side == "LONG"
+    monkeypatch.setattr(service, "get_evaluation_for_source", lambda *a: {
+        "long_score": 70 if long else 10, "short_score": 10 if long else 70})
+    monkeypatch.setattr(service, "btc_snapshot", lambda *a: {
+        "intervals": {"1h": {"status": "VALID"}}, "long_slots": 5, "short_slots": 5})
+    stamp = END + M + 2
+    cross(side, stamp)
+    row = setup_row()
+    assert row["status"] == "ACTIVE", row["native_entry_reason"]
+    key = row["trade_id"]
+    trade = service._load_trade(key)
+    dynamic.init()
+    with database.get_db() as db:
+        policy = dynamic.policy_for(db, key)
+        assert policy["bucket"] == stamp // M
+    target = trade.targets[0]
+    fraction = dynamic.partial(trade.targets, 0, ex.sign_of(side), policy["barriers"])
+    ex.process_native_books({SYMBOL: (target, target, stamp+1, stamp+1)}, {}, stamp+1, True, .25)
+    after = service._load_trade(key)
+    assert after.target_index == 1 and after.status == "ACTIVE"
+    assert after.remaining_quantity == pytest.approx(trade.initial_quantity * (1-fraction))
+    assert service.native_capacity_released(side, after.entry, after.stop, after.target_index)
