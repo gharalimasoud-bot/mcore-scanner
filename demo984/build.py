@@ -31,16 +31,31 @@ def costs():
 @app.on_event("startup")'''))
 edit('trading/native_execution.py',
 ('import uuid','import uuid\nfrom app import demo'),
-('            if price is None and (lab or not directional_exit(setup, prior, book)):', '''            if not connected() or not entry_enabled or not quote_valid(book,clock) or not valid_symbol(symbol) or (eligible_symbols is not None and symbol not in eligible_symbols):
-                db.execute("UPDATE demo_orders SET state='offline' WHERE ob_id=?",(setup['ob_id'],))
+('            if price is None and (lab or not directional_exit(setup, prior, book)):', '''            # Continue a previously admitted order without requiring a second crossing.
+            working = db.execute("SELECT 1 FROM demo_orders WHERE ob_id=? AND state='pending'",(setup['ob_id'],)).fetchone()
+            if working:
+                if not connected() or not entry_enabled or not quote_valid(book,clock) or not valid_symbol(symbol) or (eligible_symbols is not None and symbol not in eligible_symbols):
+                    db.execute("UPDATE demo_orders SET state='offline' WHERE ob_id=?",(setup['ob_id'],))
+                    continue
+                price=demo.pending(db,setup,None,book)
+                if price is None:
+                    continue
+            elif price is None and (lab or not directional_exit(setup, prior, book)):'''),
+('            if _activate(db,setup,price,book,clock,risk_fraction,live=live,price_tick=tick,','''            if not working:
+                if _activate(db,setup,price,book,clock,risk_fraction,live=live,price_tick=tick,
+                             connected=lambda: connected() and valid_symbol(symbol),preview=True):
+                    demo.pending(db,setup,price,book)
                 continue
-            price=demo.pending(db,setup,price,book)
-            if price is None:'''),
-('    margin=equity*MARGIN_FRACTION','''    margin=demo.size(setup["symbol"],price,equity,db,setup["ob_id"])
+            if _activate(db,setup,price,book,clock,risk_fraction,live=live,price_tick=tick,'''),
+('connected=lambda: True,observations=None,price_tick=None):','connected=lambda: True,observations=None,price_tick=None,preview=False):'),
+('    margin=equity*MARGIN_FRACTION','''    margin=equity*MARGIN_FRACTION if preview else demo.size(setup["symbol"],price,equity,db,setup["ob_id"])
     if margin is None:
         return _entry_reject(db,setup,"DEMO_LOT_OR_SPEC",stamp)'''),
-('    trade.realized_pnl=-price*trade.initial_quantity*FEE_RATE','''    trade.realized_pnl=-price*trade.initial_quantity*demo.MAKER
-    demo.filled(db,setup["ob_id"],stamp)'''),
+('    trade.realized_pnl=-price*trade.initial_quantity*FEE_RATE','''    trade.realized_pnl=-price*trade.initial_quantity*(FEE_RATE if preview else demo.MAKER)'''),
+('    db.execute("""INSERT INTO v093_trades(trade_id,ob_id,symbol,direction,entry_price,','''    if preview:
+        return True
+    demo.filled(db,setup["ob_id"],stamp)
+    db.execute("""INSERT INTO v093_trades(trade_id,ob_id,symbol,direction,entry_price,'''),
 ('"execution_quote":"ASK" if sign==1 else "BID"','"execution_quote":"SIMULATED_RESTING_LIMIT"'),
 ('        pnl=trade._close_fraction(1,price)','''        price,slip=demo.sweep(trade.symbol,sign,trade.remaining_quantity,price,stamp)
         pnl=trade._close_fraction(1,price)'''),
