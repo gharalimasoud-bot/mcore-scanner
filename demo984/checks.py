@@ -180,4 +180,28 @@ class Tests(unittest.TestCase):
     self.db.commit()
     row=ledger.list_v093_trades()[0]
     self.assertAlmostEqual(row['unrealized_pnl_percent'],100*(2-102*.0008)*.5/10)
+ def test_chart_route(self):
+    database.init_db()
+    ledger.init_v093_schema()
+    self.db.execute("""insert into v093_trades(trade_id,ob_id,symbol,direction,entry_price,margin_usd,leverage,initial_quantity,remaining_quantity,status,opened_at_ms)
+    values('fixture','fixture','ABC','LONG',100,20,5,1,1,'ACTIVE',1)""")
+    self.db.execute("insert into candles values('ABC','1h',3600000,100,102,98,101,12,1200,5)")
+    self.db.commit()
+    c=TestClient(app)
+    self.assertEqual(c.get('/chart').status_code,200)
+    self.assertEqual(c.get('/chart/chart.js').status_code,200)
+    data=c.get('/api/chart/trade/fixture?interval=1h').json()
+    self.assertEqual(data['state']['symbol'],'ABC')
+    self.assertEqual(data['candles'][0]['close'],101.)
+ def test_funding_remote_format(self):
+    import json
+    self.db.executescript("""create table v093_trades(trade_id,symbol,direction,initial_quantity,opened_at_ms,closed_at_ms,realized_pnl);
+      insert into v093_trades values('a','ABC','SHORT',2,1,null,0);
+      create table v093_trade_events(id,trade_id,event_type,timestamp_ms,details_json);""")
+    async def get(path,**kwargs):
+        if 'historyFundingRate' in path:return [dict(symbol='ABC',settleTime='120000',settleRate='-0.01',id='3')]
+        self.assertEqual(kwargs['from'],120000)
+        return {'data':[dict(time=120000,open='100')]}
+    for _ in range(2):asyncio.run(demo.funding(get,'ABC',1,130000))
+    self.assertEqual(self.db.execute("select sum(cash) from demo_funding").fetchone()[0],-2.)
 if __name__=='__main__':unittest.main()
