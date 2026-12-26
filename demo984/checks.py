@@ -29,6 +29,53 @@ class Tests(unittest.TestCase):
     demo.specs['ABC']=SimpleNamespace(mult=Decimal('1'),step=Decimal('.001'))
     self.setup=dict(symbol='ABC',native_confirmation_cursor_ms=-900000,direction='LONG',ob_id='a',expires_at_ms=200000)
     self.book=(100,101,1000,1000)
+ def quiet_order(self):
+    self.setup['direction']='SHORT'
+    self.db.execute('''create table ob_setups(ob_id,symbol,direction,status,expires_at_ms,
+        retest_confirmed_at_ms,native_confirmation_cursor_ms)''')
+    self.db.execute("insert into ob_setups values('a','ABC','SHORT','WAITING_1M_RETEST',200000,1,-900000)")
+    demo.pending(self.db,self.setup,100,self.book)
+    self.db.commit()
+ def test_quiet_market_watch_never_fills(self):
+    from unittest.mock import patch
+    self.quiet_order()
+    demo.feed.ingest(dict(symbol='ABC',topic='depth',data=[dict(t=1450,b=[[100,5]],a=[[101,7]])]))
+    demo.tapes['ABC']=[dict(t=1600,ibm=False,p='102',q='1')]
+    with patch.object(demo.feed,'clock',return_value=1900):
+        self.assertIn('ABC',demo.feed.watch())
+    self.assertEqual(self.db.execute("select queued_ms,initial_ahead,confirm_ms from demo_match").fetchone(),(1450,'7',None))
+    self.assertEqual(self.db.execute('select state from demo_orders').fetchone()[0],'pending')
+    self.assertEqual(demo.pending(self.db,self.setup,None,(102,103,2000,2125)),101)
+ def test_quiet_rest_window_and_no_duplicate(self):
+    self.quiet_order()
+    for stamp in (1200,2200):
+        demo.books['ABC']=dict(t=stamp,b=[[100,1]],a=[[101,7]])
+        demo.prime_depth(self.db,2000)
+        self.assertIsNone(self.db.execute("select queued_ms from demo_match").fetchone()[0])
+    demo.prime_depth(self.db,2300)
+    demo.books['ABC']=dict(t=2400,b=[[100,1]],a=[[101,99]])
+    demo.prime_depth(self.db,2500)
+    self.assertEqual(self.db.execute("select source,queued_ms,initial_ahead from demo_evidence,demo_match").fetchone(),('REST',2200,'7'))
+    self.assertIsNone(demo.pending(self.db,self.setup,None,(102,103,2600,2600)))
+ def test_quiet_timeout_and_post_only(self):
+    self.quiet_order()
+    demo.books['ABC']=dict(t=1600,b=[[101,2]],a=[[102,1]])
+    demo.prime_depth(self.db,7200)
+    self.assertEqual(self.db.execute('select state from demo_orders').fetchone()[0],'pending')
+    demo.books['ABC']['t']=8000
+    demo.prime_depth(self.db,8200)
+    self.assertEqual(self.db.execute('select state from demo_orders').fetchone()[0],'post_only')
+ def test_quiet_writer_busy(self):
+    self.quiet_order()
+    demo.books['ABC']=dict(t=1600,b=[[100,1]],a=[[101,2]])
+    self.db.execute('begin immediate')
+    try:
+        from unittest.mock import patch
+        with patch.object(demo.feed,'clock',return_value=1900):
+            demo.feed.watch()
+    finally:
+        self.db.rollback()
+    self.assertIsNone(self.db.execute("select queued_ms from demo_match").fetchone()[0])
  def test_boot(self):
     database.init_db()
     ledger.init_v093_schema()

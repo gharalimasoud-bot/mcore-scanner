@@ -17,6 +17,10 @@ def watch():
         pending = [r[0] for r in db.execute("""SELECT s.symbol FROM demo_orders o
             JOIN ob_setups s ON s.ob_id=o.ob_id WHERE o.state='pending' AND o.ts>?""",
             (cutoff-15000,))]
+        if pending:
+            from app.demo import prime_depth
+            db.execute("PRAGMA busy_timeout=0")
+            prime_depth(db,cutoff)
         ready = [r[0] for r in db.execute("""SELECT symbol FROM ob_setups
             WHERE status='WAITING_1M_RETEST' AND retest_confirmed_at_ms IS NOT NULL
             AND native_confirmation_cursor_ms IS NOT NULL AND expires_at_ms>?

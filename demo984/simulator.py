@@ -47,6 +47,69 @@ def init():
         UPDATE demo_orders SET state='restart_cancel' WHERE state IN ('pending','candidate');
         """)
 
+def eligible_depth(symbol,eligible,t):
+    frames=feed.depths.get(symbol,())
+    rest=books.get(symbol)
+    choices=[(x,'WS') for x in frames]
+    if rest:choices.append((rest,'REST'))
+    usable=[(x,src) for x,src in choices if eligible<=int(x['t'])<=t and t-int(x['t'])<=5000]
+    if not usable:return None
+    return min(usable,key=lambda pair:int(pair[0]['t']))
+
+
+def record_depth(db,key,start,limit,long,row,s,frame):
+    depth,source=frame
+    sign=1 if long else -1
+    levels=depth['b' if long else 'a']
+    if not depth['a'] or not depth['b'] or sign*(float(depth['a' if long else 'b'][0][0])-limit)<=0:
+        db.execute("update demo_orders set state='post_only' where ob_id=?",(key,))
+        return None
+    if sign*(limit-float(levels[-1][0]))<0:
+        db.execute("update demo_evidence set reason='limit outside depth' where ob_id=? and ts=?",(key,start))
+        return None
+    # Better levels are not orders in our FIFO queue. A same-price trade
+    # consumes displayed size, but does not by itself prove our execution.
+    ahead=sum((Decimal(str(q))*s.mult for px,q in levels if Decimal(str(px))==Decimal(str(limit))),Decimal(0))
+    cursor=int(depth['t'])
+    db.execute("update demo_evidence set source=?,reason='no eligible prints observed' where ob_id=? and ts=?",
+               (source,key,start))
+    db.execute('update demo_attempts set ahead=?,cursor=? where rowid=?',(float(ahead),cursor,row))
+    db.execute('update demo_match set queued_ms=?,initial_ahead=?,remaining_ahead=? where attempt=?',
+               (cursor,str(ahead),str(ahead),row))
+    return cursor
+
+
+def prime_depth(db,cutoff):
+    # Existing off-loop watcher only. No synthetic BBO, tape processing or fills.
+    import sqlite3
+    rows=db.execute('''SELECT o.ob_id,o.ts,o.price,s.symbol,s.direction,a.rowid,e.eligible_ms
+        FROM demo_orders o JOIN ob_setups s ON s.ob_id=o.ob_id
+        JOIN demo_attempts a ON a.ob_id=o.ob_id AND a.ts=o.ts
+        JOIN demo_evidence e ON e.ob_id=o.ob_id AND e.ts=o.ts
+        WHERE o.state='pending' AND a.ahead IS NULL AND s.status='WAITING_1M_RETEST'
+          AND s.retest_confirmed_at_ms IS NOT NULL AND s.expires_at_ms>?
+          AND s.native_confirmation_cursor_ms=? AND o.ts BETWEEN ? AND ?''',
+        (cutoff,cutoff//900000*900000-900000,max(cutoff-15000,cutoff//900000*900000),cutoff)).fetchall()
+    for key,start,limit,symbol,direction,row,eligible in rows:
+        spec=specs.get(symbol)
+        frame=eligible_depth(symbol,eligible,cutoff)
+        if not spec or not frame:
+            continue
+        try:
+            db.execute('BEGIN IMMEDIATE')
+        except sqlite3.OperationalError as exc:
+            if 'locked' in str(exc):
+                return
+            raise
+        # The quote worker may have consumed, replaced or cancelled the order.
+        with db:
+            if db.execute('''SELECT 1 FROM demo_orders o JOIN demo_attempts a
+                 ON o.ob_id=a.ob_id AND o.ts=a.ts WHERE a.rowid=? AND o.state='pending'
+                 AND o.ts=? AND a.ahead IS NULL''',(row,start)).fetchone():
+                if record_depth(db,key,start,limit,direction=='LONG',row,spec,frame) is not None:
+                    db.execute("update demo_evidence set reason='queued; no subsequent quote' where ob_id=? and ts=?",(key,start))
+
+
 def pending(db,setup,quote,book):
     key=setup['ob_id']
     def note(reason):
@@ -75,37 +138,22 @@ def pending(db,setup,quote,book):
     if symbol not in specs or setup.get('native_confirmation_cursor_ms')!=t//900000*900000-900000:
         note('missing instrument' if symbol not in specs else 'confirmation window changed')
         return None
-    info=db.execute("select rowid,ahead,cursor,volume,lag from demo_attempts where ob_id=? and ts=? order by rowid desc limit 1",(key,start)).fetchone()
+    info=db.execute("select a.rowid,a.ahead,a.cursor,e.reason from demo_attempts a join demo_evidence e using(ob_id,ts) where a.ob_id=? and a.ts=? order by a.rowid desc limit 1",(key,start)).fetchone()
     if not info:return None
-    row,ahead,cursor,volume,lag=info
+    row,ahead,cursor,reason=info
     s=specs[symbol]
     sign=1 if long else -1
     if ahead is None:
         eligible=db.execute("select eligible_ms from demo_evidence where ob_id=? and ts=?",(key,start)).fetchone()
         if not eligible:return None
-        frames=feed.depths.get(symbol,())
-        rest=books.get(symbol)
-        choices=[(x,'WS') for x in frames]
-        if rest:choices.append((rest,'REST'))
-        usable=[(x,src) for x,src in choices if eligible[0]<=int(x['t'])<=t and t-int(x['t'])<=5000]
-        if not usable:return None
-        depth,source=min(usable,key=lambda pair:int(pair[0]['t']))
-        levels=depth['b' if long else 'a']
-        if not depth['a'] or not depth['b'] or sign*(float(depth['a' if long else 'b'][0][0])-limit)<=0:
-            db.execute("update demo_orders set state='post_only' where ob_id=?",(key,))
-            return None
-        if sign*(limit-float(levels[-1][0]))<0:
-            note('limit outside depth')
-            return None
-        # Better levels are not orders in our FIFO queue. A same-price trade
-        # consumes displayed size, but does not by itself prove our execution.
-        ahead=sum((Decimal(str(q))*s.mult for px,q in levels if Decimal(str(px))==Decimal(str(limit))),Decimal(0))
-        cursor=int(depth['t'])
-        db.execute("update demo_evidence set source=?,reason='no eligible prints observed' where ob_id=? and ts=?",
-                   (source,key,start))
-        db.execute('update demo_attempts set ahead=?,cursor=? where rowid=?',(float(ahead),cursor,row))
-        db.execute('update demo_match set queued_ms=?,initial_ahead=?,remaining_ahead=? where attempt=?',
-                   (cursor,str(ahead),str(ahead),row))
+        frame=eligible_depth(symbol,eligible[0],t)
+        if not frame:return None
+        cursor=record_depth(db,key,start,limit,long,row,s,frame)
+        if cursor is None:return None
+    if cursor>t:return None
+    if reason=='queued; no subsequent quote':
+        db.execute("""UPDATE demo_evidence SET reason='no eligible prints observed'
+            WHERE ob_id=? AND ts=? AND reason='queued; no subsequent quote'""",(key,start))
     match=db.execute('select remaining_ahead,through_ms,through_qty from demo_match where attempt=?',(row,)).fetchone()
     if not match or match[0] is None:return None
     ahead=Decimal(match[0])
