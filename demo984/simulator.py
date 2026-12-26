@@ -4,6 +4,7 @@ from decimal import Decimal
 from app.trading.demo_sizing import Instrument
 from app.core.database import get_db
 import httpx
+from app import maker_feed as feed
 
 # Published VIP 0 futures schedule, not the user's account rate.
 MAKER=0.0002
@@ -31,11 +32,26 @@ def init():
           remaining_ahead TEXT, through_ms INTEGER, through_qty TEXT, confirm_ms INTEGER,
           confirm_bid REAL, confirm_ask REAL);
         CREATE TABLE IF NOT EXISTS demo_checks(symbol TEXT PRIMARY KEY, through_ms INTEGER);
+        CREATE TABLE IF NOT EXISTS demo_evidence(
+          ob_id TEXT, ts INTEGER, eligible_ms INTEGER, source TEXT, reason TEXT,
+          PRIMARY KEY(ob_id,ts));
+        CREATE TRIGGER IF NOT EXISTS demo_result AFTER UPDATE OF state ON demo_orders
+        WHEN NEW.state NOT IN ('pending','candidate')
+        BEGIN
+          UPDATE demo_evidence SET reason=CASE
+            WHEN NEW.state='expired' AND reason='awaiting depth' THEN 'expired without eligible depth'
+            WHEN NEW.state='expired' THEN 'expired: ' || reason
+            ELSE NEW.state END
+            WHERE ob_id=NEW.ob_id AND ts=NEW.ts;
+        END;
         UPDATE demo_orders SET state='restart_cancel' WHERE state IN ('pending','candidate');
         """)
 
 def pending(db,setup,quote,book):
     key=setup['ob_id']
+    def note(reason):
+        db.execute('update demo_evidence set reason=? where ob_id=? and ts=? and reason<>?',
+                   (reason,key,start,reason))
     bid,ask,t,received=book
     long=setup['direction']=='LONG'
     symbol=setup.get('symbol')
@@ -47,12 +63,17 @@ def pending(db,setup,quote,book):
             db.execute("insert into demo_attempts(ob_id,ts,symbol,spread,lag) values(?,?,?,?,?)",
                        (key,t,symbol,ask-bid,max(0,received-t)))
             db.execute("insert into demo_match(attempt,limit_price) values(last_insert_rowid(),?)",(limit,))
+            # Feed lag plus estimated outbound time; freeze once at submission.
+            rtt=feed.status.get('stream_rtt_ms',0) if 0<=received-feed.status.get('sample_ms',0)<20000 else health.get('rtt_ms',0)
+            delay=max(350,received-t+max(0,rtt)//2)
+            db.execute("insert into demo_evidence values(?,?,?,NULL,'awaiting depth')",(key,t,t+delay))
         return None
     start,limit=r
     if t-start>15000 or t>=setup['expires_at_ms'] or t//900000!=start//900000:
         db.execute("update demo_orders set state='expired' where ob_id=?",(key,))
         return None
-    if symbol not in specs or not setup.get('native_confirmation_cursor_ms')==t//900000*900000-900000:
+    if symbol not in specs or setup.get('native_confirmation_cursor_ms')!=t//900000*900000-900000:
+        note('missing instrument' if symbol not in specs else 'confirmation window changed')
         return None
     info=db.execute("select rowid,ahead,cursor,volume,lag from demo_attempts where ob_id=? and ts=? order by rowid desc limit 1",(key,start)).fetchone()
     if not info:return None
@@ -60,27 +81,41 @@ def pending(db,setup,quote,book):
     s=specs[symbol]
     sign=1 if long else -1
     if ahead is None:
-        depth=books.get(symbol)
-        if not depth or int(depth['t'])<start+max(350,lag,health.get('rtt_ms',0)) or not 0<=t-int(depth['t'])<=5000:return None
+        eligible=db.execute("select eligible_ms from demo_evidence where ob_id=? and ts=?",(key,start)).fetchone()
+        if not eligible:return None
+        frames=feed.depths.get(symbol,())
+        rest=books.get(symbol)
+        choices=[(x,'WS') for x in frames]
+        if rest:choices.append((rest,'REST'))
+        usable=[(x,src) for x,src in choices if eligible[0]<=int(x['t'])<=t and t-int(x['t'])<=5000]
+        if not usable:return None
+        depth,source=min(usable,key=lambda pair:int(pair[0]['t']))
         levels=depth['b' if long else 'a']
         if not depth['a'] or not depth['b'] or sign*(float(depth['a' if long else 'b'][0][0])-limit)<=0:
             db.execute("update demo_orders set state='post_only' where ob_id=?",(key,))
             return None
-        if sign*(limit-float(levels[-1][0]))<0:return None
+        if sign*(limit-float(levels[-1][0]))<0:
+            note('limit outside depth')
+            return None
         # Better levels are not orders in our FIFO queue. A same-price trade
         # consumes displayed size, but does not by itself prove our execution.
         ahead=sum((Decimal(str(q))*s.mult for px,q in levels if Decimal(str(px))==Decimal(str(limit))),Decimal(0))
-        cursor=max(t,int(depth['t']))
+        cursor=int(depth['t'])
+        db.execute("update demo_evidence set source=?,reason='no eligible prints observed' where ob_id=? and ts=?",
+                   (source,key,start))
         db.execute('update demo_attempts set ahead=?,cursor=? where rowid=?',(float(ahead),cursor,row))
         db.execute('update demo_match set queued_ms=?,initial_ahead=?,remaining_ahead=? where attempt=?',
                    (cursor,str(ahead),str(ahead),row))
-        return None
     match=db.execute('select remaining_ahead,through_ms,through_qty from demo_match where attempt=?',(row,)).fetchone()
     if not match or match[0] is None:return None
     ahead=Decimal(match[0])
     last=match[1]
     through=Decimal(match[2] or '0')
-    prints=sorted((x for x in tapes.get(symbol,[]) if cursor<int(x['t'])<=t and t-int(x['t'])<=5000),
+    # Use one source per timestamp. REST has no trade IDs; never add overlapping copies.
+    live=feed.prints.get(symbol,())
+    times={int(x['t']) for x in live}
+    evidence=list(live)+[x for x in tapes.get(symbol,[]) if int(x['t']) not in times]
+    prints=sorted((x for x in evidence if cursor<int(x['t'])<=t and 0<=t-int(x['t'])<=5000),
                   key=lambda x:int(x['t']))
     for x in prints:
         if x.get('ibm') is not long:continue
@@ -96,9 +131,12 @@ def pending(db,setup,quote,book):
             last=int(x['t'])
             through+=q
     if prints:
+        if last is None:note('no trade through limit')
         db.execute('update demo_attempts set cursor=?,volume=? where rowid=?',(int(prints[-1]['t']),float(through),row))
         db.execute('update demo_match set remaining_ahead=?,through_ms=?,through_qty=? where attempt=?',
                    (str(ahead),last,str(through),row))
+    if last is not None:
+        note('below lot step' if through<s.step else 'no fresh opposite quote')
     if last is not None and 0<=t-last<=5000 and through>=s.step and (0<bid<ask) and (ask<limit if long else bid>limit):
         db.execute('update demo_match set confirm_ms=?,confirm_bid=?,confirm_ask=? where attempt=?',(t,bid,ask,row))
         db.execute("update demo_orders set state='candidate' where ob_id=?",(key,))
@@ -250,7 +288,13 @@ def stats():
         for (eq,) in db.execute('select equity_usd from v093_equity_snapshots order by timestamp_ms'):
             peak=max(peak,eq)
             dd=max(dd,100*(1-eq/peak))
-        return dict(health,gross=net+fees-funding_total,net=net,maker=entry+tp,taker=max(0,fees-entry-tp),
+        recent=[dict(r) for r in db.execute('''SELECT a.symbol,a.ts,m.limit_price,
+            e.eligible_ms-a.ts AS delay,m.queued_ms-a.ts AS queued,e.source,
+            coalesce(e.reason,'historical: reason unavailable') AS reason
+            FROM demo_attempts a LEFT JOIN demo_match m ON m.attempt=a.rowid
+            LEFT JOIN demo_evidence e ON e.ob_id=a.ob_id AND e.ts=a.ts
+            ORDER BY a.rowid DESC LIMIT 20''')]
+        return dict(health,**feed.status,recent=recent,gross=net+fees-funding_total,net=net,maker=entry+tp,taker=max(0,fees-entry-tp),
                     paid=paid,received=received,fill_rate=100*fills/attempts if attempts else None,
                     missed=max(0,attempts-fills-pending_count),attempts=attempts,partials=partials,mean_fill_ms=delay,
                     feed_lag_ms=lag,mean_spread=spread,drawdown=dd,fees=fees,funding=funding_total,slippage=sum(x for x in slips if x is not None),

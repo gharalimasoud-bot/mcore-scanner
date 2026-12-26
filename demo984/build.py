@@ -14,14 +14,17 @@ def edit(name,*pairs):
         if s.count(before)!=1: raise RuntimeError((name,before))
         s=s.replace(before,after)
     f.write_text(s)
+shutil.copy(src/'maker_feed.py',app/'maker_feed.py')
 shutil.copy(src/'simulator.py',app/'demo.py')
 (app/'trading/demo_sizing.py').write_text((src.parent/'live983/sizing.py').read_text().split('    def exits(')[0].replace('from parity import partial',''))
 edit('core/database.py',('DB_PATH = DATA_DIR / ("mcore-v0980-native.db" if NATIVE else "mcore-v0971.db")','DB_PATH = DATA_DIR / "simulation.db"'))
 edit('main.py',('    init_v093_schema()', '''    init_v093_schema()
     demo.init()
+    app.state.maker_stream=asyncio.create_task(demo.feed.stream())
     app.state.simulator=asyncio.create_task(demo.run())'''),
 ('    ledger.history_listener = None','''    app.state.simulator.cancel()
-    await asyncio.gather(app.state.simulator,return_exceptions=True)
+    app.state.maker_stream.cancel()
+    await asyncio.gather(app.state.simulator,app.state.maker_stream,return_exceptions=True)
     ledger.history_listener = None'''),
 ('@app.on_event("startup")','''from app import demo
 @app.get("/api/demo-costs")
@@ -30,6 +33,9 @@ def costs():
 
 @app.on_event("startup")'''))
 edit('trading/native_execution.py',
+('    ledger._record_setup_event(setup["ob_id"],"ENTRY_REJECTED",stamp,','''    db.execute("UPDATE demo_orders SET state=? WHERE ob_id=? AND state='candidate'",
+               ('rejected: '+reason,setup['ob_id']))
+    ledger._record_setup_event(setup["ob_id"],"ENTRY_REJECTED",stamp,'''),
 ('import uuid','import uuid\nfrom app import demo'),
 ('            if price is None and (lab or not directional_exit(setup, prior, book)):', '''            # Continue a previously admitted order without requiring a second crossing.
             working = db.execute("SELECT 1 FROM demo_orders WHERE ob_id=? AND state='pending'",(setup['ob_id'],)).fetchone()
@@ -89,6 +95,8 @@ page=app/'web/index.html'
 (out/'paper.html').write_text(header(page.read_text(),False))
 s=header(page.read_text(),True).replace('<button data-page="live983">LIVE</button>','')
 s=s.replace('</header>','''</header><div id="cost984" role="status">DEMO · Simulated only · 1,000 USDT</div>
+<details style="padding:6px 16px"><summary id="makerTitle">Maker attempts</summary>
+<pre id="makerList" style="overflow:auto;line-height:1.55"></pre></details>
 <script>
 async function demoStats984(){
  const banner=document.getElementById("cost984");
@@ -97,6 +105,9 @@ async function demoStats984(){
   const res=await fetch("/api/demo-costs",{cache:"no-store",signal:AbortSignal.timeout(6000)});
   if(!res.ok)throw Error();
   const d=await res.json();
+  document.getElementById("makerTitle").textContent="Maker attempts · Last 20 · "+d.stream_symbols+" streaming markets";
+  document.getElementById("makerList").textContent=["Local time | Market | Limit | Eligible / queued (ms) | Depth | Result",
+    ...d.recent.map(r=>[new Date(r.ts).toLocaleString(),r.symbol,r.limit_price??"—",(r.delay??"—")+" / "+(r.queued??"—"),r.source??"—",r.reason].join(" | "))].join("\\n");
   const value=(v,n=4)=>v==null?"—":Number(v).toFixed(n);
   banner.textContent=[title,"Realized gross "+value(d.gross),"Realized net "+value(d.net),"Maker fees "+value(d.maker),"Taker fees "+value(d.taker),
     "Funding paid "+value(d.paid),"Received "+value(d.received),"Net funding "+value(d.funding),"Depth slippage "+value(d.slippage)+" USDT",

@@ -22,6 +22,8 @@ class Tests(unittest.TestCase):
     self.db=sqlite3.connect(database.DB_PATH)
     self.addCleanup(self.db.close)
     demo.init()
+    demo.feed.depths.clear()
+    demo.feed.prints.clear()
     demo.books.clear()
     demo.tapes.clear()
     demo.specs['ABC']=SimpleNamespace(mult=Decimal('1'),step=Decimal('.001'))
@@ -138,10 +140,46 @@ class Tests(unittest.TestCase):
     demo.pending(self.db,self.setup,101,self.book)
     demo.books['ABC']=dict(t=1400,b=[[100,2]],a=[[101,1]])
     demo.pending(self.db,self.setup,None,(100,101,1500,1500))
-    demo.tapes['ABC']=[dict(t=1499,p='99',q='50',ibm=True),dict(t=1600,p='99',q='20',ibm=False),
+    demo.tapes['ABC']=[dict(t=1399,p='99',q='50',ibm=True),dict(t=1600,p='99',q='20',ibm=False),
                        dict(t=1601,p='100',q='50',ibm=True),dict(t=1701,p='99',q='30',ibm=True)]
     self.assertIsNone(demo.pending(self.db,self.setup,None,(98,99,1700,1700)))
     self.assertIsNone(demo.pending(self.db,self.setup,None,(98,99,7000,7000)))
+ def test_beamx_delayed_book(self):
+    self.setup['direction']='SHORT'
+    demo.pending(self.db,self.setup,100,self.book)
+    demo.feed.ingest(dict(symbol='ABC',topic='depth',data=[
+        dict(t=2500,b=[[100,1]],a=[[101,4426147]]),
+        dict(t=6900,b=[[102,1]],a=[[103,5]])]))
+    tick=dict(v='42',m=False,p='102',q='1',t=4000)
+    demo.feed.ingest(dict(symbol='ABC',topic='trade',data=[tick,tick]))
+    demo.tapes['ABC']=[dict(t=4000,ibm=False,p='102',q='1')]
+    self.assertEqual(demo.pending(self.db,self.setup,None,(102,103,7137,7262)),101)
+    self.assertEqual(self.db.execute("select queued_ms,through_qty from demo_match").fetchone(),(2500,'1'))
+    demo.filled(self.db,'a',7137)
+    self.assertEqual(self.db.execute("select reason,source from demo_evidence").fetchone(),('filled','WS'))
+ def test_latency_and_future(self):
+    from unittest.mock import patch
+    with patch.dict(demo.feed.status,sample_ms=900,stream_rtt_ms=1000):
+        demo.pending(self.db,self.setup,101,(100,101,1000,1125))
+    demo.books['ABC']=dict(t=1600,b=[[100,2]],a=[[101,1]])
+    demo.tapes['ABC']=[dict(t=1700,ibm=True,p='99',q='1')]
+    self.assertIsNone(demo.pending(self.db,self.setup,None,(98,99,1800,1800)))
+    demo.books['ABC']['t']=1900
+    self.assertIsNone(demo.pending(self.db,self.setup,None,(98,99,1800,1800)))
+    self.assertIsNone(demo.pending(self.db,self.setup,None,(98,99,2000,2000)))
+    self.assertEqual(self.db.execute("select eligible_ms from demo_evidence").fetchone()[0],1625)
+ def test_post_only_rejection_logged(self):
+    demo.pending(self.db,self.setup,101,self.book)
+    demo.books['ABC']=dict(t=1500,b=[[99,2]],a=[[100,1]])
+    self.assertIsNone(demo.pending(self.db,self.setup,None,(99,100,1550,1550)))
+    self.assertEqual(self.db.execute("select reason from demo_evidence").fetchone()[0],'post_only')
+ def test_no_depth_reason(self):
+    database.init_db()
+    ledger.init_v093_schema()
+    demo.pending(self.db,self.setup,101,self.book)
+    demo.pending(self.db,self.setup,None,(100,101,17000,17000))
+    self.db.commit()
+    self.assertEqual(demo.stats()['recent'][0]['reason'],'expired without eligible depth')
  def test_no_tape_no_fill(self):
     demo.pending(self.db,self.setup,101,self.book)
     self.assertIsNone(demo.pending(self.db,self.setup,None,(97,98,1500,1500)))
