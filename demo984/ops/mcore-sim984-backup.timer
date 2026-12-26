@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily M-CORE simulation backup
+
+[Timer]
+OnCalendar=*-*-* 02:37:00 UTC
+Persistent=true
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

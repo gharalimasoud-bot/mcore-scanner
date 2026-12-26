@@ -1,0 +1,21 @@
+[Unit]
+Description=M-CORE Paper and Demo performance sampler
+
+[Service]
+Type=oneshot
+User=mcore-sim984
+ExecStart=/usr/bin/python3 -IB /usr/local/lib/mcore-sim984/observe.py
+StateDirectory=mcore-monitor984
+StateDirectoryMode=0700
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+IPAddressDeny=any
+IPAddressAllow=localhost
+Nice=15
+CPUQuota=15%
+MemoryMax=128M
+TimeoutStartSec=30
+UMask=0077
+SyslogLevelPrefix=yes

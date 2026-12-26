@@ -1,0 +1,20 @@
+[Unit]
+Description=Archive inactive demo market candles after verified daily backup
+After=mcore-sim984-backup.service
+
+[Service]
+Type=oneshot
+User=mcore-sim984
+ExecStart=/usr/bin/python3 -B /usr/local/lib/mcore-sim984/archive.py
+Nice=19
+CPUQuota=15%
+IOWeight=10
+IOSchedulingClass=idle
+MemoryMax=128M
+TimeoutStartSec=6min
+PrivateNetwork=yes
+ProtectSystem=strict
+ReadWritePaths=/var/backups/mcore-sim984 /opt/mcore-sim984/data
+ProtectHome=yes
+NoNewPrivileges=yes
+UMask=0077

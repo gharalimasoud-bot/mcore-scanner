@@ -1,0 +1,24 @@
+[Unit]
+Description=Verified online M-CORE simulation backup
+After=mcore-sim984.service
+StartLimitIntervalSec=3h
+StartLimitBurst=3
+
+[Service]
+Type=oneshot
+User=mcore-sim984
+ExecStart=/usr/bin/python3 -IB /usr/local/lib/mcore-sim984/maintain.py
+Nice=19
+CPUQuota=30%
+IOWeight=10
+IOSchedulingClass=idle
+MemoryMax=256M
+TimeoutStartSec=15min
+PrivateNetwork=yes
+ProtectSystem=strict
+ReadWritePaths=/var/backups/mcore-sim984
+ProtectHome=yes
+NoNewPrivileges=yes
+UMask=0077
+Restart=on-failure
+RestartSec=17min

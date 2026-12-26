@@ -1,0 +1,9 @@
+[Unit]
+Description=M-CORE simulation intraday archive
+
+[Timer]
+OnCalendar=*-*-* 03:36:00 UTC
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

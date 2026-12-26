@@ -1,0 +1,9 @@
+[Unit]
+Description=Sample M-CORE performance and summarize the trailing 24 hours
+
+[Timer]
+OnCalendar=*-*-* *:*:37 UTC
+AccuracySec=2s
+
+[Install]
+WantedBy=timers.target
