@@ -17,7 +17,7 @@ from app.trading import v093_service as ledger
 from app.trading.native_retirement import retire
 from app.trading.native_setups import hourly_validity, closed_source, HOUR, M15, PENDING
 from app.trading.paper_risk import FEE_RATE, MARGIN_FRACTION, MAX_MARGIN_FRACTION, MAX_POSITIONS
-from app.trading.recovery import net_liquidation_pnl
+from app.trading.recovery import net_liquidation_pnl, threshold_price
 
 QUOTE_AGE = 5000
 LEVERAGE = 5
@@ -206,11 +206,18 @@ def confirmed_stop_close(db, trade, opened_at, as_of):
 
 
 HALF_R_REASON = "native_half_r_live_ob"
+LOCK_REASON = "native_pre_tp1_125r_lock_050r"
+
+
+def profit_lock_price(entry, sign, qty, realized, risk, tick):
+    """Minimum executable price for net +0.5R, rounded toward profit."""
+    raw = threshold_price(entry, sign, qty, realized, risk * .5)
+    return round_exit_price(raw, -sign, tick)
 
 
 def live_ob_stop(trade):
     return (not trade.target_index and bool(trade.stop_updates)
-            and trade.stop_updates[-1].get("reason") == HALF_R_REASON)
+            and trade.stop_updates[-1].get("reason") in (HALF_R_REASON, LOCK_REASON))
 
 
 def protective_entry(entry, sign, tick):
@@ -231,12 +238,17 @@ def execute_quote(trade, book, now, confirmed_stop=None, observations=None):
     armed = live_ob_stop(trade)
     touched = armed and stamp > trade.stop_updates[-1]["timestamp"] and sign*(price-trade.stop) <= 0
     if hard or touched or (not armed and confirmed_stop is not None and confirmed_stop["confirmed_at_ms"]<=stamp):
+        detail = {}
+        if touched and not hard:
+            reason = trade.stop_updates[-1]["reason"]
+            detail = {"reason":reason, "ob_edge" if reason == HALF_R_REASON else "profit_stop":trade.stop}
+        elif not hard:
+            detail = {"confirmation_15m":confirmed_stop}
         pnl=trade._close_fraction(1,price)
         trade.status="STOPPED OUT"
         return [{"type":"HARD_LOSS_25_PERCENT_MARGIN" if hard else "STOP_LOSS",
                  "timestamp":stamp,"price":price,"pnl":pnl,"net_pnl":trade.realized_pnl,
-                 **({} if hard else {"reason": HALF_R_REASON, "ob_edge": trade.stop} if touched
-                    else {"confirmation_15m":confirmed_stop})}]
+                 **detail}]
     # Pre-migration queued quotes can still stop a trade, never fill a new TP.
     if stamp<=getattr(trade,"targets_effective_after_ms",0):
         return []
@@ -261,7 +273,14 @@ def execute_quote(trade, book, now, confirmed_stop=None, observations=None):
     if (policy is not None and not trade.target_index and trade.initial_stop
             and (not trade.targets or sign*(price-round_exit_price(trade.targets[0],sign,tick)) < 0)):
         risk = -trade.initial_quantity * net_per_unit(trade.entry, trade.initial_stop, sign)
-        if risk > 0 and net >= risk * .5:
+        locked = bool(trade.stop_updates and trade.stop_updates[-1].get("reason")==LOCK_REASON)
+        if not locked and risk > 0 and (net >= risk*1.25 or isclose(net, risk*1.25, rel_tol=1e-12)):
+            protected = profit_lock_price(trade.entry, sign, trade.remaining_quantity,
+                                          trade.realized_pnl, risk, tick)
+            if sign*(price-protected) > 0:
+                event = _tighten(trade, protected, stamp, LOCK_REASON)
+                if event: events.append(event)
+        elif not locked and risk > 0 and net >= risk * .5:
             protected = getattr(trade, "ob_edge", None)
             if protected is not None and sign*(price-protected) > 0:
                 event = _tighten(trade, protected, stamp, HALF_R_REASON)

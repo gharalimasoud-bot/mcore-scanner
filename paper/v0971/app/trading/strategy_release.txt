@@ -1,1 +1,1 @@
-v0.982 · Net 0.5R arms live OB edge exit before TP1
+v0.982 · Before TP1: 0.5R live OB, 1.25R locks net +0.5R

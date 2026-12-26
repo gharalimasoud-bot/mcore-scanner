@@ -194,4 +194,7 @@ def load():
         if db.execute("SELECT 1 FROM sqlite_master WHERE name='ob_edge_replay_v982'").fetchone():
             for (key,) in db.execute("SELECT trade_id FROM ob_edge_replay_v982 WHERE result='estimated_exit'"):
                 marks.pop(key,None)
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='profit_lock_replay'").fetchone():
+            for (key,) in db.execute("SELECT trade_id FROM profit_lock_replay WHERE result IN ('live_exit','confirmed_exit')"):
+                marks.pop(key,None)
         return report(db, marks)
