@@ -62,7 +62,7 @@ main{padding:22px 24px;max-width:1600px;margin:auto}.page{display:none}.page.act
 .btc-live-chip{display:inline-flex;align-items:center;gap:7px;padding:4px 11px;border:1px solid rgba(126,182,255,.42);border-radius:20px;background:rgba(126,182,255,.09);color:var(--blue);font-size:12px;font-weight:750;font-variant-numeric:tabular-nums}
 .btc-live-chip span{font-size:10px;color:var(--muted);letter-spacing:.04em}
 .account-group,.positions-group{display:flex;flex-direction:column;justify-content:space-between;gap:10px}
-.account-row{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px}
+.account-row{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:8px}
 .overview-metric{height:100%}
 .overview-metric .value{font-size:clamp(15px,1.5vw,20px)}
 .winloss-meta,.position-sides,.slot-lines{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-top:7px;font-size:11px;font-variant-numeric:tabular-nums}
@@ -102,6 +102,7 @@ main{padding:12px 18px;max-width:1700px}
 #overviewCards{gap:8px;margin-bottom:8px}
 .merged-overview-group{padding:9px 10px;gap:7px}
 .overview-group-title{font-size:10px;margin-bottom:2px}
+@media(max-width:700px){.account-row>.overview-metric:nth-child(3){grid-column:1/-1}}
 .account-row{gap:6px}.overview-metric{padding:6px 8px}.overview-metric .label{font-size:10px}.overview-metric .value{font-size:clamp(14px,1.35vw,18px);margin-top:2px}
 .winloss-meta,.position-sides,.slot-lines{font-size:10px;margin-top:4px;gap:5px}
 .winloss-bar,.position-bar{height:5px;margin-top:4px}
@@ -736,7 +737,8 @@ async function loadOverview(){
   <section class="overview-group account-group merged-overview-group">
    <h2 class="overview-group-title">Account &amp; Positions</h2>
    <div class="account-row">${metric("Equity",usd(accountEquity))}${metric("TPNL",usd(Number(d.realized_pnl_usd||0)+Number(d.unrealized_pnl_usd||0)),moneyClass(Number(d.realized_pnl_usd||0)+Number(d.unrealized_pnl_usd||0)))}${metric("Used Margin",usd(d.active_margin_usd))}
-    <div class="overview-metric" title="Pre-TP1 losses at the 0.5R protected stop. Included in TPNL. Excluded from Win Rate."><div class="label">0.5R Protected Exits · ${n(d.half_r_exits||0)}</div><div class="value ${moneyClass(Number(d.half_r_pnl_usd||0))}">${usd(Number(d.half_r_pnl_usd||0))}</div></div></div>
+    <div class="overview-metric" title="Pre-TP1 losses at the 0.5R protected stop. Included in TPNL. Excluded from Win Rate."><div class="label">0.5R Protected Exits · ${n(d.half_r_exits||0)}</div><div class="value ${moneyClass(Number(d.half_r_pnl_usd||0))}">${usd(Number(d.half_r_pnl_usd||0))}</div></div>
+    <div class="overview-metric" title="Pre-TP1 exits at the +0.5R stop armed at 1.25R. Net PNL included in TPNL and results counted in Win Rate."><div class="label">1.25R Locked Exits · ${n(d.profit_lock_exits??0)}</div><div class="value ${moneyClass(Number(d.profit_lock_pnl_usd||0))}">${usd(Number(d.profit_lock_pnl_usd||0))}</div></div></div>
    <div class="overview-secondary-row">
     <div class="overview-metric"><div class="label">Win Rate · excl. 0.5R exits</div><div class="value">${Number(d.win_rate_percent||0).toFixed(2)}%</div><div class="winloss-meta"><span class="positive">Win ${wins}</span><span class="negative">Lose ${losses}</span></div><div class="winloss-bar" role="img" aria-label="${wins} wins and ${losses} losses"><i class="win" style="width:${winPct}%"></i><i class="lose" style="width:${lossPct}%"></i></div></div>
     <div class="overview-metric"><div class="label">Total Trades</div><div class="value">${n(totalTrades)}</div><div class="winloss-meta"><span class="positive">Long ${n(totalLong)}</span><span class="negative">Short ${n(totalShort)}</span></div><div class="position-bar" role="img" aria-label="${totalLong} long and ${totalShort} short trades"><i class="long-fill" style="width:${totalTrades?totalLong/totalTrades*100:0}%"></i><i class="short-fill" style="width:${totalTrades?totalShort/totalTrades*100:0}%"></i></div></div>

@@ -25,3 +25,20 @@ def test_live_ob_protection_is_separate_from_win_rate():
     assert _half_r_exit(dict(status="STOPPED OUT", target_index=0, realized_pnl=-.6,
                              events=[dict(event_type="STOP_LOSS")],
                              stop_updates=[dict(reason="native_half_r_live_ob")]))
+
+
+def test_profit_lock_only_counts_pre_tp1_stop_fills():
+    from app.main import _profit_lock_exit
+    from app.trading.native_execution import LOCK_REASON
+    stop = dict(event_type="STOP_LOSS", details=dict(reason=LOCK_REASON))
+    row = dict(status="STOPPED OUT", target_index=0, realized_pnl=2.15,
+               events=[stop], stop_updates=[dict(reason=LOCK_REASON)])
+    assert _profit_lock_exit(row) and not _half_r_exit(row)
+    assert _profit_lock_exit(row | dict(realized_pnl=-.03))
+    assert _profit_lock_exit(row | dict(events=[dict(event_type="STOP_LOSS",
+        details=dict(reason=LOCK_REASON, estimated=True))]))
+    for change in (dict(status="ACTIVE"), dict(target_index=1), dict(events=[]),
+                   dict(events=[dict(event_type="TP1"),stop]),
+                   dict(events=[dict(event_type="HARD_LOSS_25_PERCENT_MARGIN")]),
+                   dict(events=[dict(event_type="STOP_LOSS",details=dict(reason="native_half_r_live_ob"))])):
+        assert not _profit_lock_exit(row | change)
