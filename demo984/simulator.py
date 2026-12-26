@@ -226,3 +226,22 @@ def stats():
                     missed=max(0,attempts-fills-pending_count),attempts=attempts,partials=partials,mean_fill_ms=delay,
                     feed_lag_ms=lag,mean_spread=spread,drawdown=dd,fees=fees,funding=funding_total,slippage=sum(x for x in slips if x is not None),
                     missing=slips.count(None),pending=pending_count,stale=now()-health['spec_ms']>1800000 or now()-health['funding_check_ms']>150000)
+
+_bar_cache=(None,{})
+def cached_bars(symbol,interval,start,end,path='/run/mcore-public984/bars.json'):
+    global _bar_cache
+    duration={'15m':900000,'1h':3600000,'4h':14400000,'1d':86400000}.get(interval)
+    if not duration or end-start>4*duration:return None
+    try:
+        import os
+        mtime=os.stat(path).st_mtime_ns
+        if _bar_cache[0]!=(path,mtime):
+            with open(path) as f:_bar_cache=((path,mtime),json.load(f))
+        data=_bar_cache[1].get(interval,{}).get(symbol,[])
+        rows=[r for r in data if start<=r[0] and r[0]+duration<=end]
+        if rows and all(row[0]==start+i*duration for i,row in enumerate(rows)):return rows
+        # Allow the primary market feed to finish its bulk cycle before REST fallback.
+        if end-(start+duration)<90000 and 0<=now()-mtime//1000000<90000:return []
+    except (OSError,ValueError,TypeError,KeyError):
+        pass
+    return None

@@ -58,7 +58,8 @@ PYSEED
 cat > "/etc/systemd/system/$unit.service" <<EOF
 [Unit]
 Description=M-CORE simulated portfolio only
-After=network-online.target
+Wants=mcore-public984.service
+After=network-online.target mcore-public984.service
 [Service]
 User=mcore-sim984
 WorkingDirectory=$target
@@ -79,6 +80,8 @@ UMask=0077
 [Install]
 WantedBy=multi-user.target
 EOF
+install -m644 demo984/public_bars.py "$target/"
+install -m644 demo984/mcore-public984.service /etc/systemd/system/
 systemctl daemon-reload
 systemctl start "$unit"
 url=http://127.0.0.1:8194

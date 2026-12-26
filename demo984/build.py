@@ -116,3 +116,10 @@ edit('web/chart.html',('href="/"','href="/demo/"'))
 edit('web/index.html',('["v0.982-native-main",','["v0.984-demo","v0.982-native-main",'),
      ('"v0.982-native-main":','"v0.984-demo":"M-CORE v0.984 Demo", "v0.982-native-main":'),
      ('<title>M-CORE v0.982</title>','<title>M-CORE v0.984 Demo</title>'))
+# Reuse actual closed candles without exposing either account to the other.
+edit('exchange/toobit.py',('min_interval = 1.0 / 40.0','min_interval = 1.0 / 5.0'),
+    ('        return await self.get("/quote/v1/klines", params)','''        if start_time is not None and end_time is not None:
+            from app.demo import cached_bars
+            rows=cached_bars(symbol,interval,start_time,end_time)
+            if rows is not None:return rows[:limit]
+        return await self.get("/quote/v1/klines", params)'''))

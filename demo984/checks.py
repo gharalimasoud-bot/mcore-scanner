@@ -138,4 +138,46 @@ class Tests(unittest.TestCase):
     self.db.commit()
     demo.init()
     self.assertEqual(self.db.execute('select state from demo_orders').fetchone()[0],'restart_cancel')
+ def test_full_account(self):
+    database.init_db()
+    ledger.init_v093_schema()
+    for side in ['LONG','SHORT']:
+        sign=1 if side=='LONG' else -1
+        self.db.execute("""insert into v093_trades(trade_id,ob_id,symbol,direction,entry_price,margin_usd,leverage,
+          initial_quantity,remaining_quantity,initial_stop,stop_loss,targets_json,status,opened_at_ms,realized_pnl)
+          values(?,?,?,?,100,20,5,1,1,?,?,?,'ACTIVE',1,-0.02)""",(side,side,'ABC',side,100-5*sign,100-5*sign,str([100+2*sign])))
+        self.db.commit()
+        tr=ledger._load_trade(side)
+        tr.dynamic={'barriers':[]}
+        tr.price_tick=Decimal('.01')
+        quote=(103,104,30,30) if sign==1 else (96,97,30,30)
+        events=ex.execute_quote(tr,quote,30)
+        ledger._save_trade(tr,30,events)
+        self.assertAlmostEqual(ledger._load_trade(side).remaining_quantity,.5)
+        self.assertFalse(ex.execute_quote(tr,quote,30))
+        quote=(80,81,40,40) if sign==1 else (119,120,40,40)
+        events=ex.execute_quote(tr,quote,40)
+        ledger._save_trade(tr,40,events)
+    for i in range(2):
+        metrics=demo.stats()
+        self.assertAlmostEqual(metrics['gross'],-18)
+        self.assertAlmostEqual(metrics['maker'],.06)
+        self.assertAlmostEqual(metrics['taker'],.08)
+        self.assertAlmostEqual(metrics['net'],-18.14)
+        self.assertAlmostEqual(sum(ledger.account_values()),981.86)
+ def test_cache(self):
+    import json
+    path=Path(self.dir.name)/'bars.json'
+    path.write_text(json.dumps({'15m':{'ABC':[[0,1],[900000,2],[1800000,3]]}}))
+    self.assertEqual(demo.cached_bars('ABC','15m',0,1800000,path),[[0,1],[900000,2]])
+    self.assertIsNone(demo.cached_bars('ABC','15m',0,9000000,path))
+ def test_upnl(self):
+    database.init_db()
+    ledger.init_v093_schema()
+    self.db.execute("""insert into v093_trades(trade_id,ob_id,symbol,direction,entry_price,margin_usd,leverage,initial_quantity,remaining_quantity,status,opened_at_ms)
+    values('a','a','ABC','LONG',100,20,5,1,0.5,'ACTIVE',1)""")
+    self.db.execute("insert into market_tickers(symbol,bid,ask,last_price,event_time_ms,updated_at_ms) values('ABC',102,103,103,1,?)",(demo.now(),))
+    self.db.commit()
+    row=ledger.list_v093_trades()[0]
+    self.assertAlmostEqual(row['unrealized_pnl_percent'],100*(2-102*.0008)*.5/10)
 if __name__=='__main__':unittest.main()
