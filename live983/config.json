@@ -1,0 +1,1 @@
+{"capital":"30","leverage":5,"margin":"0.05","mode":"ISOLATED","max_positions":1,"daily_loss_proposal":"0.03","drawdown_proposal":"0.10","latency_ms":350,"max_rest_ms":15000,"execution":false}

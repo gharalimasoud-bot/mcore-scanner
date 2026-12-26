@@ -1,0 +1,22 @@
+[Unit]
+Description=M-CORE v0.983 public shadow only
+After=network-online.target mcore-v0980-native.service
+
+[Service]
+Type=simple
+User=mcore-shadow983
+WorkingDirectory=/var/lib/mcore-shadow983
+ExecStart=/usr/bin/python3 -B /opt/mcore-live983/shadow.py
+Restart=on-failure
+RestartSec=20
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+InaccessiblePaths=/etc/credstore.encrypted /opt/mcore-demo
+ReadWritePaths=/var/lib/mcore-shadow983
+UMask=0077
+MemoryMax=220M
+CPUQuota=25%
+SyslogIdentifier=mcore-shadow983
