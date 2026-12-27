@@ -1,11 +1,28 @@
 # M-CORE Live Hybrid · execution locked
 
 The current live/v0983 build uses the Demo Hybrid generator in demo984.
-Only the credential-free observer is enabled. It cannot place orders,
-even if the KILL marker is removed. No deposits, API responses, positions
-or account credentials are published. Use Verify-Hybrid.command for a
-one-time, read-only check over the configured SSH host. Do not send keys
-through chat. The .command pins the server script by SHA-256.
+Real orders are disabled. Removing KILL, changing an environment variable
+or funding the account cannot enable trading. No key material, orders,
+account balances or personal identifiers are published on the dashboard.
+
+## Private session
+
+Open Connect-Locked.command on the owner's Mac. It uses a pinned helper,
+verified SSH host key, hidden prompts and stdin. Select 1 to attach,
+2 to check the session or 3 to disconnect. Never paste secrets into chat.
+The secret stays in the connector process until disconnect, service stop
+or reboot. A restart always requires a fresh attachment. Do not copy
+credentials to systemd units, environment variables, the repository or
+the dashboard. The legacy provisioning scripts are not used.
+
+The isolated private service accepts only root clients over a local
+Unix socket. It reads V1 and V2 account data and can create and renew
+a user stream. It does not invalidate a shared listen key on disconnect.
+Private events invalidate the prior snapshot. Reconnects query account,
+positions, permissions, rates and orders again. A new private connection
+requires a successful WebSocket handshake and pong. Check the IP allowlist,
+withdrawal and transfer restrictions directly at the exchange. Its API key
+metadata describes account-domain access only.
 
 ## Running components
 
@@ -18,11 +35,22 @@ through chat. The .command pins the server script by SHA-256.
   routing decision against sampled contract ticks. A subsequent taker fill
   without an archived retry book can only be checked for time and price
   limits. Dashboard counts do not represent exchange fills.
-* hybrid/bridge.py, router.py, wire.py and protection.py implement offline
-  decisions and V2 order, lookup, cancellation and amendment preparation.
-  No mutation transport or live private stream is connected. Nothing in
-  the running service can dispatch prepared requests. The OS isolates
-  its network, restricts socket families and keeps both engine stores read-only.
+* mcore-venue983 retrieves public exchange metadata, checks the clock,
+  and subscribes to bookTicker for watched setups plus a BTC probe.
+  mcore-live983 has no network access. It projects matching crossings
+  using closed market history and the same C2 rules. This observer shares
+  the Demo setup list and cannot reconstruct skipped independent signals.
+  Projections are for a flat portfolio. While connected, mcore-private983
+  can check fresh projected trades against actual futures equity, margin,
+  account-specific fees, instrument size and representable partial exits.
+  A projection expires with the quote and is never replayed at startup.
+* hybrid/execution.py and lifecycle.py handle order preparation,
+  reconciliation, partial executions, fixed stops and accounting.
+  The V2 order transport is sealed before signing and again before I/O.
+  No authorization can be supplied through the UI or connector.
+  The supervised observer uses an in-memory dry-run journal. The persistent
+  order lifecycle is tested with isolated receipts. Real order dispatch,
+  the unattended position loop and live order recovery remain inactive.
 * hybrid/account.py checks an explicit set of private GET endpoints.
   The verification process exits after one run. The capital basis is the
   entire USDT futures wallet plus isolated unrealized PNL. Settled deposits,
@@ -47,15 +75,16 @@ cd "$out/build"
 export MCORE_NATIVE_HOURLY=1 MCORE_NATIVE_ADMISSION=1 MCORE_TARGET_ENGINE=C2 OPENBLAS_NUM_THREADS=1
 export PYTHONPATH=$PWD:$PWD/..:$PWD/../tests
 python3 -B ../checks.py
-python3 -B -m pytest -q test_hybrid.py ../parity_checks.py ../shadow_checks.py ../tests/test_post_tp_stop.py
+python3 -B -m pytest -q test_connector.py test_hybrid.py ../parity_checks.py ../shadow_checks.py ../tests/test_post_tp_stop.py
 python3 -B public_check.py
 python3 -B -c "from pathlib import Path; import public_check; public_check.snapshot(Path('ticks.json'))"
 ```
 
 Install the generated app, admission.py, strategy.json, ticks.json and
 hybrid runtime Python modules under /opt/mcore-live983/hybrid with an
-empty data directory owned by root. The unit comes from hybrid/.
-Only the status directory needs service write access. Verify the KILL
+empty data directory owned by root. Install the three hybrid/*.service units.
+They use separate runtime directories. Only the observer needs access to
+the public status directory. Keep both engine databases read-only. Verify the KILL
 marker, deployed manifest, read-only mounts and fresh status before
 publishing generated paper.html. Preserve other dashboard changes.
 The root-level legacy install and publish scripts are obsolete.
@@ -71,10 +100,10 @@ establish actual liquidity, fees, capital requirements or future fills.
 
 Obtain explicit owner approval separately. Verify private scopes, IP
 allowlist, transfer and withdrawal restrictions, position mode, fee and
-rebate signs, leverage, account identity and quantity units. Review the
-independent quote and signal feed, persistent live ledger, rate limits,
-private stream, reconnection and broker wiring. Bind actual fill fees
-to position projections and validate trigger behavior. Confirm stop
+rebate signs, leverage, account identity and quantity units. Before enabling autonomous execution,
+review the owner-authorized release, dedicated signal and position loop,
+persistent journal, rate limits and recovery from private stream gaps.
+Verify actual commissions and trigger behavior. Confirm stop
 effectiveness and remaining available closing size with exchange evidence,
 including simultaneous TP, SL, partial fills and restart. An accepted
 entry alone never proves protection. Reconcile cancellations and replacement

@@ -56,4 +56,5 @@ def preview(db,setup,price,book,now,risk_fraction,price_tick,active,equity):
 """+gates+"""
     return dict(stop=stop,targets=targets,slots=slots['intervals'],risk=risk,context=target_context)
 """)
-shutil.copyfile(base/'hybrid/mcore-live983.service',dest/'mcore-live983.service')
+for unit in (base/'hybrid').glob('*.service'):
+    shutil.copyfile(unit,dest/unit.name)

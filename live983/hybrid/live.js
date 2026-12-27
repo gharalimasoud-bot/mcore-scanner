@@ -9,7 +9,10 @@ async function refresh983(){
   if(!Number.isFinite(server)||!Number.isFinite(d.stamp)||Math.abs(server-d.stamp)>30000||
      d.kill!==true||d.execution!==false||d.version!=="locked-hybrid")throw Error();
   $("lock983").textContent=d.parity?"Lock verified · Demo strategy files matched":"Trading blocked · strategy build mismatch";
-  cards983("account983",{"Broker":"Disabled","Capital":"USDT futures equity","Private API":"Disconnected","Leverage":"5×","Strategy files":d.modules});
+  cards983("account983",{"Broker":"Disabled","Capital":"USDT futures equity","Private API":d.account_link?"Read only":"Disconnected",
+    "Live quotes":d.venue_link?"Connected":"Unavailable","Markets":d.live_markets,"Subscriptions":d.live_symbols,
+    "Book updates":d.live_books,"OB crossings":d.crossings,"Projected setups":d.qualified,
+    "Skipped":d.declined,"Last filter":d.last_filter||"—","Leverage":"5×","Strategy files":d.modules});
   $("feed983").textContent="Demo reference · "+new Date(d.stamp).toLocaleString()+
     " · Tick sizes sampled "+new Date(d.reference_ms).toLocaleString();
   cards983("metrics983",{"Demo attempts":d.attempts,"Maker entries":d.maker,"Taker entries":d.taker,

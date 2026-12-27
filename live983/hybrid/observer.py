@@ -7,6 +7,7 @@ import sqlite3
 import time
 from account import KILL, ms
 from comparison import analyze
+from live_data import links,publish_watch,bind_market,Projections
 from bridge import decision
 from router import LockedBroker, native, MAX_POSITIONS
 
@@ -51,6 +52,9 @@ def main():
     else:raise RuntimeError('lock self-test failed')
     db=sqlite3.connect('file:'+str(DEMO/'data/simulation.db')+'?mode=ro',uri=True,timeout=.25)
     db.execute('PRAGMA query_only=ON')
+    db.row_factory=sqlite3.Row
+    bind_market(DEMO/'data/simulation.db')
+    projections=Projections()
     metadata=json.loads((ROOT/'ticks.json').read_text())
     refresh=0
     while True:
@@ -61,14 +65,22 @@ def main():
         try:
             if not KILL.is_file():raise RuntimeError('missing lock marker')
             db.execute('BEGIN')
-            try:report=snapshot(db,files,metadata)
+            try:
+                report=snapshot(db,files,metadata)
+                publish_watch(db,not files[1])
             finally:db.rollback()
+            report.update(links(),qualified=projections.accepted,declined=projections.rejected,
+                          last_filter=projections.last_reason)
             tmp=PUBLIC.with_suffix('.next')
             tmp.write_text(json.dumps(report,allow_nan=False))
             tmp.chmod(0o644)
             os.replace(tmp,PUBLIC)
         except sqlite3.OperationalError:
             print('Source busy. Status will age out.',flush=True)
-        time.sleep(5)
+        end=time.monotonic()+5
+        while time.monotonic()<end:
+            time.sleep(.2)
+            try:projections.poll(db,not files[1])
+            except (ValueError,KeyError,TypeError,OSError,sqlite3.Error):pass
 
 if __name__=='__main__':main()

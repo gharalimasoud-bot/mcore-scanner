@@ -1,0 +1,37 @@
+[Unit]
+Description=M-CORE public market data for locked Live
+ConditionPathExists=/etc/mcore-live983/KILL
+After=network-online.target
+
+[Service]
+DynamicUser=yes
+Environment=MCORE_NATIVE_HOURLY=1 MCORE_NATIVE_ADMISSION=1 MCORE_TARGET_ENGINE=C2 OPENBLAS_NUM_THREADS=1
+WorkingDirectory=/opt/mcore-live983/hybrid
+ExecStart=/opt/mcore-v0980/.venv/bin/python -B -s venue.py
+RuntimeDirectory=mcore-venue983
+RuntimeDirectoryMode=0711
+Restart=on-failure
+RestartSec=20
+NoNewPrivileges=yes
+ProtectProc=invisible
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=
+UMask=0077
+InaccessiblePaths=-/etc/credstore.encrypted -/opt/mcore-v0980-native/data -/opt/mcore-sim984/data
+LimitCORE=0
+MemorySwapMax=0
+MemoryMax=144M
+CPUQuota=10%
+Nice=15
+StandardOutput=null
+StandardError=journal
+[Install]
+WantedBy=multi-user.target
