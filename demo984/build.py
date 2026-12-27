@@ -47,6 +47,7 @@ edit('trading/native_execution.py',
 ('    ledger._record_setup_event(setup["ob_id"],"ENTRY_REJECTED",stamp,','''    db.execute("UPDATE demo_orders SET state=? WHERE ob_id=? AND state='candidate'",
                ('rejected: '+reason,setup['ob_id']))
     ledger._record_setup_event(setup["ob_id"],"ENTRY_REJECTED",stamp,'''),
+('            if last is not None and book[2]<=last:', '            trade.exit_watermark=last or 0\n            if last is not None and book[2]<=last:'),
 ('import uuid','import uuid\nfrom app import demo'),
 ('            if price is None and (lab or not directional_exit(setup, prior, book)):', '''            # Continue a previously admitted order without requiring a second crossing.
             working = db.execute("SELECT 1 FROM demo_orders WHERE ob_id=? AND state='pending'",(setup['ob_id'],)).fetchone()
@@ -75,16 +76,14 @@ edit('trading/native_execution.py',
     demo.filled(db,setup["ob_id"],stamp)
     db.execute("""INSERT INTO v093_trades(trade_id,ob_id,symbol,direction,entry_price,'''),
 ('"execution_quote":"ASK" if sign==1 else "BID"','"execution_quote":"SIMULATED_TAKER" if demo.entry_rate(db,setup["ob_id"])==demo.TAKER else "SIMULATED_RESTING_LIMIT"'),
-('        pnl=trade._close_fraction(1,price)','''        price,slip=demo.sweep(trade.symbol,sign,trade.remaining_quantity,price,stamp)
-        pnl=trade._close_fraction(1,price)'''),
-('"pnl":pnl,"net_pnl":trade.realized_pnl','"pnl":pnl,"net_pnl":trade.realized_pnl,"demo_slip":slip'),
+('        pnl=trade._close_fraction(1,price)','''        pnl,price,execution=demo.close_exit(trade,sign,stamp,price,1)'''),
+('"pnl":pnl,"net_pnl":trade.realized_pnl','"pnl":pnl,"net_pnl":trade.realized_pnl,**execution'),
 
 ('        pnl=trade._close_fraction(fraction,price)','''        fill=round_exit_price(trade.targets[i],sign,tick)
         fraction=demo.split(trade.symbol,before,fraction)
         if not fraction:break
-        maker=sign*(price-fill)>0
-        pnl=trade._close_fraction(fraction,fill,demo.MAKER if maker else demo.TAKER)'''),
-('"type":f"TP{i+1}","timestamp":stamp,"price":price','"type":f"TP{i+1}","timestamp":stamp,"price":fill,"liquidity":"maker" if maker else "taker"'))
+        pnl,fill,execution=demo.close_exit(trade,sign,stamp,fill,fraction,i)'''),
+('"type":f"TP{i+1}","timestamp":stamp,"price":price','"type":f"TP{i+1}","timestamp":stamp,"price":fill,**execution'))
 edit('strategy/ob_hybrid.py',('def _close_fraction(self, fraction: float, price: float)','def _close_fraction(self, fraction: float, price: float, fee_rate=FEE_RATE)'),('fee = price * qty * FEE_RATE','fee = price * qty * fee_rate'))
 edit('trading/v093_service.py',
 ('query = """SELECT t.*,s.score AS ob_score,s.score_json AS ob_score_json,','query = """SELECT t.*, (select route from demo_routes r where r.ob_id=t.ob_id order by ts desc limit 1) as demo_route, (select coalesce(sum(cash),0) from demo_funding where trade_id=t.trade_id) as funding_cash,s.score AS ob_score,s.score_json AS ob_score_json,'),

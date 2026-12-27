@@ -17,6 +17,7 @@ now=lambda:time.time_ns()//1000000
 
 def init():
     with get_db() as db:
+        init_exits(db)
         db.executescript("""
         CREATE TABLE IF NOT EXISTS demo_funding(
           trade_id TEXT, settlement TEXT, ts INTEGER, qty REAL, mark REAL,
@@ -428,7 +429,11 @@ def stats():
           coalesce(sum(fill_ms is not null and filled<requested),0),avg(lag),avg(spread) from demo_attempts""").fetchone()
         net=db.execute("select coalesce(sum(realized_pnl),0) from v093_trades").fetchone()[0]
         entry=maker_entry
-        tp=sum(float(px)*json.loads(detail)['fill_quantity']*MAKER for px,detail in db.execute("select price,details_json from v093_trade_events where event_type glob 'TP[0-9]*'") if json.loads(detail).get("liquidity")!="taker")
+        tp=0.
+        for px,detail in db.execute("select price,details_json from v093_trade_events where event_type glob 'TP[0-9]*'"):
+            data=json.loads(detail)
+            tp+=data.get("maker_fee",0 if data.get("liquidity")=="taker" else float(px)*data["fill_quantity"]*MAKER)
+        resting=db.execute("select count(*) from demo_exit_orders").fetchone()[0]
         peak=1000.
         dd=0.
         for (eq,) in db.execute('select equity_usd from v093_equity_snapshots order by timestamp_ms'):
@@ -440,7 +445,7 @@ def stats():
             FROM demo_attempts a LEFT JOIN demo_match m ON m.attempt=a.rowid
             LEFT JOIN demo_evidence e ON e.ob_id=a.ob_id AND e.ts=a.ts
             LEFT JOIN demo_routes r ON r.ob_id=a.ob_id AND r.ts=a.ts ORDER BY a.rowid DESC LIMIT 20''')]
-        return dict(health,**feed.status,recent=recent,gross=net+fees-funding_total,net=net,maker=entry+tp,taker=max(0,fees-entry-tp),
+        return dict(health,**feed.status,exit_intents=resting,exit_queued=len(exit_queue),recent=recent,gross=net+fees-funding_total,net=net,maker=entry+tp,taker=max(0,fees-entry-tp),
                     paid=paid,received=received,fill_rate=100*fills/attempts if attempts else None,
                     missed=max(0,attempts-fills-pending_count),attempts=attempts,partials=partials,mean_fill_ms=delay,
                     feed_lag_ms=lag,mean_spread=spread,drawdown=dd,fees=fees,funding=funding_total,slippage=sum(x for x in slips if x is not None),
@@ -464,3 +469,91 @@ def cached_bars(symbol,interval,start,end,path='/run/mcore-public984/bars.json')
     except (OSError,ValueError,TypeError,KeyError):
         pass
     return None
+
+
+# Persist one reduce-only intent per unfilled target. The strategy owns the
+# dynamic cut and the remaining lot size, resolved at execution.
+def init_exits(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS demo_exit_orders(
+        trade_id TEXT, idx INTEGER, symbol TEXT, direction TEXT, target REAL,
+        posted INTEGER, PRIMARY KEY(trade_id,idx))""")
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='v093_trades'").fetchone():
+        return
+    stamp="CAST((julianday('now')-2440587.5)*86400000 AS INTEGER)"
+    sql=f"""INSERT INTO demo_exit_orders
+        SELECT NEW.trade_id,j.key,NEW.symbol,NEW.direction,j.value,{stamp}
+        FROM json_each(NEW.targets_json) j
+        WHERE NEW.status='ACTIVE' AND j.key>=NEW.target_index
+        ON CONFLICT(trade_id,idx) DO UPDATE SET target=excluded.target,posted=excluded.posted
+        WHERE target<>excluded.target;"""
+    db.executescript(f"""
+      CREATE TRIGGER IF NOT EXISTS exit_post984 AFTER INSERT ON v093_trades BEGIN {sql} END;
+      CREATE TRIGGER IF NOT EXISTS exit_sync984 AFTER UPDATE OF targets_json,target_index,status ON v093_trades
+      WHEN NEW.status<>OLD.status OR NEW.targets_json<>OLD.targets_json OR NEW.target_index<>OLD.target_index
+      BEGIN
+        DELETE FROM demo_exit_orders WHERE trade_id=NEW.trade_id AND
+          (NEW.status<>'ACTIVE' OR idx<NEW.target_index OR idx>=json_array_length(NEW.targets_json));
+        {sql}
+      END;
+      DELETE FROM demo_exit_orders;
+      INSERT INTO demo_exit_orders SELECT t.trade_id,j.key,t.symbol,t.direction,j.value,{stamp}
+        FROM v093_trades t,json_each(t.targets_json) j WHERE t.status='ACTIVE' AND j.key>=t.target_index;
+    """)
+
+
+exit_queue={}
+
+def stage_exits(db,cutoff):
+    global exit_queue
+    orders={}
+    active=[]
+    for key,i,sym,side,target,posted in db.execute('SELECT * FROM demo_exit_orders ORDER BY idx'):
+        active.append(sym)
+        old=exit_queue.get((key,i))
+        if old and old[:2]==(target,posted):
+            orders[key,i]=old
+            continue
+        spec=specs.get(sym)
+        frame=eligible_depth(sym,posted+350,cutoff)
+        if not spec or not frame:continue
+        depth=frame[0]
+        long=side=='LONG'
+        bid,ask=float(depth['b'][0][0]),float(depth['a'][0][0])
+        if not 0<bid<ask or (bid>=target if long else ask<=target):continue
+        levels=depth['a' if long else 'b']
+        visible=float(levels[-1][0])>=target if long else float(levels[-1][0])<=target
+        ahead=sum((Decimal(str(q))*spec.mult for p,q in levels if Decimal(str(p))==Decimal(str(target))),Decimal(0)) if visible else None
+        orders[key,i]=(target,posted,int(depth['t']),ahead)
+    exit_queue=orders
+    return active
+
+
+def close_exit(trade,sign,stamp,price,fraction,idx=None):
+    # Protective triggers become eligible only now. No earlier passive
+    # execution is possible at the stop without exiting prematurely.
+    qty=trade.remaining_quantity*fraction
+    maker=0.
+    slip=None
+    order=exit_queue.get((trade.trade_id,idx)) if idx is not None else None
+    spec=specs.get(trade.symbol)
+    if order and order[0]==price and order[2]<stamp and spec:
+        through=same=Decimal(0)
+        floor=max(order[2],getattr(trade,'exit_watermark',0))
+        for x in feed.prints.get(trade.symbol,()):
+            if not floor<x['t']<=stamp or stamp-x['t']>5000 or x['ibm'] is not (sign<0):continue
+            delta=sign*(Decimal(str(x['p']))-Decimal(str(price)))
+            volume=Decimal(str(x['q']))*spec.mult
+            if not volume.is_finite() or not delta.is_finite() or volume<=0:continue
+            if delta>0:through+=volume
+            elif delta==0:same+=volume
+        if order[3] is not None:through+=max(Decimal(0),same-order[3])
+        maker=min(qty,float(through//spec.step*spec.step))
+        if maker:trade.exit_watermark=stamp
+    taker=qty-maker
+    if idx is None:
+        price,slip=sweep(trade.symbol,sign,taker,price,stamp)
+    rate=(maker*MAKER+taker*TAKER)/qty
+    pnl=trade._close_fraction(fraction,price,rate)
+    return pnl,price,dict(liquidity='mixed' if maker and taker else 'maker' if maker else 'taker',
+        maker_qty=maker,taker_qty=taker,maker_fee=price*maker*MAKER,taker_fee=price*taker*TAKER,
+        demo_slip=slip,queued_ms=order[2] if order else None)

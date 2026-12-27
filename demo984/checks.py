@@ -24,6 +24,7 @@ class Tests(unittest.TestCase):
     demo.init()
     demo.feed.depths.clear()
     demo.feed.prints.clear()
+    demo.exit_queue.clear()
     demo.books.clear()
     demo.tapes.clear()
     demo.specs['ABC']=SimpleNamespace(mult=Decimal('1'),step=Decimal('.001'))
@@ -187,7 +188,7 @@ class Tests(unittest.TestCase):
     tr.realized_pnl=-.02
     ex.execute_quote(tr,(96,97,30,30),30)
     self.assertEqual(tr.target_index,1)
-    self.assertAlmostEqual(tr.realized_pnl,1-.02-49*.0002)
+    self.assertAlmostEqual(tr.realized_pnl,1-.02-49*.0008)
  def test_partial_entry_and_queue(self):
     from app.trading.demo_sizing import Instrument
     from unittest.mock import patch
@@ -304,6 +305,55 @@ class Tests(unittest.TestCase):
     self.db.commit()
     demo.init()
     self.assertEqual(self.db.execute('select state from demo_orders').fetchone()[0],'restart_cancel')
+ def test_exit_intents(self):
+    database.init_db()
+    ledger.init_v093_schema()
+    demo.init()
+    db=self.db
+    db.execute("""insert into v093_trades(trade_id,ob_id,symbol,direction,entry_price,margin_usd,leverage,
+        initial_quantity,remaining_quantity,initial_stop,stop_loss,targets_json,status,opened_at_ms,realized_pnl)
+        values('x','x','ABC','LONG',100,20,5,1,1,95,95,'[102,104]','ACTIVE',1,-0.02)""")
+    self.assertEqual(list(db.execute('select idx,target from demo_exit_orders order by idx')),[(0,102),(1,104)])
+    db.execute("update v093_trades set targets_json='[102,105]',target_index=1")
+    self.assertEqual(list(db.execute('select idx,target from demo_exit_orders')),[(1,105)])
+    db.commit()
+    demo.init()
+    self.assertEqual(list(db.execute('select idx,target from demo_exit_orders')),[(1,105)])
+    db.execute("update v093_trades set status='STOPPED OUT'")
+    self.assertFalse(list(db.execute('select * from demo_exit_orders')))
+ def test_mixed_exit(self):
+    for sign in [1,-1]:
+        t=Trade('id','ABC','LONG' if sign==1 else 'SHORT',100,20,5)
+        t.stop=t.initial_stop=100-sign*5
+        t.dynamic={'barriers':[]}
+        t.price_tick=Decimal('.01')
+        p=100+sign*2
+        t.targets=[p]
+        self.db.execute("insert or replace into demo_exit_orders values('id',0,'ABC',?,?,1000)",(t.direction,p))
+        demo.exit_queue.clear()
+        demo.books['ABC']=dict(t=1400,b=[[99,1],[98,2]],a=[[101,1],[102,2]])
+        demo.stage_exits(self.db,1500)
+        demo.feed.prints['ABC']=(dict(t=1600,ibm=sign<0,p=str(p),q='2.2'),)
+        quote=(p,p+1,1700,1700) if sign==1 else (p-1,p,1700,1700)
+        e=ex.execute_quote(t,quote,1700)[0]
+        self.assertEqual(e['liquidity'],'mixed')
+        self.assertAlmostEqual(e['maker_qty'],.2)
+        self.assertAlmostEqual(e['taker_qty'],.3)
+        self.assertAlmostEqual(t.exit_fees,p*(.2*.0002+.3*.0008))
+ def test_no_double_count(self):
+    t=Trade('id','ABC','LONG',100,20,5)
+    demo.exit_queue.update({('id',i):(102+i,1000,1400,None) for i in [0,1]})
+    demo.feed.prints['ABC']=(dict(t=1600,ibm=False,p='104',q='1'),)
+    self.assertEqual(demo.close_exit(t,1,1700,102,.5,0)[2]['liquidity'],'maker')
+    self.assertEqual(demo.close_exit(t,1,1700,103,.5,1)[2]['liquidity'],'taker')
+ def test_live_stop_immediate(self):
+    for reason in [ex.HALF_R_REASON,ex.LOCK_REASON]:
+        t=Trade('id','ABC','LONG',100,20,5)
+        t.stop=100
+        t.initial_stop=95
+        t.stop_updates=[dict(reason=reason,timestamp=10)]
+        e=ex.execute_quote(t,(99,100,20,20),20)[0]
+        self.assertEqual((e['liquidity'],e['timestamp'],t.remaining_quantity),('taker',20,0))
  def test_full_account(self):
     database.init_db()
     ledger.init_v093_schema()
@@ -327,10 +377,10 @@ class Tests(unittest.TestCase):
     for i in range(2):
         metrics=demo.stats()
         self.assertAlmostEqual(metrics['gross'],-18)
-        self.assertAlmostEqual(metrics['maker'],.06)
-        self.assertAlmostEqual(metrics['taker'],.08)
-        self.assertAlmostEqual(metrics['net'],-18.14)
-        self.assertAlmostEqual(sum(ledger.account_values()),981.86)
+        self.assertAlmostEqual(metrics['maker'],.04)
+        self.assertAlmostEqual(metrics['taker'],.16)
+        self.assertAlmostEqual(metrics['net'],-18.20)
+        self.assertAlmostEqual(sum(ledger.account_values()),981.80)
  def test_cache(self):
     import json
     path=Path(self.dir.name)/'bars.json'

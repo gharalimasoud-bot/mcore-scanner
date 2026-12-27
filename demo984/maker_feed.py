@@ -21,6 +21,8 @@ def watch():
             from app.demo import prime_depth
             db.execute("PRAGMA busy_timeout=0")
             prime_depth(db,cutoff)
+        from app.demo import stage_exits
+        active = stage_exits(db,cutoff)
         ready = [r[0] for r in db.execute("""SELECT symbol FROM ob_setups
             WHERE status='WAITING_1M_RETEST' AND retest_confirmed_at_ms IS NOT NULL
             AND native_confirmation_cursor_ms IS NOT NULL AND expires_at_ms>?
@@ -31,7 +33,7 @@ def watch():
             db.execute("PRAGMA busy_timeout=100")
             db.execute("UPDATE demo_orders SET state='expired' WHERE state='pending' AND ts<?",
                        (cutoff-17000,))
-    return set(list(dict.fromkeys(pending+ready))[:12])
+    return set(list(dict.fromkeys(pending+active+ready))[:12])
 
 
 def ingest(msg):
