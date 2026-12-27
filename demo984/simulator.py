@@ -388,7 +388,9 @@ async def run():
                     active=[r[0] for r in db.execute("select distinct symbol from v093_trades where status='ACTIVE'")]
                     watching={r[0] for r in db.execute("select distinct a.symbol from demo_attempts a join demo_orders o on o.ob_id=a.ob_id and o.ts=a.ts where o.state='pending' and a.ts>?",(now()-15000,))}
                 async def depth(sym):
-                    books[sym]=await get('/quote/v1/depth',symbol=sym,limit=20)
+                    started=now()
+                    snapshot=await get('/quote/v1/depth',symbol=sym,limit=20)
+                    observe_depth(sym,snapshot,started,now())
                     if sym in watching:
                         tapes[sym]=await get('/quote/v1/trades',symbol=sym,limit=100)
                 for sym in sorted(set(active)|watching):
@@ -445,7 +447,7 @@ def stats():
             FROM demo_attempts a LEFT JOIN demo_match m ON m.attempt=a.rowid
             LEFT JOIN demo_evidence e ON e.ob_id=a.ob_id AND e.ts=a.ts
             LEFT JOIN demo_routes r ON r.ob_id=a.ob_id AND r.ts=a.ts ORDER BY a.rowid DESC LIMIT 20''')]
-        return dict(health,**feed.status,exit_intents=resting,exit_queued=len(exit_queue),recent=recent,gross=net+fees-funding_total,net=net,maker=entry+tp,taker=max(0,fees-entry-tp),
+        return dict(health,**feed.status,depth_timing=depth_status(),verified_passive=sum(x[4]=="verified-passive" for x in exit_queue.values() if len(x)>4),exit_intents=resting,exit_queued=len(exit_queue),recent=recent,gross=net+fees-funding_total,net=net,maker=entry+tp,taker=max(0,fees-entry-tp),
                     paid=paid,received=received,fill_rate=100*fills/attempts if attempts else None,
                     missed=max(0,attempts-fills-pending_count),attempts=attempts,partials=partials,mean_fill_ms=delay,
                     feed_lag_ms=lag,mean_spread=spread,drawdown=dd,fees=fees,funding=funding_total,slippage=sum(x for x in slips if x is not None),
@@ -503,6 +505,46 @@ def init_exits(db):
 
 exit_queue={}
 
+def observe_depth(symbol,book,started,received):
+    # Store receipt metadata separately from exchange event time. No clock
+    # used by entry matching, stop sweeps or live prices is renewed here.
+    previous=books.get(symbol)
+    book['_received']=received
+    book['_started']=started
+    if (previous and previous.get('_received',0)<=started and
+        previous.get('t')==book.get('t') and previous.get('a')==book.get('a')
+        and previous.get('b')==book.get('b') and
+        0<=previous.get('_received',0)-previous.get('_started',-5000)<=1500):
+        book['_prior']=previous['_received']
+    books[symbol]=book
+
+
+def quiet_exit(symbol,eligible,cutoff):
+    # Two independent HTTP observations plus the latest live stream book.
+    # This can establish passivity only. Unknown FIFO requires a later
+    # strict trade-through even when the target is inside visible depth.
+    book=books.get(symbol)
+    frames=feed.depths.get(symbol,())
+    if not book or not frames or '_prior' not in book:return None
+    ws=frames[-1]
+    if not (eligible<=book['_prior']<=book['_started']<=book['_received']<=cutoff
+            and 500<=book['_received']-book['_prior']<=15000
+            and cutoff-book['_received']<=5000 and book['_received']-book['_started']<=1500
+            and 0<=cutoff-feed.status.get('sample_ms',-20000)<=15000
+            and 0<int(book['t'])==ws['t']<=book['_started']
+            and cutoff-ws['t']<=120000 and book['b'] and book['a']
+            and ws['b'][0]==book['b'][0] and ws['a'][0]==book['a'][0]):return None
+    return book,'verified-passive'
+
+
+def depth_status():
+    t=now()
+    return {sym:dict(event_age_ms=t-int(book['t']),receipt_age_ms=t-book['_received'],
+                     request_ms=book['_received']-book['_started'],
+                     ws_age_ms=t-feed.depths[sym][-1]['t'] if feed.depths.get(sym) else None)
+            for sym,book in list(books.items()) if '_received' in book and 't' in book and t-book['_received']<60000}
+
+
 def stage_exits(db,cutoff):
     global exit_queue
     orders={}
@@ -514,7 +556,7 @@ def stage_exits(db,cutoff):
             orders[key,i]=old
             continue
         spec=specs.get(sym)
-        frame=eligible_depth(sym,posted+350,cutoff)
+        frame=eligible_depth(sym,posted+350,cutoff) or quiet_exit(sym,posted+350,cutoff)
         if not spec or not frame:continue
         depth=frame[0]
         long=side=='LONG'
@@ -523,7 +565,8 @@ def stage_exits(db,cutoff):
         levels=depth['a' if long else 'b']
         visible=float(levels[-1][0])>=target if long else float(levels[-1][0])<=target
         ahead=sum((Decimal(str(q))*spec.mult for p,q in levels if Decimal(str(p))==Decimal(str(target))),Decimal(0)) if visible else None
-        orders[key,i]=(target,posted,int(depth['t']),ahead)
+        quiet=frame[1]=='verified-passive'
+        orders[key,i]=(target,posted,depth['_received'] if quiet else int(depth['t']),None if quiet else ahead,frame[1])
     exit_queue=orders
     return active
 
@@ -556,4 +599,4 @@ def close_exit(trade,sign,stamp,price,fraction,idx=None):
     pnl=trade._close_fraction(fraction,price,rate)
     return pnl,price,dict(liquidity='mixed' if maker and taker else 'maker' if maker else 'taker',
         maker_qty=maker,taker_qty=taker,maker_fee=price*maker*MAKER,taker_fee=price*taker*TAKER,
-        demo_slip=slip,queued_ms=order[2] if order else None)
+        demo_slip=slip,queue_source=order[4] if order and len(order)>4 else None,queued_ms=order[2] if order else None)
