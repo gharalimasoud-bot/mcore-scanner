@@ -31,6 +31,14 @@ def init():
           attempt INTEGER PRIMARY KEY, limit_price REAL NOT NULL, queued_ms INTEGER, initial_ahead TEXT,
           remaining_ahead TEXT, through_ms INTEGER, through_qty TEXT, confirm_ms INTEGER,
           confirm_bid REAL, confirm_ask REAL);
+        CREATE TABLE IF NOT EXISTS demo_seen_prints(
+          attempt INTEGER, ts INTEGER, token TEXT, PRIMARY KEY(attempt,ts,token)) WITHOUT ROWID;
+        CREATE TRIGGER IF NOT EXISTS demo_clear_prints AFTER UPDATE OF state ON demo_orders
+        WHEN NEW.state!='pending'
+        BEGIN
+          DELETE FROM demo_seen_prints WHERE attempt IN
+            (SELECT rowid FROM demo_attempts WHERE ob_id=NEW.ob_id AND ts=NEW.ts);
+        END;
         CREATE TABLE IF NOT EXISTS demo_checks(symbol TEXT PRIMARY KEY, through_ms INTEGER);
         CREATE TABLE IF NOT EXISTS demo_evidence(
           ob_id TEXT, ts INTEGER, eligible_ms INTEGER, source TEXT, reason TEXT,
@@ -110,6 +118,39 @@ def prime_depth(db,cutoff):
                     db.execute("update demo_evidence set reason='queued; no subsequent quote' where ob_id=? and ts=?",(key,start))
 
 
+def unseen_prints(db,row,symbol,queued,t):
+    # A timestamp high-water mark loses late packets and split WS batches.
+    # Pin each millisecond to one source. REST has no IDs, so consume its
+    # entire first snapshot at that timestamp once, never an overlapping copy.
+    live=feed.prints.get(symbol,())
+    rest=tapes.get(symbol,())
+    if not live and not rest:return []
+    seen={}
+    for ts,token in db.execute("SELECT ts,token FROM demo_seen_prints WHERE attempt=? AND ts>=?",(row,t-5000)):
+        seen.setdefault(ts,set()).add(token)
+    result=[]
+    tokens=[]
+    for x in live:
+        ts=int(x['t'])
+        if not (queued<ts<=t and t-ts<=5000):continue
+        ids=seen.setdefault(ts,set())
+        token='W'+str(x['v'])
+        if 'R' in ids or token in ids:continue
+        ids.add(token)
+        tokens.append((row,ts,token))
+        result.append(x)
+    rest_times=set()
+    for x in rest:
+        ts=int(x['t'])
+        if not (queued<ts<=t and t-ts<=5000) or ts in seen:continue
+        rest_times.add(ts)
+        result.append(x)
+    tokens.extend((row,ts,'R') for ts in rest_times)
+    if tokens:
+        db.executemany("INSERT INTO demo_seen_prints VALUES(?,?,?)",tokens)
+    return sorted(result,key=lambda x:int(x['t']))
+
+
 def pending(db,setup,quote,book):
     key=setup['ob_id']
     def note(reason):
@@ -154,17 +195,12 @@ def pending(db,setup,quote,book):
     if reason=='queued; no subsequent quote':
         db.execute("""UPDATE demo_evidence SET reason='no eligible prints observed'
             WHERE ob_id=? AND ts=? AND reason='queued; no subsequent quote'""",(key,start))
-    match=db.execute('select remaining_ahead,through_ms,through_qty from demo_match where attempt=?',(row,)).fetchone()
+    match=db.execute('select remaining_ahead,through_ms,through_qty,queued_ms from demo_match where attempt=?',(row,)).fetchone()
     if not match or match[0] is None:return None
     ahead=Decimal(match[0])
     last=match[1]
     through=Decimal(match[2] or '0')
-    # Use one source per timestamp. REST has no trade IDs; never add overlapping copies.
-    live=feed.prints.get(symbol,())
-    times={int(x['t']) for x in live}
-    evidence=list(live)+[x for x in tapes.get(symbol,[]) if int(x['t']) not in times]
-    prints=sorted((x for x in evidence if cursor<int(x['t'])<=t and 0<=t-int(x['t'])<=5000),
-                  key=lambda x:int(x['t']))
+    prints=unseen_prints(db,row,symbol,match[3],t)
     for x in prints:
         if x.get('ibm') is not long:continue
         px,q=Decimal(str(x['p'])),Decimal(str(x['q']))*s.mult
@@ -176,11 +212,11 @@ def pending(db,setup,quote,book):
             # Trades strictly beyond the resting price already crossed that
             # price level. Never deduct its original queue from this volume.
             ahead=Decimal(0)
-            last=int(x['t'])
+            last=max(last or 0,int(x['t']))
             through+=q
     if prints:
         if last is None:note('no trade through limit')
-        db.execute('update demo_attempts set cursor=?,volume=? where rowid=?',(int(prints[-1]['t']),float(through),row))
+        db.execute('update demo_attempts set cursor=?,volume=? where rowid=?',(max(cursor,int(prints[-1]['t'])),float(through),row))
         db.execute('update demo_match set remaining_ahead=?,through_ms=?,through_qty=? where attempt=?',
                    (str(ahead),last,str(through),row))
     if last is not None:

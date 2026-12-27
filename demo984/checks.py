@@ -204,6 +204,35 @@ class Tests(unittest.TestCase):
     self.assertEqual(self.db.execute("select queued_ms,through_qty from demo_match").fetchone(),(2500,'1'))
     demo.filled(self.db,'a',7137)
     self.assertEqual(self.db.execute("select reason,source from demo_evidence").fetchone(),('filled','WS'))
+ def test_late_short_trade_after_newer_print(self):
+    self.setup['direction']='SHORT'
+    demo.pending(self.db,self.setup,100,self.book)
+    demo.books['ABC']=dict(t=1400,b=[[100,2]],a=[[101,1]])
+    demo.feed.ingest(dict(symbol='ABC',topic='trade',data=[dict(v='a',m=True,p='100',q='1',t=1800)]))
+    self.assertIsNone(demo.pending(self.db,self.setup,None,(102,103,1900,1900)))
+    demo.tapes['ABC']=[dict(t=1600,ibm=False,p='102',q='2')]
+    self.assertEqual(demo.pending(self.db,self.setup,None,(102,103,2000,2000)),101)
+    self.assertEqual(self.db.execute("select through_qty,through_ms from demo_match").fetchone(),('2',1600))
+ def test_same_millisecond_split_and_rest_overlap(self):
+    demo.pending(self.db,self.setup,101,self.book)
+    demo.books['ABC']=dict(t=1400,b=[[100,2]],a=[[101,1]])
+    for n in range(2):
+        demo.feed.ingest(dict(symbol='ABC',topic='trade',data=[dict(v=str(n),m=True,p='99',q='1',t=1600)]))
+        demo.tapes['ABC']=[dict(t=1600,ibm=True,p='99',q='1')]
+        self.assertIsNone(demo.pending(self.db,self.setup,None,(100,101,1700+n,1700+n)))
+    demo.feed.prints.clear()
+    self.assertEqual(demo.pending(self.db,self.setup,None,(98,99,1800,1800)),100)
+    self.assertEqual(self.db.execute("select through_qty from demo_match").fetchone()[0],'2')
+ def test_late_rest_never_refreshes_stale_cross(self):
+    demo.pending(self.db,self.setup,101,self.book)
+    demo.books['ABC']=dict(t=1400,b=[[100,2]],a=[[101,1]])
+    demo.tapes['ABC']=[dict(t=1700,ibm=True,p='99',q='1')]
+    self.assertIsNone(demo.pending(self.db,self.setup,None,(100,101,1800,1800)))
+    demo.feed.ingest(dict(symbol='ABC',topic='trade',data=[dict(v='1',m=True,p='99',q='1',t=1700)]))
+    demo.tapes['ABC'].append(dict(t=1500,ibm=True,p='99',q='1'))
+    self.assertIsNone(demo.pending(self.db,self.setup,None,(100,101,1900,1900)))
+    self.assertIsNone(demo.pending(self.db,self.setup,None,(98,99,6800,6800)))
+    self.assertEqual(self.db.execute("select through_qty,through_ms from demo_match").fetchone(),('2',1700))
  def test_latency_and_future(self):
     from unittest.mock import patch
     with patch.dict(demo.feed.status,sample_ms=900,stream_rtt_ms=1000):
