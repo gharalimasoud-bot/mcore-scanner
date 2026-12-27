@@ -315,7 +315,7 @@ def test_ob_live_gap_and_tp1_handoff(sign):
     ex.execute_quote(other,(tp,tp,2,2),2)
     assert not ex.live_ob_stop(other)
     assert ex.ledger.native_capacity_released(other.direction,other.entry,other.stop,1)
-    assert not ex.execute_quote(other,(hit,hit,3,3),3)
+    assert ex.execute_quote(other,(hit,hit,3,3),3)[0]["reason"]=="native_post_tp_live_stop"
 
 
 def test_ob_replay_skips_pre_arm_wick_and_future_bar():
@@ -368,4 +368,4 @@ def test_profit_lock_tp_priority_and_handoff(sign,barrier):
     assert quote(t,8,2)[0]['fraction_remaining_closed']==(.75 if barrier else .5)
     assert not ex.live_ob_stop(t) and t.stop==old
     assert ex.ledger.native_capacity_released(t.direction,t.entry,t.stop,1)
-    assert not quote(t,0,3)
+    assert quote(t,0,3)[0]["reason"]=="native_post_tp_live_stop"
