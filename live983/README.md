@@ -60,6 +60,13 @@ marker, deployed manifest, read-only mounts and fresh status before
 publishing generated paper.html. Preserve other dashboard changes.
 The root-level legacy install and publish scripts are obsolete.
 
+For a manual historical check on the server, run audit_plans.py from the
+generated directory with the same environment. It uses public market
+metadata and reads up to 20 recent Hybrid activations. It verifies the
+initial plan at each archived entry price and tests how many initial
+partial exits can be represented at each hypothetical equity. It cannot
+establish actual liquidity, fees, capital requirements or future fills.
+
 ## Required before any real execution
 
 Obtain explicit owner approval separately. Verify private scopes, IP
