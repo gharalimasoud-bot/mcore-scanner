@@ -1,0 +1,33 @@
+[Unit]
+Description=M-CORE Live Hybrid locked observer
+After=mcore-sim984.service
+
+[Service]
+User=mcore-sim984
+WorkingDirectory=/opt/mcore-live983/hybrid
+Environment=MCORE_NATIVE_HOURLY=1 MCORE_NATIVE_ADMISSION=1 MCORE_TARGET_ENGINE=C2 OPENBLAS_NUM_THREADS=1
+ExecStart=/opt/mcore-v0980/.venv/bin/python -B observer.py
+Restart=on-failure
+RestartSec=10
+PrivateNetwork=yes
+ProtectProc=invisible
+RestrictSUIDSGID=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+InaccessiblePaths=-/etc/credstore.encrypted -/opt/mcore-demo -/opt/mcore-v0980-native/data
+ReadOnlyPaths=/opt/mcore-sim984/data
+ReadWritePaths=/var/lib/mcore-shadow983/public
+UMask=0077
+MemoryMax=220M
+CPUQuota=10%
+Nice=19
+[Install]
+WantedBy=multi-user.target

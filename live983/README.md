@@ -1,4 +1,85 @@
-# M-CORE v0.983 • locked shadow build
+# M-CORE Live Hybrid · execution locked
+
+The current live/v0983 build uses the Demo Hybrid generator in demo984.
+Only the credential-free observer is enabled. It cannot place orders,
+even if the KILL marker is removed. No deposits, API responses, positions
+or account credentials are published. Use Verify-Hybrid.command for a
+one-time, read-only check over the configured SSH host. Do not send keys
+through chat. The .command pins the server script by SHA-256.
+
+## Running components
+
+* build_live.py creates the same app modules as Demo and a SHA-256 manifest.
+  The service compares the local and deployed Demo modules every minute.
+  The generated admission preview uses Demo's gates with independent equity
+  and active positions. Rejections are side-effect free.
+* hybrid/observer.py reads committed Demo attempts in read-only transactions.
+  The dashboard reports Demo observations explicitly. It compares the first
+  routing decision against sampled contract ticks. A subsequent taker fill
+  without an archived retry book can only be checked for time and price
+  limits. Dashboard counts do not represent exchange fills.
+* hybrid/bridge.py, router.py, wire.py and protection.py implement offline
+  decisions and V2 order, lookup, cancellation and amendment preparation.
+  No mutation transport or live private stream is connected. Nothing in
+  the running service can dispatch prepared requests. The OS isolates
+  its network, restricts socket families and keeps both engine stores read-only.
+* hybrid/account.py checks an explicit set of private GET endpoints.
+  The verification process exits after one run. The capital basis is the
+  entire USDT futures wallet plus isolated unrealized PNL. Settled deposits,
+  withdrawals, funding and realized PNL already reflected in that wallet
+  are never added again. No Spot or Demo balance is used. Size for each
+  order is bounded by 5% equity at 5x, available margin, fees and a 50%
+  portfolio margin ceiling. No size increase to satisfy a minimum is allowed.
+  Nonrepresentable TP ladders block the draft. Actual positions may diverge
+  from Demo through lot sizing, fees, liquidity, rejections and partial fills.
+
+## Build and verification
+
+Run from live983 on the Live branch with the engine dependencies installed.
+Use a fresh output directory and keep test databases outside production.
+
+```sh
+out=$(mktemp -d)
+python3 -B build_live.py "$out/build"
+cp ../demo984/{checks.py,parity_checks.py,shadow.py,shadow_checks.py} "$out/"
+cp -R ../paper/v0971/tests "$out/"
+cd "$out/build"
+export MCORE_NATIVE_HOURLY=1 MCORE_NATIVE_ADMISSION=1 MCORE_TARGET_ENGINE=C2 OPENBLAS_NUM_THREADS=1
+export PYTHONPATH=$PWD:$PWD/..:$PWD/../tests
+python3 -B ../checks.py
+python3 -B -m pytest -q test_hybrid.py ../parity_checks.py ../shadow_checks.py ../tests/test_post_tp_stop.py
+python3 -B public_check.py
+python3 -B -c "from pathlib import Path; import public_check; public_check.snapshot(Path('ticks.json'))"
+```
+
+Install the generated app, admission.py, strategy.json, ticks.json and
+hybrid runtime Python modules under /opt/mcore-live983/hybrid with an
+empty data directory owned by root. The unit comes from hybrid/.
+Only the status directory needs service write access. Verify the KILL
+marker, deployed manifest, read-only mounts and fresh status before
+publishing generated paper.html. Preserve other dashboard changes.
+The root-level legacy install and publish scripts are obsolete.
+
+## Required before any real execution
+
+Obtain explicit owner approval separately. Verify private scopes, IP
+allowlist, transfer and withdrawal restrictions, position mode, fee and
+rebate signs, leverage, account identity and quantity units. Review the
+independent quote and signal feed, persistent live ledger, rate limits,
+private stream, reconnection and broker wiring. Bind actual fill fees
+to position projections and validate trigger behavior. Confirm stop
+effectiveness and remaining available closing size with exchange evidence,
+including simultaneous TP, SL, partial fills and restart. An accepted
+entry alone never proves protection. Reconcile cancellations and replacement
+IDs before any retry. Test end to end under separate approval before
+unattended use. Funding the account cannot enable this build.
+
+## Historical implementation (retained for rollback)
+
+The following notes describe the superseded fixed-capital shadow deployment.
+Its scripts, configuration and installation steps do not apply to Hybrid.
+
+### M-CORE v0.983 legacy shadow
 
 Production runs only shadow.py. It has no authenticated client, receives no credentials, and restricts GET requests to public quote, metadata and time routes. There is no activation flag or order transmitter. The KILL marker is under /etc/mcore-live983. Deleting it causes a dashboard error and blocks key provisioning. It cannot arm trading.
 
