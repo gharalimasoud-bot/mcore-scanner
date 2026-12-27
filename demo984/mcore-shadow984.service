@@ -1,0 +1,24 @@
+[Unit]
+Description=M-CORE forward execution study (public feeds, read-only inputs)
+After=mcore-sim984.service network-online.target
+[Service]
+User=mcore-sim984
+WorkingDirectory=/opt/mcore-sim984
+ExecStart=/opt/mcore-v0980/.venv/bin/python -B shadow.py
+Environment=MCORE_NATIVE_HOURLY=1 OPENBLAS_NUM_THREADS=1
+StateDirectory=mcore-shadow984
+StateDirectoryMode=0700
+ProtectSystem=strict
+ReadOnlyPaths=/opt/mcore-v0980-native/data /opt/mcore-sim984/data
+PrivateTmp=true
+NoNewPrivileges=true
+ProtectHome=true
+PrivateDevices=true
+UMask=0077
+Restart=always
+RestartSec=10
+CPUQuota=12%
+Nice=19
+MemoryMax=180M
+[Install]
+WantedBy=multi-user.target

@@ -116,6 +116,38 @@ class Tests(unittest.TestCase):
     self.assertEqual(demo.sweep('A',-1,2,11,1100),(11.5,1))
     self.assertEqual(demo.sweep('A',1,4,10,1100),(10,None))
     self.assertEqual(demo.sweep('A',1,2,10,6100),(10,None))
+ def prepare_hybrid(self):
+    demo.specs['ABC']=SimpleNamespace(tick=Decimal('.1'),mult=Decimal('1'),step=Decimal('.01'),size=lambda *a:(Decimal('2'),''))
+    self.setup['entry']=99
+ def test_direct_one_tick(self):
+    self.prepare_hybrid()
+    self.assertEqual(demo.hybrid(self.db,self.setup,100.1,(100,100.1,1000,1000)),100.1)
+    self.assertEqual(demo.entry_rate(self.db,'a'),demo.TAKER)
+    from unittest.mock import patch
+    with patch.dict(demo.health,spec_ms=demo.now()):
+        self.assertAlmostEqual(demo.size('ABC',100.1,1000,self.db,'a'),40.04)
+ def test_taker_timeout_and_cap(self):
+    self.prepare_hybrid()
+    self.assertIsNone(demo.hybrid(self.db,self.setup,101,self.book))
+    self.assertEqual(self.db.execute("select price from demo_orders").fetchone()[0],100.9)
+    self.assertIsNone(demo.hybrid(self.db,self.setup,None,(100,101,1749,1749)))
+    self.assertIsNone(demo.hybrid(self.db,self.setup,None,(101,102,1800,1800)))
+    self.assertEqual(demo.hybrid(self.db,self.setup,None,(100,101.1,1850,1850)),101.1)
+ def test_short_inside(self):
+    self.prepare_hybrid()
+    self.setup.update(direction='SHORT',entry=101)
+    self.assertIsNone(demo.hybrid(self.db,self.setup,100,self.book))
+    demo.books['ABC']=dict(t=1400,b=[[100,2]],a=[[101,1]])
+    demo.tapes['ABC']=[dict(t=1500,p='100.2',q='1',ibm=False)]
+    self.assertEqual(demo.hybrid(self.db,self.setup,None,(100.2,101,1600,1600)),100.1)
+    self.assertEqual(demo.entry_rate(self.db,'a'),demo.MAKER)
+ def test_blocked_post_only(self):
+    self.prepare_hybrid()
+    demo.hybrid(self.db,self.setup,101,self.book)
+    demo.books['ABC']=dict(t=1400,b=[[100,2]],a=[[100.9,1]])
+    self.assertIsNone(demo.hybrid(self.db,self.setup,None,(100,100.9,1500,1500)))
+    self.assertEqual(demo.hybrid(self.db,self.setup,None,(100,100.9,1800,1800)),100.9)
+    self.assertEqual(demo.entry_rate(self.db,'a'),demo.TAKER)
  def test_target(self):
     tr=Trade('test','ABC','LONG',100,20,5)
     tr.stop=tr.initial_stop=95
@@ -124,10 +156,10 @@ class Tests(unittest.TestCase):
     tr.price_tick=Decimal('.01')
     tr.realized_pnl=-.02
     ex.execute_quote(tr,(102,103,20,20),20)
-    self.assertEqual(tr.target_index,0)
+    self.assertEqual(tr.target_index,1)
     ex.execute_quote(tr,(103,104,30,30),30)
     self.assertEqual(tr.target_index,1)
-    self.assertAlmostEqual(tr.realized_pnl,1-.02-51*.0002)
+    self.assertAlmostEqual(tr.realized_pnl,1-.02-51*.0008)
  def test_links(self):
     s=Path('app/web/index.html').read_text()
     self.assertIn('selected value="/demo/"',s)

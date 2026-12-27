@@ -77,3 +77,29 @@ def test_profit_lock_after_maker_entry(sign):
     result=ex.execute_quote(t,(t.stop,t.stop,3,3),3)[0]
     assert result['reason']==ex.LOCK_REASON
     assert .5*risk<=result['net_pnl']<.5*risk+.01*t.initial_quantity
+
+@pytest.mark.parametrize('side',['LONG','SHORT'])
+def test_immediate_hybrid_route(fresh,monkeypatch,side):
+    demo.init()
+    dynamic.init()
+    arm_side(side)
+    long=side=='LONG'
+    monkeypatch.setattr(ledger,'get_evaluation_for_source',lambda *a:{
+        'long_score':70 if long else 10,'short_score':10 if long else 70})
+    monkeypatch.setattr(ledger,'btc_snapshot',lambda *a:{
+        'intervals':{'1h':{'status':'VALID'}},'long_slots':5,'short_slots':5})
+    monkeypatch.setattr(breadth,'snapshot',lambda *a:dict(ready=True,blocked=[]))
+    monkeypatch.setattr(ex,'structural_plan',lambda *a:((98,[104],5) if long else (100,[94],5),None))
+    monkeypatch.setitem(demo.specs,SYMBOL,SimpleNamespace(mult=Decimal(1),tick=Decimal('.1'),
+        step=Decimal('.1'),size=lambda *a:(Decimal('2.4'),None)))
+    monkeypatch.setitem(demo.health,'spec_ms',demo.now())
+    cross(side,END+M+2)
+    with database.get_db() as db:
+        rows=db.execute('select trade_id,entry_price,initial_quantity,realized_pnl from v093_trades').fetchall()
+        assert len(rows)==1
+        key,p,q,net=rows[0]
+        assert p==pytest.approx(100.2 if long else 97.8)
+        assert net==pytest.approx(-p*q*demo.TAKER)
+        assert ledger._load_trade(key).entry_rate==demo.TAKER
+        assert demo.stats()['taker']==pytest.approx(-net)
+        assert demo.stats()['maker']==0

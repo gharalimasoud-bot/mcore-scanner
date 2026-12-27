@@ -39,6 +39,8 @@ def init():
           DELETE FROM demo_seen_prints WHERE attempt IN
             (SELECT rowid FROM demo_attempts WHERE ob_id=NEW.ob_id AND ts=NEW.ts);
         END;
+        CREATE TABLE IF NOT EXISTS demo_routes(
+          ob_id TEXT, ts INTEGER, bid REAL, ask REAL, route TEXT, PRIMARY KEY(ob_id,ts));
         CREATE TABLE IF NOT EXISTS demo_checks(symbol TEXT PRIMARY KEY, through_ms INTEGER);
         CREATE TABLE IF NOT EXISTS demo_evidence(
           ob_id TEXT, ts INTEGER, eligible_ms INTEGER, source TEXT, reason TEXT,
@@ -70,6 +72,9 @@ def record_depth(db,key,start,limit,long,row,s,frame):
     sign=1 if long else -1
     levels=depth['b' if long else 'a']
     if not depth['a'] or not depth['b'] or sign*(float(depth['a' if long else 'b'][0][0])-limit)<=0:
+        if db.execute("UPDATE demo_routes SET route='cancelled' WHERE ob_id=? AND ts=?",(key,start)).rowcount:
+            db.execute("update demo_evidence set reason='post-only blocked; awaiting fallback' where ob_id=? and ts=?",(key,start))
+            return None
         db.execute("update demo_orders set state='post_only' where ob_id=?",(key,))
         return None
     if sign*(limit-float(levels[-1][0]))<0:
@@ -94,7 +99,7 @@ def prime_depth(db,cutoff):
         FROM demo_orders o JOIN ob_setups s ON s.ob_id=o.ob_id
         JOIN demo_attempts a ON a.ob_id=o.ob_id AND a.ts=o.ts
         JOIN demo_evidence e ON e.ob_id=o.ob_id AND e.ts=o.ts
-        WHERE o.state='pending' AND a.ahead IS NULL AND s.status='WAITING_1M_RETEST'
+        WHERE o.state='pending' AND NOT EXISTS(SELECT 1 FROM demo_routes r WHERE r.ob_id=o.ob_id AND r.ts=o.ts AND r.route='cancelled') AND a.ahead IS NULL AND s.status='WAITING_1M_RETEST'
           AND s.retest_confirmed_at_ms IS NOT NULL AND s.expires_at_ms>?
           AND s.native_confirmation_cursor_ms=? AND o.ts BETWEEN ? AND ?''',
         (cutoff,cutoff//900000*900000-900000,max(cutoff-15000,cutoff//900000*900000),cutoff)).fetchall()
@@ -149,6 +154,54 @@ def unseen_prints(db,row,symbol,queued,t):
     if tokens:
         db.executemany("INSERT INTO demo_seen_prints VALUES(?,?,?)",tokens)
     return sorted(result,key=lambda x:int(x['t']))
+
+
+def inside(bid,ask,tick,long):
+    b,a=Decimal(str(bid)),Decimal(str(ask))
+    return float(max(b,a-tick) if long else min(a,b+tick))
+
+
+def hybrid(db,setup,quote,book):
+    key=setup['ob_id']
+    bid,ask,t,_=book
+    long=setup['direction']=='LONG'
+    spec=specs.get(setup['symbol'])
+    tick=getattr(spec,'tick',None)
+    if tick is None:
+        return pending(db,setup,quote,book)
+    if quote is not None:
+        pending(db,setup,quote,book)
+        if not 0<bid<ask:return None
+        limit=inside(bid,ask,tick,long)
+        db.execute("INSERT INTO demo_routes VALUES(?,?,?,?,'maker')",(key,t,bid,ask))
+        db.execute("UPDATE demo_orders SET price=? WHERE ob_id=? AND ts=?",(limit,key,t))
+        db.execute("UPDATE demo_match SET limit_price=? WHERE attempt=(SELECT max(rowid) FROM demo_attempts WHERE ob_id=? AND ts=?)",(limit,key,t))
+        if Decimal(str(ask))-Decimal(str(bid))>tick:return None
+    r=db.execute("""SELECT r.ts,r.bid,r.ask,r.route FROM demo_routes r JOIN demo_orders o USING(ob_id,ts)
+                    WHERE r.ob_id=? AND o.state='pending'""",(key,)).fetchone()
+    if not r:return pending(db,setup,None,book)
+    start,b,a,route=r
+    if quote is None:
+        if route!='cancelled':
+            fill=pending(db,setup,None,book)
+            if fill is not None:return fill
+        if t-start<750:return None
+    if (not 0<bid<ask or t-start>15000 or t>=setup['expires_at_ms'] or
+        t//900000!=start//900000 or setup.get('native_confirmation_cursor_ms')!=t//900000*900000-900000):
+        return None
+    price=ask if long else bid
+    sign=1 if long else -1
+    if sign*(price-setup['entry'])<=0 or sign*(Decimal(str(price))-Decimal(str(a if long else b)))>tick:
+        return None
+    if not db.execute("UPDATE demo_orders SET state='candidate' WHERE ob_id=? AND ts=? AND state='pending'",(key,start)).rowcount:
+        return None
+    db.execute("UPDATE demo_routes SET route='taker' WHERE ob_id=? AND ts=?",(key,start))
+    return price
+
+
+def entry_rate(db,key):
+    r=db.execute("SELECT route FROM demo_routes JOIN demo_orders USING(ob_id,ts) WHERE ob_id=?",(key,)).fetchone()
+    return TAKER if r and r[0]=='taker' else MAKER
 
 
 def pending(db,setup,quote,book):
@@ -234,6 +287,9 @@ def size(symbol,price,equity,db=None,key=None):
     qty,error=s.size(Decimal(str(equity)),p)
     if error:return None
     if db is not None:
+        if entry_rate(db,key)==TAKER:
+            db.execute("UPDATE demo_attempts SET requested=?,filled=? WHERE rowid=(SELECT a.rowid FROM demo_attempts a JOIN demo_orders o USING(ob_id,ts) WHERE o.ob_id=? AND o.state='candidate')",(float(qty),float(qty),key))
+            return float(qty*p/5)
         r=db.execute("select a.rowid,m.through_qty from demo_attempts a join demo_match m on m.attempt=a.rowid and m.confirm_ms is not null join demo_orders o on o.ob_id=a.ob_id and o.ts=a.ts where a.ob_id=? and o.state='candidate' order by a.rowid desc limit 1",(key,)).fetchone()
         if not r or r[1] is None:return None
         available=Decimal(str(r[1]))//s.step*s.step
@@ -358,15 +414,21 @@ async def run():
 def stats():
     with get_db() as db:
         funding_total=db.execute('SELECT coalesce(sum(cash),0) FROM demo_funding').fetchone()[0]
-        fees=db.execute('SELECT coalesce(sum(entry_price*initial_quantity*?+exit_fees),0) FROM v093_trades',(MAKER,)).fetchone()[0]
+        maker_entry,taker_entry,exit_cost=db.execute("""SELECT
+          coalesce(sum(CASE WHEN r.route='taker' THEN 0 ELSE entry_price*initial_quantity*? END),0),
+          coalesce(sum(CASE WHEN r.route='taker' THEN entry_price*initial_quantity*? ELSE 0 END),0),
+          coalesce(sum(exit_fees),0) FROM v093_trades LEFT JOIN demo_routes r USING(ob_id)
+          WHERE r.ts IS NULL OR r.ts=(SELECT max(ts) FROM demo_routes WHERE ob_id=r.ob_id)""",(MAKER,TAKER)).fetchone()
+        fees=maker_entry+taker_entry+exit_cost
         slips=[json.loads(r[0]).get('demo_slip') for r in db.execute(
           "SELECT details_json FROM v093_trade_events WHERE event_type IN ('STOP_LOSS','HARD_LOSS_25_PERCENT_MARGIN')")]
         pending_count=db.execute("SELECT count(*) FROM demo_orders WHERE state='pending' AND ts>?",(now()-15000,)).fetchone()[0]
         paid,received=db.execute("select coalesce(sum(max(0,-cash)),0),coalesce(sum(max(0,cash)),0) from demo_funding").fetchone()
         attempts,fills,delay,partials,lag,spread=db.execute("""select count(*),count(fill_ms),avg(fill_ms-ts),
           coalesce(sum(fill_ms is not null and filled<requested),0),avg(lag),avg(spread) from demo_attempts""").fetchone()
-        net,entry=db.execute("select coalesce(sum(realized_pnl),0),coalesce(sum(entry_price*initial_quantity*?),0) from v093_trades",(MAKER,)).fetchone()
-        tp=sum(float(px)*json.loads(detail)['fill_quantity']*MAKER for px,detail in db.execute("select price,details_json from v093_trade_events where event_type glob 'TP[0-9]*'"))
+        net=db.execute("select coalesce(sum(realized_pnl),0) from v093_trades").fetchone()[0]
+        entry=maker_entry
+        tp=sum(float(px)*json.loads(detail)['fill_quantity']*MAKER for px,detail in db.execute("select price,details_json from v093_trade_events where event_type glob 'TP[0-9]*'") if json.loads(detail).get("liquidity")!="taker")
         peak=1000.
         dd=0.
         for (eq,) in db.execute('select equity_usd from v093_equity_snapshots order by timestamp_ms'):
@@ -374,10 +436,10 @@ def stats():
             dd=max(dd,100*(1-eq/peak))
         recent=[dict(r) for r in db.execute('''SELECT a.symbol,a.ts,m.limit_price,
             e.eligible_ms-a.ts AS delay,m.queued_ms-a.ts AS queued,e.source,
-            coalesce(e.reason,'historical: reason unavailable') AS reason
+            coalesce(r.route || ' · ','') || coalesce(e.reason,'historical: reason unavailable') AS reason
             FROM demo_attempts a LEFT JOIN demo_match m ON m.attempt=a.rowid
             LEFT JOIN demo_evidence e ON e.ob_id=a.ob_id AND e.ts=a.ts
-            ORDER BY a.rowid DESC LIMIT 20''')]
+            LEFT JOIN demo_routes r ON r.ob_id=a.ob_id AND r.ts=a.ts ORDER BY a.rowid DESC LIMIT 20''')]
         return dict(health,**feed.status,recent=recent,gross=net+fees-funding_total,net=net,maker=entry+tp,taker=max(0,fees-entry-tp),
                     paid=paid,received=received,fill_rate=100*fills/attempts if attempts else None,
                     missed=max(0,attempts-fills-pending_count),attempts=attempts,partials=partials,mean_fill_ms=delay,

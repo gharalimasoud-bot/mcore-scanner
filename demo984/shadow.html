@@ -1,0 +1,28 @@
+<details id="study984" open style="padding:10px 16px;background:#102032;color:#daeafa;font:13px system-ui">
+<summary style="cursor:pointer;font-weight:650">Execution lab · Hybrid Demo vs Paper &nbsp; <span id="sync984" style="color:#7ee5c1">Connecting…</span></summary>
+<div id="desc984" style="margin:8px 0"></div>
+<div style="overflow:auto"><table style="min-width:850px;width:100%;font-variant-numeric:tabular-nums;text-align:right">
+<thead><tr><th style="text-align:left">Shadow entry</th><th>Filled</th><th>Match</th><th>Miss</th><th>Unknown</th><th>Pending</th><th>Delay ms</th><th>Cost bp</th><th>Fees $</th><th>Closed</th><th>Win %</th><th>Net $</th></tr></thead>
+<tbody id="rows984"></tbody></table></div>
+<div style="color:#acbfd3;margin-top:6px;line-height:1.55">Forward estimates · One attempt per Paper signal · Match includes partial fills. Common Paper exit prices and fractions at taker rates. Fees include open trades. Net and wins use closed trades only, excluding funding. Unknown includes missing market data. E uses the Paper quote without latency.</div>
+</details>
+<script>
+(async function refreshStudy(){
+ const el=id=>document.getElementById(id),fmt=(v,n=1)=>v==null?'—':Number(v).toFixed(n);
+ const names=['A · Original maker 15s','B · Inside 15s','C · Inside 30s','D · Reprice 15s','E · Direct taker'];
+ try{
+  const res=await fetch('/api/demo-shadow',{cache:'no-store',signal:AbortSignal.timeout(4500)});
+  const d=await res.json();
+  if(!res.ok||d.stale)throw Error();
+  el('sync984').textContent=d.matched+' / '+d.total+' matched · '+d.extra+' Demo only';
+  el('desc984').textContent='Since '+new Date(d.start).toLocaleString()+' · Within 1s: '+d.entryMatch+' / '+d.total+' entries, '+d.closedMatch+' / '+d.paperClosed+' final exits with same TP count · Mean absolute gaps: '+fmt(d.entryGapBp,2)+' bp entry / '+fmt(d.exitGapMs,0)+' ms exit · Updated '+new Date(d.updated).toLocaleTimeString();
+  el('rows984').replaceChildren(...d.models.map((m,i)=>{
+   const tr=document.createElement('tr');
+   [names[i],m.fills,d.total?fmt(100*m.fills/d.total)+'%':'—',m.miss,m.unknown,m.pending,fmt(m.delay,0),fmt(m.bps,2),fmt(m.fees,3),m.closed,m.closed?fmt(100*m.wins/m.closed):'—',m.closed?fmt(m.net,2):'—'].forEach((v,j)=>{
+    const td=document.createElement('td');td.textContent=v;td.style.cssText='padding:5px;text-align:'+(j?'right':'left');tr.append(td)
+   });return tr
+  }));
+ }catch{el('sync984').textContent='Data unavailable or stale';el('rows984').replaceChildren();el('desc984').textContent=''}
+ setTimeout(refreshStudy,15000)
+})();
+</script>
