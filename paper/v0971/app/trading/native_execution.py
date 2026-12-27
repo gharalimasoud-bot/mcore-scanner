@@ -190,7 +190,7 @@ def _tighten(trade,stop,stamp,reason):
 
 def confirmed_stop_close(db, trade, opened_at, as_of):
     """First closed 15m breach after the current stop became effective."""
-    if trade.stop is None or live_ob_stop(trade):
+    if trade.stop is None or trade.target_index or live_ob_stop(trade):
         return None
     effective=max(opened_at, max((u.get("timestamp", opened_at) for u in trade.stop_updates), default=opened_at))
     comparator="<" if trade.direction=="LONG" else ">"
@@ -235,11 +235,16 @@ def execute_quote(trade, book, now, confirmed_stop=None, observations=None):
     if observations is not None:
         observations.append((trade.trade_id,stamp,net))
     hard=net<=-HARD_LOSS*trade.margin_usd
-    armed = live_ob_stop(trade)
-    touched = armed and stamp > trade.stop_updates[-1]["timestamp"] and sign*(price-trade.stop) <= 0
+    post_tp = trade.target_index > 0
+    armed = post_tp or live_ob_stop(trade)
+    effective = trade.stop_updates[-1]["timestamp"] if trade.stop_updates else 0
+    touched = armed and stamp > effective and sign*(price-trade.stop) <= 0
     if hard or touched or (not armed and confirmed_stop is not None and confirmed_stop["confirmed_at_ms"]<=stamp):
         detail = {}
-        if touched and not hard:
+        if touched and not hard and post_tp:
+            detail = {"reason":"native_post_tp_live_stop","stop":trade.stop,
+                      "last_target":trade.target_index}
+        elif touched and not hard:
             reason = trade.stop_updates[-1]["reason"]
             detail = {"reason":reason, "ob_edge" if reason == HALF_R_REASON else "profit_stop":trade.stop}
         elif not hard:

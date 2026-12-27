@@ -89,7 +89,7 @@ edit('trading/v093_service.py',
 ('query = """SELECT t.*,s.score AS ob_score,s.score_json AS ob_score_json,','query = """SELECT t.*, (select route from demo_routes r where r.ob_id=t.ob_id order by ts desc limit 1) as demo_route, (select coalesce(sum(cash),0) from demo_funding where trade_id=t.trade_id) as funding_cash,s.score AS ob_score,s.score_json AS ob_score_json,'),
 ('d["fee_status"] = "PAPER FILLS"','d["fee_status"] = "SIMULATED VIP 0"'),('d["entry_fee"] = d["entry_price"] * d["initial_quantity"] * FEE_RATE','from app.demo import MAKER,TAKER\n        d["entry_fee"] = d["entry_price"] * d["initial_quantity"] * (TAKER if d["demo_route"]=="taker" else MAKER)'),
 ('d["gross_realized_pnl"] = d["realized_pnl"] + d["total_fees"]','''d["gross_realized_pnl"] = d["realized_pnl"] + d["total_fees"] - d["funding_cash"]'''))
-(app/'trading/strategy_release.txt').write_text('v0.984 Demo · Before TP1: 0.5R live OB, 1.25R locks net +0.5R\n')
+(app/'trading/strategy_release.txt').write_text('v0.984 Demo · Before TP1: 0.5R live OB, 1.25R locks net +0.5R · Live stop after TP1\n')
 def header(s,demo):
     options='<option value="/">Paper</option><option value="/demo/">Demo</option>'
     selected='/demo/' if demo else '/'
