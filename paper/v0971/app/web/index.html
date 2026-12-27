@@ -777,7 +777,7 @@ async function loadOverview(){
  const btc=d.btc_sma_snapshot||{},limits=d.slot_limits||{};
  const waiting=d.setup_counts?.waiting||{LONG:0,SHORT:0},approved=d.setup_counts?.approved||{LONG:0,SHORT:0};
  const totalLong=d.total_long||0,totalShort=d.total_short||0;
- const wins=Number(d.winning_trades||0),losses=Number(d.losing_trades||0),performanceTotal=Number(d.closed_trades||0)-Number(d.half_r_exits||0);
+ const wins=Number(d.winning_trades||0),losses=Number(d.losing_trades||0),performanceTotal=wins+losses;
  const winPct=performanceTotal?wins/performanceTotal*100:0,lossPct=performanceTotal?losses/performanceTotal*100:0;
  const longCount=Number(d.open_long||0),shortCount=Number(d.open_short||0);
  const positionMetric=(label,page,total,long,short)=>`<button type="button" class="overview-metric" data-overview-page="${page}"><span class="label">${label}</span><span class="value">${n(total)}</span><span class="position-sides"><span class="positive">Long ${n(long)}</span><span class="negative">Short ${n(short)}</span></span><span class="position-bar" aria-hidden="true"><i class="long-fill" style="width:${total?long/total*100:0}%"></i><i class="short-fill" style="width:${total?short/total*100:0}%"></i></span></button>`;
@@ -798,7 +798,7 @@ async function loadOverview(){
     <div class="overview-metric" title="Pre-TP1 losses at the 0.5R protected stop. Included in TPNL. Excluded from Win Rate."><div class="label">0.5R Protected Exits · ${n(d.half_r_exits||0)}</div><div class="value ${moneyClass(Number(d.half_r_pnl_usd||0))}">${usd(Number(d.half_r_pnl_usd||0))}</div></div>
     <div class="overview-metric" title="Pre-TP1 exits at the +0.5R stop armed at 1.25R. Net PNL included in TPNL and results counted in Win Rate."><div class="label">1.25R Locked Exits · ${n(d.profit_lock_exits??0)}</div><div class="value ${moneyClass(Number(d.profit_lock_pnl_usd||0))}">${usd(Number(d.profit_lock_pnl_usd||0))}</div></div></div>
    <div class="overview-secondary-row">
-    <div class="overview-metric"><div class="label">Win Rate · excl. 0.5R exits</div><div class="value">${Number(d.win_rate_percent||0).toFixed(2)}%</div><div class="winloss-meta"><span class="positive">Win ${wins}</span><span class="negative">Lose ${losses}</span></div><div class="winloss-bar" role="img" aria-label="${wins} wins and ${losses} losses"><i class="win" style="width:${winPct}%"></i><i class="lose" style="width:${lossPct}%"></i></div></div>
+    <div class="overview-metric"><div class="label">Win Rate · TP1 included · excl. 0.5R exits</div><div class="value">${Number(d.win_rate_percent||0).toFixed(2)}%</div><div class="winloss-meta"><span class="positive">Win ${wins}</span><span class="negative">Lose ${losses}</span></div><div class="winloss-bar" role="img" aria-label="${wins} wins and ${losses} losses"><i class="win" style="width:${winPct}%"></i><i class="lose" style="width:${lossPct}%"></i></div></div>
     <div class="overview-metric"><div class="label">Total Trades</div><div class="value">${n(totalTrades)}</div><div class="winloss-meta"><span class="positive">Long ${n(totalLong)}</span><span class="negative">Short ${n(totalShort)}</span></div><div class="position-bar" role="img" aria-label="${totalLong} long and ${totalShort} short trades"><i class="long-fill" style="width:${totalTrades?totalLong/totalTrades*100:0}%"></i><i class="short-fill" style="width:${totalTrades?totalShort/totalTrades*100:0}%"></i></div></div>
     ${setupMetric("Waiting Setups","watchlist",waiting)}
     ${setupMetric("Approved Signals","signals",approved)}
@@ -1313,7 +1313,7 @@ async function loadLab(){
     const common=[
       ["Trades","Number of closed trades behind each result. A few trades can give a misleading impression."],
       ["Net profit","Total gain or loss in dollars after fees. This shows the actual outcome of the group."],
-      ["Win rate","Share of trades with a positive net result. Compare it with profit because wins and losses vary in size."],
+      ["Win rate","TP1 counts as one win even while open. Other closed trades use net PNL, excluding protected 0.5R exits. Compare it with profit because wins and losses vary in size."],
       ["Group","Different strategy versions stay separate. Earlier trades without a recorded version are shown individually. Recovered trades come from reconstructed history."]
     ];
     const cards=[
