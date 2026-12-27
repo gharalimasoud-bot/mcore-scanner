@@ -42,3 +42,17 @@ def test_profit_lock_only_counts_pre_tp1_stop_fills():
                    dict(events=[dict(event_type="HARD_LOSS_25_PERCENT_MARGIN")]),
                    dict(events=[dict(event_type="STOP_LOSS",details=dict(reason="native_half_r_live_ob"))])):
         assert not _profit_lock_exit(row | change)
+
+
+def test_tp1_counts_once_before_and_after_final_exit():
+    from app.main import _native_closed_results
+    active = dict(trade_id="XAI", status="ACTIVE", target_index=1,
+                  realized_pnl=4.45, events=[dict(event_type="TP1")])
+    other = dict(trade_id="SAFE", status="ACTIVE", target_index=0, realized_pnl=-.20)
+    closed = [dict(trade_id="APR", realized_pnl=-.09), dict(trade_id="HYPE", realized_pnl=-1.56)]
+    protected = {"APR": -.09}
+    assert _native_closed_results(closed, protected, [other]) == (0, 1, 1)
+    for count in (1, 2, 3):
+        row = dict(active, target_index=count)
+        assert _native_closed_results(closed, protected, [row, other]) == (1, 1, 2)
+        assert _native_closed_results(closed+[dict(row, status="STOPPED OUT")], protected, [other]) == (1, 1, 2)

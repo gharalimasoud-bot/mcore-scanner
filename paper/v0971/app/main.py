@@ -426,11 +426,20 @@ def _profit_lock_exit(trade):
             and not any(e.get("event_type") == "TP1" for e in events))
 
 
-def _native_closed_results(closed, protected):
-    eligible = [t for t in closed if t["trade_id"] not in protected]
-    wins = sum(float(t["realized_pnl"] or 0) > 0 for t in eligible)
-    losses = sum(float(t["realized_pnl"] or 0) < 0 for t in eligible)
-    return wins, losses, len(eligible)
+def _native_closed_results(closed, protected, active=()):
+    # A TP1 fill resolves the win once, independently of slot release.
+    wins = losses = 0
+    for t in [*closed, *active]:
+        if t["trade_id"] in protected:
+            continue
+        if t.get("target_index", 0) or any(
+                e.get("event_type") == "TP1" for e in t.get("events") or []):
+            wins += 1
+        elif t.get("status") != "ACTIVE":
+            pnl = float(t["realized_pnl"] or 0)
+            wins += int(pnl > 0)
+            losses += int(pnl < 0)
+    return wins, losses, wins + losses
 
 
 @app.get("/api/v093/overview")
@@ -472,7 +481,7 @@ def v093_overview():
     recovery_closed = sum(trade["status"] != "ACTIVE" for trade in recovery_trades)
     performance_total = wins + losses
     if NATIVE:
-        wins, losses, performance_total = _native_closed_results(closed, protected)
+        wins, losses, performance_total = _native_closed_results(closed, protected, active)
     best = max(summaries, key=lambda t: t["realized_pnl_usd"]) if summaries else None
     worst = min(summaries, key=lambda t: t["realized_pnl_usd"]) if summaries else None
 
