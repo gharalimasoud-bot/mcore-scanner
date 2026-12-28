@@ -45,7 +45,7 @@ def shared_signals(now):
     if not 0<=now-packet['stamp']<15000:raise ValueError('STALE_SHARED_INPUT')
     return [r for r in packet['rows'] if r['status']=='WAITING_1M_RETEST' and
             r['retest_confirmed_at_ms'] is not None and r['native_confirmation_cursor_ms'] is not None
-            and r['expires_at_ms']>now]
+            and r['expires_at_ms']>now and ('grace_until' not in r or now<r['grace_until'])]
 
 
 def publish_watch(db,matched):

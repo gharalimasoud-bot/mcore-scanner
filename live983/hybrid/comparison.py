@@ -22,8 +22,8 @@ def examine(row,ticks):
     if actual=='maker':
         return 'passive' if price==initial and start<filled<expiry else 'mismatch'
     # The retry book is absent. Only the time, OB edge and price bounds can be tested.
-    if (actual=='taker' and 750<=filled-start<=15000 and start//900000==filled//900000
-        and filled<expiry and sign*(price-number(edge))>0 and sign*(price-number(a if long else b))<=tick):
+    if (actual=='taker' and 0<=filled-start<=15000 and start//900000==filled//900000
+        and filled<expiry and sign*(price-number(edge))>0):
         return 'retry_bounds'
     return 'mismatch'
 

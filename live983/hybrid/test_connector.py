@@ -261,7 +261,7 @@ def test_live_uses_common_source_without_stale_fallback(tmp_path):
     path=tmp_path/'signals.json'
     row=dict(status='WAITING_1M_RETEST',retest_confirmed_at_ms=900,native_confirmation_cursor_ms=1,
              expires_at_ms=50000)
-    path.write_text(json.dumps(dict(stamp=1000,rows=[row,dict(row,retest_confirmed_at_ms=None)])))
+    path.write_text(json.dumps(dict(stamp=1000,rows=[row,dict(row,retest_confirmed_at_ms=None),dict(row,grace_until=1001)])))
     with patch.object(data,'SHARED',path):
         assert data.shared_signals(1001)==[row]
         with pytest.raises(ValueError):data.shared_signals(16000)

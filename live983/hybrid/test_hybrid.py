@@ -68,10 +68,8 @@ def test_fallback():
         return ses.draft(S,(10,ask,tm,tm),lambda:tm,C,I,[],key='a',retry=True)
     with pytest.raises(ValueError):retry(1800,10.05)
     ses.journal.ack('a',cid('a'),'CANCELED',0)
-    with pytest.raises(ValueError):retry(1749,10.05)
-    with pytest.raises(ValueError):retry(1750,10.07)
     with pytest.raises(ValueError):retry(16001,10.05)
-    assert retry(1750,10.06)[2]['timeInForce']=='IOC'
+    assert retry(1001,10.07)[2]['timeInForce']=='IOC'
 
 
 @pytest.mark.parametrize('side',['LONG','SHORT'])
@@ -197,7 +195,9 @@ def test_comparison():
     ticks={SYM:'.01'}
     r=[1000,SYM,10,10.05,'taker',10.04,'filled','LONG',9.9,20000,1750,10.06]
     assert examine(r,ticks)=='retry_bounds'
-    r[-1]=10.07
+    r[-2:]=[1001,10.07]
+    assert examine(r,ticks)=='retry_bounds'
+    r[-1]=9.9
     assert examine(r,ticks)=='mismatch'
     r[-1]=10.04
     r[4]='maker'

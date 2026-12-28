@@ -56,8 +56,6 @@ def signal_price(signal,book,now,tick,*,retry=False):
     top=number(a if long else b)
     if s*(top-number(signal['entry']))<=0:raise ValueError('OB')
     if retry:
-        old=number(signal['ask' if long else 'bid'])
-        if t-start<750 or s*(top-old)>tick:raise ValueError('fallback window or slippage')
         return 'taker',top
     if (b,a,t)!=(signal['bid'],signal['ask'],start):raise ValueError('different crossing')
     return role,px
