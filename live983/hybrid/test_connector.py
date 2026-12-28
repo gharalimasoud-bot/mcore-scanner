@@ -254,3 +254,15 @@ def test_demo_cannot_move_rejection_cursor_after_crossing():
         with pytest.raises(ValueError,match='crossing expired'):
             candidate(db,dict(row,reason_at_watch=991),setup,'.01',1000)
     assert setup['native_entry_reason_at_ms']==999
+
+
+def test_live_uses_common_source_without_stale_fallback(tmp_path):
+    import live_data as data
+    path=tmp_path/'signals.json'
+    row=dict(status='WAITING_1M_RETEST',retest_confirmed_at_ms=900,native_confirmation_cursor_ms=1,
+             expires_at_ms=50000)
+    path.write_text(json.dumps(dict(stamp=1000,rows=[row,dict(row,retest_confirmed_at_ms=None)])))
+    with patch.object(data,'SHARED',path):
+        assert data.shared_signals(1001)==[row]
+        with pytest.raises(ValueError):data.shared_signals(16000)
+        with pytest.raises(ValueError):data.shared_signals(999)

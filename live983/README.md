@@ -38,8 +38,9 @@ metadata describes account-domain access only.
 * mcore-venue983 retrieves public exchange metadata, checks the clock,
   and subscribes to bookTicker for watched setups plus a BTC probe.
   mcore-live983 has no network access. It projects matching crossings
-  using closed market history and the same C2 rules. This observer shares
-  the Demo setup list and cannot reconstruct skipped independent signals.
+  using closed market history and the same C2 rules. The observer consumes
+  the common read-only Paper scanner export and rejects stale snapshots.
+  Demo and Live use independent books for crossings.
   Projections are for a flat portfolio. While connected, mcore-private983
   can check fresh projected trades against actual futures equity, margin,
   account-specific fees, instrument size and representable partial exits.

@@ -37,16 +37,28 @@ def links():
                 live_symbols=venue.get('watching',0),crossings=venue.get('observed_crossings',0))
 
 
+SHARED=Path('/run/mcore-input984/signals.json')
+
+
+def shared_signals(now):
+    packet=json.loads(SHARED.read_text())
+    if not 0<=now-packet['stamp']<15000:raise ValueError('STALE_SHARED_INPUT')
+    return [r for r in packet['rows'] if r['status']=='WAITING_1M_RETEST' and
+            r['retest_confirmed_at_ms'] is not None and r['native_confirmation_cursor_ms'] is not None
+            and r['expires_at_ms']>now]
+
+
 def publish_watch(db,matched):
     now=ms()
     fields=('symbol','direction','ob_low','ob_high','entry','expires_at_ms',
             'native_confirmation_cursor_ms','retest_confirmed_at_ms','native_entry_reason_at_ms')
-    rows=db.execute("""SELECT ob_id,"""+','.join(fields)+""" FROM ob_setups
-              WHERE status='WAITING_1M_RETEST' AND retest_confirmed_at_ms IS NOT NULL
-              AND native_confirmation_cursor_ms IS NOT NULL AND expires_at_ms>?
-              ORDER BY retest_confirmed_at_ms DESC""",(now,)).fetchall() if matched else []
-    publish('watch.json',dict(stamp=now,parity=matched,setups=[
-        dict(zip(fields,r[1:]),tag=cid(str(r[0]))) for r in rows]))
+    setups=[]
+    try:
+        if matched:
+            setups=[dict({k:r[k] for k in fields},tag=cid(str(r['ob_id']))) for r in shared_signals(now)]
+    except (OSError,ValueError,TypeError,KeyError):
+        matched=False
+    publish('watch.json',dict(stamp=now,parity=matched,setups=setups))
 
 
 def bind_market(source):
@@ -126,9 +138,7 @@ class Projections:
             try:
                 contract=self.cache['contracts'][row['symbol']]
                 tick=str(Instrument(contract).tick)
-                rows=db.execute("""SELECT * FROM ob_setups WHERE symbol=? AND status='WAITING_1M_RETEST'""",
-                                (row['symbol'],)).fetchall()
-                setup=next(dict(x) for x in rows if cid(str(x['ob_id']))==row['tag'])
+                setup=next(x for x in shared_signals(ms()) if cid(str(x['ob_id']))==row['tag'])
                 plan=candidate(db,row,setup,tick,ms())
                 plans.append(dict(plan,contract=contract,spec_stamp=self.cache['stamp']))
                 self.accepted+=1
