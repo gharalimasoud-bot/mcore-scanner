@@ -28,3 +28,33 @@ From the repository root run python3 demo984/build.py trial and then run python3
 Deploy shadow.py in /opt/mcore-sim984 next to app, install mcore-shadow984.service in /etc/systemd/system and enable it after the hybrid Demo has initialized. The sidecar reads both databases in query-only mode, writes its own samples and epoch in /var/lib/mcore-shadow984/study.db and atomically publishes summary.json. The Demo API serves /api/demo-shadow. The study has its own public feed and resource limits. Stop the sidecar independently to pause sampling. Gaps without usable evidence are unknown.
 
 A uses the old passive top for 15 seconds. B moves one tick from the executable side for 15 seconds. C extends B to 30 seconds. D allows four bounded improvements with at least 1.5 seconds between changes and a new queue delay, within 15 seconds. E assumes the immediate Paper quote. Each Paper trade starts one comparison. Passive models require depth and a later aggressive trade and opposite depth quote through the order. The original book comes from the same-timestamp Demo admission or a matching recent public book. Models share the Paper notional before lot rounding. The observation ends at first Paper exit, setup expiry or window change. This comparison uses public WS evidence, so A is an approximation of the old engine. Closed net uses recorded Paper exit prices and fractions with estimated taker exit fees and excludes funding. The study does not manage five independent portfolios. Main Demo exit comparisons use actual final timestamps and TP counts. Run shadow_checks.py alongside parity_checks.py with demo984 on PYTHONPATH.
+
+## Shared scanner deployment
+
+The production entry point is shared_demo:app. The standalone scanner in
+app.main remains available for isolated regression tests. Use build.py
+to generate release and run apply_shared.sh from demo984 after backing
+up the Demo database. The legacy initial installer and update script
+predate this integration. Do not use them to update a running installation.
+
+mcore-input984 runs without networking. It opens the Paper SQLite database
+using mode=ro and query_only, publishes pending setups and recent closed
+candles in /run/mcore-input984, and never reads the Paper position ledger.
+The Demo reader validates timestamps, merges pending opportunities, and
+preserves the independent retirement journal and active positions. Orders
+already pending in Demo may use their remaining 15-second decision window.
+The Watchlist and Signals endpoints report the common opportunity set.
+No missed entry is synthesized. The two portfolios can consume a signal
+at different times. Each portfolio uses its own live quotes and risk checks.
+
+The feed checks setups every second. Changed bars are republished in
+bounded windows of 64 fifteen-minute bars and 24 bars per higher interval.
+Check continuity separately after outages longer than those windows.
+The dashboard includes a stale-input warning. A missing heartbeat or late
+candle disables new entries and leaves the exit worker running. Market
+metadata refresh uses its own HTTP client. An exhausted verification pool
+is replaced without submitting old price requests again.
+
+Run check_shared.py only on a disposable copy of the Demo DB with the
+generated release on PYTHONPATH. verify_sync.py compares the deployed
+loopback endpoints by setup ID, scores, prices, timestamps and status.
