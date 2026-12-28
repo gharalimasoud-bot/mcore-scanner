@@ -42,8 +42,8 @@ def test_c2_volatility_discovery_and_fees(monkeypatch,sign):
 @pytest.mark.parametrize("sign",[1,-1])
 def test_c2_external_swing_veto_even_low_score(monkeypatch,sign):
     monkeypatch.setattr(c2,"projected_wave",lambda *a:None)
-    prices,_,reason=c2.fallback_targets([Level(100+sign*2,"swing","1h",1,12)],[],100,sign,2.5,4,5,30)
-    assert not prices and reason=="C2_PATH_BLOCKED_SWING_1H"
+    prices,_,reason=c2.fallback_targets([Level(100+sign*2,"swing","4h",1,15)],[],100,sign,2.5,4,5,30)
+    assert not prices and reason=="C2_PATH_BLOCKED_SWING_4H"
 
 def test_c2_risk_not_relaxed(monkeypatch):
     monkeypatch.setattr(c2,"projected_wave",lambda *a:None)
@@ -96,7 +96,7 @@ def test_real_projection_candles(sign):
 @pytest.mark.parametrize("kind,tf,strength,strong",[
     ("poc","1h",4,False),("value","1h",5,False),("swing","15m",6,False),
     ("equal","15m",6,False),("swing","1h",8,False),("swing","4h",8,False),
-    ("fvg","1h",7,False),("fvg","4h",9,False),("swing","1h",12,True),
+    ("fvg","1h",7,False),("fvg","4h",9,False),("swing","1h",12,False),
     ("swing","4h",15,True),("ob","1h",11,True),("ob","4h",13,True),
     ("equal","1h",10,True),("equal","4h",8,True),("period","1d",14,True),
     ("period","1w",15,True),("range_extreme","1d",0,True)])
@@ -160,11 +160,11 @@ def test_three_adaptive_prices(sign):
 @pytest.mark.parametrize("sign",[1,-1])
 @pytest.mark.parametrize("count",[1,2])
 def test_partial_diagnostics(sign,count):
-    level=Level(100+sign*(5+count*5+.25),"swing","1h",1,12)
+    level=Level(100+sign*(5+count*5+.25),"swing","4h",1,15)
     diag=[]
     prices,_,why=c2.fallback_targets([level],[],100,sign,1,2,5,10,diag)
     assert why is None and len(prices)==count
-    assert diag[0]["reason"]=="C2_PATH_BLOCKED_SWING_1H"
+    assert diag[0]["reason"]=="C2_PATH_BLOCKED_SWING_4H"
     assert [r["target"] for r in diag]==list(range(count+1,4))
     if count==1:
         assert diag[1]["reason"]=="TP2_UNAVAILABLE"
@@ -221,7 +221,7 @@ def test_later_structural_slot_threshold_and_barrier(monkeypatch):
     monkeypatch.setattr(c2,"projected_wave",lambda *a:None)
     candidates=[dict(price=110,scores=[74,70,90],distance_atr=2.)]
     diag=[]
-    p,t,_=c2.fallback_targets([Level(112,"swing","1h",1,12)],[],100,1,1,2,5,20,diag,
+    p,t,_=c2.fallback_targets([Level(112,"swing","4h",1,15)],[],100,1,1,2,5,20,diag,
                               candidates=candidates)
     assert p==[105,110] and t[1]["method"]=="STRUCTURAL"
     assert diag[0]["target"]==3 and diag[0]["barrier_price"]==112
@@ -275,3 +275,15 @@ def test_volatility_targets_on_grid_still_meet_floors(sign):
     assert len(prices) == 3
     assert all(round_exit_price(price, sign, "0.05") == price for price in prices)
     assert all(item["net_rr"] >= floor for item, floor in zip(details, c2.RR_MIN))
+
+
+@pytest.mark.parametrize("sign",[1,-1])
+def test_lower_swings_do_not_hide_next_veto(sign):
+    levels=[Level(100+sign*d,"swing",tf,1,strength)
+            for d,tf,strength in [(1,"15m",6),(2,"1h",12)]]
+    def plan(rows):
+        return c2.fallback_targets(rows,[],100,sign,1,2,5,10,dynamic={"filled":0})
+    assert plan(levels)[0] == plan([])[0] != []
+    for kind,tf,strength in [('swing','4h',15),('ob','1h',11),('ob','4h',13),('equal','1h',10)]:
+        assert plan(levels+[Level(100+sign*3,kind,tf,1,strength)])[2] == (
+            "C2_PATH_BLOCKED_"+kind.upper()+"_"+tf.upper())

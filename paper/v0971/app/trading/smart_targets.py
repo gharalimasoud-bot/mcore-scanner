@@ -222,7 +222,7 @@ def projected_wave(h1,sign,entry,atr):
     return c.price,wave
 
 def strong_barrier(level):
-    """Use the external swing strengths assigned in _extract."""
+    """Only external 4h swings veto entry. Keep all swings for target ranking."""
     if level.kind == "range_extreme":
         return True
     if level.kind == "period":
@@ -230,7 +230,7 @@ def strong_barrier(level):
     if level.tf not in ("1h", "4h"):
         return False
     return level.kind in ("ob", "equal") or (
-        level.kind == "swing" and level.strength >= (12 if level.tf == "1h" else 15)
+        level.kind == "swing" and level.tf == "4h" and level.strength >= 15
     )
 
 

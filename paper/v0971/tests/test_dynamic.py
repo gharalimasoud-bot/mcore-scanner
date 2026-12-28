@@ -148,13 +148,13 @@ def test_real_refresh_and_locked_prefix(sign,monkeypatch):
 
 
 def test_entry_veto_is_not_an_active_exit_veto(sign):
-    levels=[st.Level(100+sign,"swing","1h",1,12)]
+    levels=[st.Level(100+sign,"swing","4h",1,15)]
     args=(levels,[],100,sign,1,.4,1,20)
-    assert st.fallback_targets(*args,dynamic={"filled":0})[2]=="C2_PATH_BLOCKED_SWING_1H"
+    assert st.fallback_targets(*args,dynamic={"filled":0})[2]=="C2_PATH_BLOCKED_SWING_4H"
     policy=dict(filled=0,active_position=True)
     prices,_,_=st.fallback_targets(*args,dynamic=policy)
     assert len(prices)==3 and sign*(prices[0]-100)>=2
-    assert policy["barriers"]==[]
+    assert policy["barriers"]==[100+sign]
 
 
 def test_recover_only_audited_uncrossed_first(sign,monkeypatch):
