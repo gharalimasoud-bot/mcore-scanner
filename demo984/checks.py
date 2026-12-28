@@ -127,13 +127,13 @@ class Tests(unittest.TestCase):
     from unittest.mock import patch
     with patch.dict(demo.health,spec_ms=demo.now()):
         self.assertAlmostEqual(demo.size('ABC',100.1,1000,self.db,'a'),40.04)
- def test_taker_timeout_and_cap(self):
+ def test_first_quote_uncapped(self):
     self.prepare_hybrid()
     self.assertIsNone(demo.hybrid(self.db,self.setup,101,self.book))
     self.assertEqual(self.db.execute("select price from demo_orders").fetchone()[0],100.9)
-    self.assertIsNone(demo.hybrid(self.db,self.setup,None,(100,101,1749,1749)))
+    self.assertEqual(demo.hybrid(self.db,self.setup,None,(101,102,1001,1001)),102)
     self.assertIsNone(demo.hybrid(self.db,self.setup,None,(101,102,1800,1800)))
-    self.assertEqual(demo.hybrid(self.db,self.setup,None,(100,101.1,1850,1850)),101.1)
+
  def test_short_inside(self):
     self.prepare_hybrid()
     self.setup.update(direction='SHORT',entry=101)
@@ -146,9 +146,23 @@ class Tests(unittest.TestCase):
     self.prepare_hybrid()
     demo.hybrid(self.db,self.setup,101,self.book)
     demo.books['ABC']=dict(t=1400,b=[[100,2]],a=[[100.9,1]])
-    self.assertIsNone(demo.hybrid(self.db,self.setup,None,(100,100.9,1500,1500)))
-    self.assertEqual(demo.hybrid(self.db,self.setup,None,(100,100.9,1800,1800)),100.9)
+    self.assertEqual(demo.hybrid(self.db,self.setup,None,(100,100.9,1500,1500)),100.9)
+
     self.assertEqual(demo.entry_rate(self.db,'a'),demo.TAKER)
+ def test_short_fallback(self):
+    self.prepare_hybrid()
+    self.setup.update(direction='SHORT',entry=101)
+    demo.hybrid(self.db,self.setup,100,self.book)
+    self.assertIsNone(demo.hybrid(self.db,self.setup,None,(101,102,1100,1100)))
+    self.assertEqual(demo.hybrid(self.db,self.setup,None,(99,100,1150,1150)),99)
+ def test_grace(self):
+    from common_feed import FIELDS,signals,WAIT
+    self.db.execute('create table ob_setups ('+','.join(FIELDS)+',entry_activated_at_ms)')
+    self.db.execute("insert into ob_setups(ob_id,status,entry_activated_at_ms,expires_at_ms,retest_confirmed_at_ms,native_confirmation_cursor_ms) values ('a','ACTIVE',1000,30000,500,500)")
+    self.assertEqual(signals(self.db,15999)[0]['status'],WAIT)
+    self.assertFalse(signals(self.db,16000))
+    self.db.execute("update ob_setups set status='INVALIDATED'")
+    self.assertFalse(signals(self.db,1200))
  def test_target(self):
     tr=Trade('test','ABC','LONG',100,20,5)
     tr.stop=tr.initial_stop=95

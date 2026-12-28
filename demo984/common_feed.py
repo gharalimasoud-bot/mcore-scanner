@@ -37,7 +37,15 @@ def signals(db,t):
     rows=db.execute('SELECT '+','.join(FIELDS)+""" FROM ob_setups
         WHERE created_at_ms>? AND status IN ('WAITING_1M_RETEST','WAITING_5M_CONFIRMATION')
         ORDER BY score+coalesce(direction_score,0) DESC,created_at_ms DESC""",(t-43200000,)).fetchall()
-    return [dict(zip(FIELDS,r)) for r in rows]
+    result=[dict(zip(FIELDS,r)) for r in rows]
+    # Keep only the setup, never copy a trade or treat Paper activation as a fill.
+    recent=db.execute('SELECT '+','.join(FIELDS)+""",entry_activated_at_ms FROM ob_setups
+        WHERE status='ACTIVE' AND entry_activated_at_ms>? AND entry_activated_at_ms<=?
+        AND expires_at_ms>? AND retest_confirmed_at_ms IS NOT NULL
+        AND native_confirmation_cursor_ms IS NOT NULL""",(t-15000,t,t))
+    for row in recent:
+        result.append(dict(zip(FIELDS,row),status=WAIT,grace_until=row[-1]+15000))
+    return result
 
 
 def export_bars(db,tf,t,depth):

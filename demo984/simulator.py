@@ -186,13 +186,13 @@ def hybrid(db,setup,quote,book):
         if route!='cancelled':
             fill=pending(db,setup,None,book)
             if fill is not None:return fill
-        if t-start<750:return None
-    if (not 0<bid<ask or t-start>15000 or t>=setup['expires_at_ms'] or
+        # First subsequent quote: prefer a proven maker fill, otherwise IOC.
+    if (not 0<bid<ask or not 0<=t-start<=15000 or t>=setup['expires_at_ms'] or
         t//900000!=start//900000 or setup.get('native_confirmation_cursor_ms')!=t//900000*900000-900000):
         return None
     price=ask if long else bid
     sign=1 if long else -1
-    if sign*(price-setup['entry'])<=0 or sign*(Decimal(str(price))-Decimal(str(a if long else b)))>tick:
+    if sign*(price-setup['entry'])<=0:
         return None
     if not db.execute("UPDATE demo_orders SET state='candidate' WHERE ob_id=? AND ts=? AND state='pending'",(key,start)).rowcount:
         return None

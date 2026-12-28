@@ -46,7 +46,7 @@ def ingest(root=ROOT,force=False):
     packet=json.loads(path.read_text())
     t=now()
     if not 0<=t-packet['stamp']<15000 or set(packet['versions'])!=set(DUR):raise ValueError('stale input')
-    rows=packet['rows']
+    rows=[r for r in packet['rows'] if 'grace_until' not in r or t<min(r['grace_until'],r['expires_at_ms'])]
     bar=state['bar']
     latest=dict(state.get('latest',{}))
     changed=False
@@ -69,6 +69,10 @@ def ingest(root=ROOT,force=False):
         changed=True
     with get_db() as db:
         db.execute('BEGIN IMMEDIATE')
+        # A local position or retired setup must never reappear as a grace signal.
+        if any('grace_until' in r for r in rows):
+            used={r[0] for r in db.execute("SELECT ob_id FROM v093_trades UNION SELECT ob_id FROM native_retired_ob")}
+            rows=[r for r in rows if 'grace_until' not in r or r['ob_id'] not in used]
         mismatch=merge(db,rows,t,packet.get("invalid",()))
     state.update(stamp=packet['stamp'],versions=packet['versions'],rows=rows,bar=bar,latest=latest,unexpected=mismatch)
     last_file=ident
