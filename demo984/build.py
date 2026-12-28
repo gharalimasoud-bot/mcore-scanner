@@ -162,3 +162,23 @@ edit('exchange/toobit.py',('min_interval = 1.0 / 40.0','min_interval = 1.0 / 5.0
             rows=cached_bars(symbol,interval,start_time,end_time)
             if rows is not None:return rows[:limit]
         return await self.get("/quote/v1/klines", params)'''))
+
+for name in ('shared_demo.py','common_feed.py'):
+    shutil.copyfile(src/name,out/name)
+edit('web/index.html',('</header>', '''</header><div id="shared984" role="status">Checking shared scanner…</div>
+<script>
+async function shared984(){
+ const node=document.getElementById("shared984");
+ try{
+  const res=await fetch("/demo/api/shared-input",{cache:"no-store",signal:AbortSignal.timeout(6000)});
+  const d=await res.json();
+  if(!res.ok||!d.healthy||Math.abs(Date.parse(res.headers.get("date"))-d.stamp)>15000)throw Error();
+  node.style.cssText="padding:6px 16px;color:#99eed5";
+  node.textContent="Shared Paper scanner · Latest 15m candle opened "+new Date(d.bar).toLocaleString();
+ }catch{
+  node.style.cssText="padding:6px 16px;background:#643622;color:#fff";
+  node.textContent="Shared scanner unavailable or out of sync · Check entries";
+ }
+}
+shared984();setInterval(shared984,10000);
+</script>'''))

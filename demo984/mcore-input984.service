@@ -1,0 +1,22 @@
+[Unit]
+Description=M-CORE shared signal and candle snapshot
+After=mcore-v0980-native.service
+
+[Service]
+DynamicUser=yes
+RuntimeDirectory=mcore-input984
+RuntimeDirectoryMode=0755
+ExecStart=/usr/bin/python3 -IB /opt/mcore-sim984/common_feed.py
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateNetwork=yes
+PrivateTmp=yes
+PrivateDevices=yes
+MemoryMax=160M
+CPUQuota=12%
+Nice=15
+Restart=on-failure
+RestartSec=10
+[Install]
+WantedBy=multi-user.target
