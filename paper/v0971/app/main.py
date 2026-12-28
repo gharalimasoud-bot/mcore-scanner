@@ -404,8 +404,7 @@ def _overview_trade_summary(trade):
 
 def _half_r_exit(trade):
     """Classify the protective stop itself, never a small ordinary loss."""
-    if (trade.get("status") != "STOPPED OUT" or trade.get("target_index")
-            or float(trade.get("realized_pnl") or 0) >= 0):
+    if (trade.get("status") != "STOPPED OUT" or trade.get("target_index")):
         return False
     updates = trade.get("stop_updates") or []
     events = trade.get("events") or []
@@ -430,7 +429,7 @@ def _native_closed_results(closed, protected, active=()):
     # A TP1 fill resolves the win once, independently of slot release.
     wins = losses = 0
     for t in [*closed, *active]:
-        if t["trade_id"] in protected:
+        if t["trade_id"] in protected or _profit_lock_exit(t):
             continue
         if t.get("target_index", 0) or any(
                 e.get("event_type") == "TP1" for e in t.get("events") or []):

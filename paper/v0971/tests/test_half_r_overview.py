@@ -1,12 +1,13 @@
 from app.main import _half_r_exit
 
 
-def test_protected_losses_only():
+def test_protected_stop_any_pnl():
     stop = dict(event_type="STOP_LOSS")
     row = dict(status="STOPPED OUT", target_index=0, realized_pnl=-.12,
                events=[stop], stop_updates=[dict(reason="native_half_r_fee_adjusted_entry")])
-    assert _half_r_exit(row)
-    for change in (dict(status="ACTIVE"), dict(realized_pnl=0), dict(target_index=1),
+    for pnl in (-.12,0,.2):
+        assert _half_r_exit(row | dict(realized_pnl=pnl))
+    for change in (dict(status="ACTIVE"), dict(target_index=1),
                    dict(events=[dict(event_type="TP1"),stop]), dict(stop_updates=[]),
                    dict(events=[dict(event_type="HARD_LOSS_25_PERCENT_MARGIN")]),
                    dict(stop_updates=[dict(reason="native_structural_initial_stop")])):
@@ -33,6 +34,9 @@ def test_profit_lock_only_counts_pre_tp1_stop_fills():
     stop = dict(event_type="STOP_LOSS", details=dict(reason=LOCK_REASON))
     row = dict(status="STOPPED OUT", target_index=0, realized_pnl=2.15,
                events=[stop], stop_updates=[dict(reason=LOCK_REASON)])
+    from app.main import _native_closed_results
+    for pnl in (-1,0,2):
+        assert _native_closed_results([dict(row,trade_id="PRL",realized_pnl=pnl)],{}) == (0,0,0)
     assert _profit_lock_exit(row) and not _half_r_exit(row)
     assert _profit_lock_exit(row | dict(realized_pnl=-.03))
     assert _profit_lock_exit(row | dict(events=[dict(event_type="STOP_LOSS",
