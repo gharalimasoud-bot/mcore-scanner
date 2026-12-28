@@ -459,4 +459,18 @@ class Tests(unittest.TestCase):
         return {'data':[dict(time=120000,open='100')]}
     for _ in range(2):asyncio.run(demo.funding(get,'ABC',1,130000))
     self.assertEqual(self.db.execute("select sum(cash) from demo_funding").fetchone()[0],-2.)
+ def test_demo_lock_not_win_or_loss(self):
+    from shared_demo import demo_results, demo_half_r_exit
+    for pnl in (-.5,0,.1):
+        self.assertTrue(demo_half_r_exit(dict(status='STOPPED OUT',realized_pnl=pnl,
+            stop_updates=[dict(reason='native_half_r_live_ob')],events=[dict(event_type='STOP_LOSS')])))
+    lock=dict(trade_id='lock',status='STOPPED OUT',target_index=0,realized_pnl=1.79,
+              events=[dict(event_type='STOP_LOSS',details=dict(reason=ex.LOCK_REASON))])
+    for pnl in (1.79,-.25,0):
+        self.assertEqual(demo_results([dict(lock,realized_pnl=pnl)],{}),(0,0,0))
+    loss=dict(lock,trade_id='loss',events=[],realized_pnl=-2)
+    half=dict(loss,trade_id='half')
+    tp=dict(lock,trade_id='tp',events=lock['events']+[dict(event_type='TP1')])
+    active=dict(tp,trade_id='active',status='ACTIVE',target_index=1)
+    self.assertEqual(demo_results([lock,loss,half,tp],{'half':-2},[active]),(2,1,3))
 if __name__=='__main__':unittest.main()

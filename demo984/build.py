@@ -182,3 +182,10 @@ async function shared984(){
 }
 shared984();setInterval(shared984,10000);
 </script>'''))
+
+# Only the Demo overview excludes both pre-TP1 protection categories.
+edit('web/index.html',
+     ('Net PNL included in TPNL and results counted in Win Rate.',
+      'Net PNL included in TPNL. Excluded from Win Rate.'),
+     ('Pre-TP1 losses at the 0.5R','Pre-TP1 exits at the 0.5R'),
+     ('excl. 0.5R exits', 'excl. 0.5R and 1.25R exits'))

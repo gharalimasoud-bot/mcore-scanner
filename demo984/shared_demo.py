@@ -196,6 +196,29 @@ def info():
     return dict(healthy=healthy(),bar=state['bar'],stamp=state['stamp'],difference=state['unexpected'],counts=counts())
 
 
+_base_results = main._native_closed_results
+
+
+def demo_results(closed, protected, active=()):
+    # Keep both protection buckets separate from performance, including gap losses.
+    excluded = set(protected)
+    excluded.update(t['trade_id'] for t in closed if main._profit_lock_exit(t))
+    return _base_results(closed, excluded, active)
+
+
+def demo_half_r_exit(trade):
+    if trade.get('status') != 'STOPPED OUT' or trade.get('target_index'):
+        return False
+    updates = trade.get('stop_updates') or []
+    events = trade.get('events') or []
+    return bool(updates and updates[-1].get('reason') in
+                ('native_half_r_fee_adjusted_entry', 'native_half_r_live_ob')
+                and any(e.get('event_type') == 'STOP_LOSS' for e in events)
+                and not any(e.get('event_type') == 'TP1' for e in events))
+
+
+main._half_r_exit = demo_half_r_exit
+main._native_closed_results = demo_results
 main.DataEngine=SharedEngine
 main.list_v093_setups=shared_list
 app.router.routes[0:0]=router.routes
