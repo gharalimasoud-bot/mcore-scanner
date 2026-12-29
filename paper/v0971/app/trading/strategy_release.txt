@@ -1,1 +1,1 @@
-v0.982 · Before TP1: 0.5R live OB, 1.25R locks net +0.5R · Live stop after TP1 · Swing entry veto: external 1H/4H · Projected first · Structural 75/70/80
+v0.982 · TP1 capped at 20% net margin · Keep closer targets
