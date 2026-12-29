@@ -282,6 +282,40 @@ main{padding:12px 18px;max-width:1700px}
 <div class="heading"><h1>Account Overview</h1><button id="refresh">Refresh</button></div>
 <div id="btcSmaStrip" aria-label="BTC SMA50 trend by timeframe"></div>
 <div id="overviewCards" class="cards"></div>
+<section id="forwardTP" class="card" style="padding:14px;margin:10px 0" hidden>
+<strong>TP1 · Forward Shadow</strong>
+<div class="muted small" data-info></div>
+<div style="overflow:auto"><table style="width:100%;margin:8px 0">
+<thead><tr><th>Matched exits</th><th>Net USDT</th><th>Win rate</th><th>TP1 hits</th></tr></thead>
+<tbody><tr><td>Current · 20% cap</td><td></td><td></td><td></td></tr>
+<tr><td>Shadow · uncapped</td><td></td><td></td><td></td></tr></tbody></table></div>
+<div data-delta></div>
+<div class="muted small">New shared entries only · Both sides closed · Fees included, funding excluded · Pre-TP1 protected exits excluded from win rate. Historical comparison is fixed.</div>
+</section>
+<script>
+(()=>{
+ const box=document.getElementById('forwardTP'),mode=location.pathname.startsWith('/demo')?'demo':'paper';
+ async function refreshShadow(){
+  if(document.hidden||!document.getElementById('overview').classList.contains('active'))return;
+  try{
+   const response=await fetch('/tp-shadow-'+mode+'.json',{cache:'no-store',signal:AbortSignal.timeout(8000)});
+   if(!response.ok)throw Error();
+   const d=await response.json(), live=Date.now()-Math.min(d.feed,d.updated)<30000;
+   box.hidden=false;
+   box.querySelector('[data-info]').textContent=[mode.toUpperCase(),live?'Tracking':'STALE',new Date(d.since).toISOString().slice(0,16).replace('T',' ')+' UTC',d.total+' entries',d.changed+' capped',d.settled+' paired', (d.total-d.settled-d.excluded)+' pending',d.excluded+' excluded'].join(' · ');
+   d.stats.forEach((v,i)=>{
+    const cells=box.querySelectorAll('tbody tr')[i].cells;
+    cells[1].textContent=d.settled?v.net.toFixed(4):'—';
+    cells[2].textContent=v.wr==null?'—':v.wr+'%';
+    cells[3].textContent=d.settled?v.hits:'—';
+   });
+   box.querySelector('[data-delta]').textContent=d.settled?'Cap minus uncapped · '+(d.stats[0].net-d.stats[1].net).toFixed(4)+' USDT':'Waiting for the first closed pair';
+  }catch(e){box.hidden=false;box.querySelector('[data-info]').textContent='Shadow unavailable · displayed values may be stale';}
+ }
+ refreshShadow();setInterval(refreshShadow,15000);
+ document.addEventListener('visibilitychange',refreshShadow);
+})();
+</script>
 <section id="tp1Net20" class="card" style="padding:12px;margin:10px 0" hidden></section>
 <div class="card equity-card">
 <div class="equity-heading"><div><div class="label">Whole Account Equity Curve</div><div class="muted small">Total equity change from initial balance · snapshots from installation onward</div></div><div id="equityCurrent" class="equity-current">—</div></div>

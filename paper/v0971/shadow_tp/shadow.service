@@ -1,0 +1,22 @@
+[Unit]
+After=network-online.target
+StartLimitIntervalSec=0
+[Service]
+User=@USER@
+WorkingDirectory=@APP@
+Environment=PYTHONPATH=@APP@ MCORE_NATIVE_HOURLY=1 MCORE_NATIVE_ADMISSION=1 MCORE_TARGET_ENGINE=C2 OPENBLAS_NUM_THREADS=1
+ExecStart=/opt/mcore-v0980/.venv/bin/python -B /opt/mcore-tp-shadow/worker.py @MODE@
+StateDirectory=mcore-tp-@MODE@
+StateDirectoryMode=0755
+UMask=0077
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true
+Nice=15
+CPUQuota=15%
+MemoryMax=230M
+Restart=always
+RestartSec=8
+[Install]
+WantedBy=multi-user.target
