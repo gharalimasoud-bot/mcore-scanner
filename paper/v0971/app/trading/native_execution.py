@@ -189,20 +189,8 @@ def _tighten(trade,stop,stamp,reason):
 
 
 def confirmed_stop_close(db, trade, opened_at, as_of):
-    """First closed 15m breach after the current stop became effective."""
-    if trade.stop is None or trade.target_index or live_ob_stop(trade):
-        return None
-    effective=max(opened_at, max((u.get("timestamp", opened_at) for u in trade.stop_updates), default=opened_at))
-    comparator="<" if trade.direction=="LONG" else ">"
-    stop = round_exit_price(trade.stop, sign_of(trade.direction), getattr(trade, "price_tick", None))
-    row=db.execute(f"""SELECT timestamp,close FROM candles
-        WHERE symbol=? AND interval='15m' AND timestamp>=?
-        AND timestamp<=? AND close {comparator} ?
-        ORDER BY timestamp LIMIT 1""",
-        (trade.symbol,effective//M15*M15,as_of//M15*M15-M15,stop)).fetchone()
-    if row is None:
-        return None
-    return {"confirmed_at_ms":row["timestamp"]+M15,"candle_close":row["close"],"stop":stop}
+    """Compatibility hook. Protective exits never use candle confirmation."""
+    return None
 
 
 HALF_R_REASON = "native_half_r_live_ob"
@@ -236,19 +224,18 @@ def execute_quote(trade, book, now, confirmed_stop=None, observations=None):
         observations.append((trade.trade_id,stamp,net))
     hard=net<=-HARD_LOSS*trade.margin_usd
     post_tp = trade.target_index > 0
-    armed = post_tp or live_ob_stop(trade)
     effective = trade.stop_updates[-1]["timestamp"] if trade.stop_updates else 0
-    touched = armed and stamp > effective and sign*(price-trade.stop) <= 0
-    if hard or touched or (not armed and confirmed_stop is not None and confirmed_stop["confirmed_at_ms"]<=stamp):
+    touched = stamp > effective and sign*(price-trade.stop) <= 0
+    if hard or touched:
         detail = {}
         if touched and not hard and post_tp:
             detail = {"reason":"native_post_tp_live_stop","stop":trade.stop,
                       "last_target":trade.target_index}
-        elif touched and not hard:
+        elif touched and not hard and live_ob_stop(trade):
             reason = trade.stop_updates[-1]["reason"]
             detail = {"reason":reason, "ob_edge" if reason == HALF_R_REASON else "profit_stop":trade.stop}
         elif not hard:
-            detail = {"confirmation_15m":confirmed_stop}
+            detail = {"reason":"native_initial_live_stop","stop":trade.stop}
         pnl=trade._close_fraction(1,price)
         trade.status="STOPPED OUT"
         return [{"type":"HARD_LOSS_25_PERCENT_MARGIN" if hard else "STOP_LOSS",

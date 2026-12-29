@@ -1,1 +1,1 @@
-v0.982 · TP1 capped at 20% net margin · Keep closer targets
+v0.982 · All stops on live bid/ask including initial SL
