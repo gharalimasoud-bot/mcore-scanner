@@ -10,8 +10,8 @@ from app.trading.paper_risk import FEE_RATE
 DAY=86400000
 TF={"15m":900000,"1h":3600000,"4h":14400000,"1d":DAY,"1w":7*DAY}
 FLOORS=(75,70,80)
-DYNAMIC_FLOORS=(55,50,60)
-TARGET_POLICY="projected-first-55-50-60-v1"
+DYNAMIC_FLOORS=FLOORS
+TARGET_POLICY="projected-first-75-70-80-h1-h4-v2"
 RR_MIN=(1.,1.5,2.)
 MAX_D=(2.,3.,4.)  # C1 only
 MIN_D=(1.,2.,3.)  # C2, all methods
@@ -222,7 +222,7 @@ def projected_wave(h1,sign,entry,atr):
     return c.price,wave
 
 def strong_barrier(level):
-    """Only external 4h swings veto entry. Keep all swings for target ranking."""
+    """Only external 1h and 4h swings veto entry. Keep all swings for target ranking."""
     if level.kind == "range_extreme":
         return True
     if level.kind == "period":
@@ -230,7 +230,7 @@ def strong_barrier(level):
     if level.tf not in ("1h", "4h"):
         return False
     return level.kind in ("ob", "equal") or (
-        level.kind == "swing" and level.tf == "4h" and level.strength >= 15
+        level.kind == "swing" and level.strength >= (12 if level.tf == "1h" else 15)
     )
 
 

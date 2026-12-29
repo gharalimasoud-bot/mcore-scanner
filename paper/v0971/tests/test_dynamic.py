@@ -231,19 +231,19 @@ def test_daily_ob_closed_opposite_and_exit_only(sign):
 
 def test_projected_first_and_dynamic_floors(sign, monkeypatch):
     candidates = [dict(price=100+sign*v, scores=[score]*3, distance_atr=v)
-                  for v,score in [(2,55),(3,50),(4,59),(5,60)]]
+                  for v,score in [(2,75),(3,70),(4,79),(5,80)]]
     def run():
         return st.fallback_targets([],[],100,sign,1,.4,1,20,
                                    candidates=candidates,dynamic={"filled":0})[1]
     monkeypatch.setattr(st,"projected_wave",lambda *a:(100,2.5))
     assert run()[0]["method"]=="PROJECTED"
     monkeypatch.setattr(st,"projected_wave",lambda *a:None)
-    assert [x["score"] for x in run()]==[60,None,None]
+    assert [x["score"] for x in run()]==[80,None,None]
     for x in candidates:
         x["scores"]=[0,0,0]
-    for x,band,score in zip(candidates,[0,1,2,2],[55,50,59,60]):
+    for x,band,score in zip(candidates,[0,1,2,2],[75,70,79,80]):
         x["scores"][band]=score
-    assert [x["score"] for x in run()]==[55,50,60]
+    assert [x["score"] for x in run()]==[75,70,80]
 
 
 def test_half_r_before_tp1(sign):
