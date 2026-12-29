@@ -87,7 +87,7 @@ def test_no_retro_fill_or_stop_delay(sign):
     for confirmation in (None,{"confirmed_at_ms":90}):
         t=trade(sign)
         t.dynamic.update(new_from=0,effective=110)
-        p=100 if confirmation else 100-sign*10
+        p=t.stop if confirmation else 100-sign*10
         ev=ex.execute_quote(t,(p,p,100,100),100,confirmation)
         assert ev[0]["type"]==("STOP_LOSS" if confirmation else "HARD_LOSS_25_PERCENT_MARGIN")
 
