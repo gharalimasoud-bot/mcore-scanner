@@ -796,9 +796,9 @@ async function loadOverview(){
  if(compare20 && panel20){
   const before=compare20.before, after=compare20.after;
   const delta=after.net-before.net, change=after.rate-before.rate;
-  const row=(name,v)=>`<tr><td>${name}</td><td>${usd(v.net)}</td><td>${Number(v.rate).toFixed(2)}%</td><td>${n(v.tp)}</td></tr>`;
+  const row=(name,v)=>`<tr><td>${name}</td><td>${usd(v.net)}</td><td>${v.eligible ? Number(v.rate).toFixed(2)+"%" : "—"}</td><td>${n(v.tp)}</td></tr>`;
   panel20.innerHTML=`<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap"><strong>TP1 · 20% net margin cap</strong>
-    <strong class="${moneyClass(delta)}">${delta>0?"+":""}${usd(delta)} · ${change>0?"+":""}${change.toFixed(2)} pp</strong></div>
+    <strong class="${moneyClass(delta)}">${delta>0?"+":""}${usd(delta)}${before.eligible && after.eligible ? " · "+(change>0?"+":"")+change.toFixed(2)+" pp" : ""}</strong></div>
     <div class="muted small" style="margin:6px 0">Historical replay · ${n(compare20.count)} closed · ${n(compare20.changed)} targets shortened · ${n(compare20.estimated)} exits estimated</div>
     <table style="width:100%;min-width:0;font-size:12px"><thead><tr><th>Plan</th><th>Net PNL</th><th>Win rate</th><th>TP1 hits</th></tr></thead>
     <tbody>${row("Previous",before)}${row("20% cap",after)}</tbody></table>
