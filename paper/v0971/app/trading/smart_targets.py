@@ -11,7 +11,7 @@ DAY=86400000
 TF={"15m":900000,"1h":3600000,"4h":14400000,"1d":DAY,"1w":7*DAY}
 FLOORS=(75,70,80)
 DYNAMIC_FLOORS=FLOORS
-TARGET_POLICY="projected-first-75-70-80-h1-h4-v2"
+TARGET_POLICY="projected-first-75-70-80-h1-h4-net20-v3"
 RR_MIN=(1.,1.5,2.)
 MAX_D=(2.,3.,4.)  # C1 only
 MIN_D=(1.,2.,3.)  # C2, all methods
@@ -404,6 +404,16 @@ def fallback_targets(levels,h1,entry,sign,quantity,risk,atr,gap,diagnostics=None
                              net_rr=rr,coefficient=d,score=None))
     return [x["price"] for x in selected],selected,None
 
+def margin_tp1(entry, sign, original, tick=None):
+    """20% net return on initial margin, fixed 5x, same fee model as net RR."""
+    from app.trading.native_execution import LEVERAGE
+    raw = entry * (sign + FEE_RATE + .20 / LEVERAGE) / (sign - FEE_RATE)
+    threshold = round_exit_price(raw, -sign, tick)
+    if sign * (original - threshold) > 0 and sign * (threshold - entry) > 0:
+        return threshold
+    return original
+
+
 def choose_adaptive_targets(m15,h1,h4,daily,profile,entry,sign,quantity,risk,gap,now,
                             diagnostics=None,*,locked=(),executable=None,quote_floor=None,dynamic=None,price_tick=None):
     atr=st.atr(h1)
@@ -423,6 +433,23 @@ def choose_adaptive_targets(m15,h1,h4,daily,profile,entry,sign,quantity,risk,gap
                     key=lambda p:sign*p)
         if sign*(extreme-entry)>0:
             levels=levels+[Level(extreme,"range_extreme","1d",now,0,obstacle=5)]
-    return fallback_targets(levels,h1,entry,sign,quantity,risk,atr,gap,diagnostics,
+    result = fallback_targets(levels,h1,entry,sign,quantity,risk,atr,gap,diagnostics,
                             daily_ob=daily_exit_ob(daily,sign,now) if dynamic is not None else None,
                             candidates=candidates,locked=locked,executable=executable,quote_floor=quote_floor,context_error=error,dynamic=dynamic,price_tick=price_tick)
+    prices, details, _ = result
+    # Admit using the original chain first: a cap cannot override an entry veto.
+    if not prices or dynamic is None or locked or dynamic.get('filled') or dynamic.get('active_position'):
+        return result
+    first = margin_tp1(entry, sign, prices[0], price_tick)
+    if first == prices[0]:
+        return result
+    capped = dict(details[0], price=first, original_tp1=prices[0], margin_cap=.20,
+                  distance_atr=sign*(first-entry)/atr,
+                  net_rr=quantity*(sign*(first-entry)-FEE_RATE*(entry+first))/risk)
+    dynamic.update(original_tp1=prices[0], margin_cap=.20)
+    if diagnostics is not None:
+        diagnostics[:] = [x for x in diagnostics if x.get('target') == 1]
+    return fallback_targets(levels,h1,entry,sign,quantity,risk,atr,gap,diagnostics,
+                            daily_ob=daily_exit_ob(daily,sign,now), candidates=candidates,
+                            locked=[capped],executable=executable,quote_floor=quote_floor,
+                            context_error=error,dynamic=dynamic,price_tick=price_tick)

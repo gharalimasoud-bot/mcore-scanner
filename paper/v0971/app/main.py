@@ -500,6 +500,9 @@ def v093_overview():
             if not stable_base(symbol):
                 approved = status == "WAITING_1M_RETEST" and confirmed is not None
                 setup_counts["approved" if approved else "waiting"][direction] += 1
+        comparison = db.execute(
+            "SELECT value FROM trading_meta WHERE key='tp1_net20_comparison_v1'"
+        ).fetchone()
         initial_row = db.execute(
             "SELECT value FROM trading_meta WHERE key='initial_equity'"
         ).fetchone()
@@ -512,6 +515,7 @@ def v093_overview():
     return {
         "strategy_revision": STRATEGY_REVISION,
         "strategy_improvement_at_ms": int(activated),
+        "tp1_net20_comparison": json.loads(comparison[0]) if comparison else None,
         "setup_score_minimums": {
             "raw_ob": SIGNAL_MIN_OB_SCORE,
             "direction": SIGNAL_MIN_DIRECTION_SCORE,
