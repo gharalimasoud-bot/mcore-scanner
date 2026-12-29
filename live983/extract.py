@@ -8,7 +8,7 @@ import sys
 ex=sys.modules[__name__]''']
 for name,keys in [('exchange/toobit',['STABLE_BASES','stable_base','is_crypto_usdt_contract','round_exit_price']),
                   ('trading/native_setups',['M15']),
-                  ('trading/native_execution',['sign_of','_tighten','confirmed_stop_close','live_ob_stop','HALF_R_REASON','HARD_LOSS']),
+                  ('trading/native_execution',['sign_of','_tighten','confirmed_stop_close','live_ob_stop','HALF_R_REASON','LOCK_REASON','HARD_LOSS']),
                   ('trading/dynamic',['partial','tighten'])]:
     source=Path('../paper/v0971/app/'+name+'.py').read_text()
     for node in ast.parse(source).body:

@@ -140,11 +140,11 @@ class Safety(unittest.TestCase):
         return self.r.evaluate(self.db,D(p),D(p)+1,stamp,D(1),D('-.01'),[D(104)])
     def test_candle(self):
         self.db.execute("insert into candles values('x','15m',0,97)")
-        self.assertIsNone(self.quote(97,899999))
+        self.assertEqual(self.quote(97,899999),'stop_hit')
         self.assertEqual(self.quote(97,900000),'stop_hit')
     def test_equal(self):
         self.db.execute("insert into candles values('x','15m',0,98)")
-        self.assertIsNone(self.quote(97,900000))
+        self.assertEqual(self.quote(98,2),'stop_hit')
     def test_ob(self):
         self.assertEqual(self.quote(102,10)['stop'],99.5)
         self.assertIsNone(self.quote('99.5',10))
@@ -156,6 +156,7 @@ class Safety(unittest.TestCase):
         self.assertEqual(self.r.target_filled(1,tp,[],10)['stop'],100.12)
         self.assertIsNone(self.r.target_filled(2,tp,[],12))
         self.assertEqual(self.r.target_filled(3,tp,[102],13)['stop'],102)
+        self.assertEqual(self.quote(102,14),'trail')
     def test_stream(self):
         s=StreamState()
         s.reconnect()

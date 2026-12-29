@@ -43,9 +43,9 @@ class Risk:
         price=bid if self.sign==1 else ask
         net=realized+units*((price-self.entry)*self.sign-price*self.rate)
         if net<=-D(str(parity.HARD_LOSS))*self.margin:return 'hard'
-        if parity.live_ob_stop(t):
-            if stamp>t.stop_updates[-1]['timestamp'] and self.sign*(price-D(str(t.stop)))<=0:return 'stop_hit'
-        elif parity.confirmed_stop_close(db,t,self.stamp,stamp):return 'trail' if t.target_index>=3 else 'stop_hit'
+        effective=t.stop_updates[-1]['timestamp'] if t.stop_updates else self.stamp
+        if stamp>effective and self.sign*(price-D(str(t.stop)))<=0:
+            return 'trail' if t.target_index>=3 else 'stop_hit'
         if not t.target_index and net>=self.risk/2 and self.edge is not None and self.sign*(price-self.edge)>0:
             if not targets or self.sign*(price-targets[0])<0:
                 return parity._tighten(t,float(self.edge),stamp,parity.HALF_R_REASON)

@@ -72,26 +72,16 @@ def _tighten(trade,stop,stamp,reason):
     return {"type":"STOP_UPDATED",**update}
 
 def confirmed_stop_close(db, trade, opened_at, as_of):
-    """First closed 15m breach after the current stop became effective."""
-    if trade.stop is None or live_ob_stop(trade):
-        return None
-    effective=max(opened_at, max((u.get("timestamp", opened_at) for u in trade.stop_updates), default=opened_at))
-    comparator="<" if trade.direction=="LONG" else ">"
-    stop = round_exit_price(trade.stop, sign_of(trade.direction), getattr(trade, "price_tick", None))
-    row=db.execute(f"""SELECT timestamp,close FROM candles
-        WHERE symbol=? AND interval='15m' AND timestamp>=?
-        AND timestamp<=? AND close {comparator} ?
-        ORDER BY timestamp LIMIT 1""",
-        (trade.symbol,effective//M15*M15,as_of//M15*M15-M15,stop)).fetchone()
-    if row is None:
-        return None
-    return {"confirmed_at_ms":row["timestamp"]+M15,"candle_close":row["close"],"stop":stop}
+    """Compatibility hook. Protective exits never use candle confirmation."""
+    return None
 
 HALF_R_REASON = "native_half_r_live_ob"
 
+LOCK_REASON = "native_pre_tp1_125r_lock_050r"
+
 def live_ob_stop(trade):
     return (not trade.target_index and bool(trade.stop_updates)
-            and trade.stop_updates[-1].get("reason") == HALF_R_REASON)
+            and trade.stop_updates[-1].get("reason") in (HALF_R_REASON, LOCK_REASON))
 
 def partial(prices, index, sign, barriers):
     if index+1 < len(prices) and any(

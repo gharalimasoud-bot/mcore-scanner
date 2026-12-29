@@ -142,7 +142,7 @@ def test_stop_rules(long):
     t.price_tick='0.01'
     t.targets=[100+s*8]
     t.realized_pnl=-.08
-    assert not evaluate(db,t,1,(t.stop,t.stop,1000,1000),1000)
+    assert evaluate(db,t,1,(t.stop,t.stop,1000,1000),1000)[0]['reason']=='native_initial_live_stop'
     for move,reason in [(2,native.HALF_R_REASON),(5,native.LOCK_REASON)]:
         p=100+s*move
         e=evaluate(db,t,1,(p,p,1001,1001),1001)[0]
@@ -300,7 +300,7 @@ def test_stop_cancel_before_market():
     assert ses.blocked
 
 
-def test_confirmed_15m_initial():
+def test_live_initial_before_and_at_close():
     db=sqlite3.connect(':memory:')
     db.row_factory=sqlite3.Row
     db.execute('create table candles(symbol,interval,timestamp,close)')
@@ -309,5 +309,5 @@ def test_confirmed_15m_initial():
     t.stop=t.initial_stop=97
     for stamp in (800000,900000):
         events=evaluate(db,t,1,(96,96.1,stamp,stamp),stamp)
-        if stamp<900000:assert events==[]
-        else:assert events[0]['type']=='STOP_LOSS' and events[0]['confirmation_15m']['confirmed_at_ms']==stamp
+        assert events[0]['type']=='STOP_LOSS' and events[0]['timestamp']==stamp
+        assert events[0]['price']==96 and 'confirmation_15m' not in events[0]

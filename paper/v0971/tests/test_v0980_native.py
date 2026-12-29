@@ -509,31 +509,25 @@ def test_native_pending_setup_serialization(fresh):
     assert "remaining_margin_usd" not in rows[0]
 
 
-@pytest.mark.parametrize("side,stop,wick,close,breach",[
-    ("LONG",99,98,99.5,98.8),
-    ("SHORT",101,102,100.5,101.2),
-])
-def test_native_stop_waits_for_closed_15m(fresh,side,stop,wick,close,breach):
+@pytest.mark.parametrize("side,sign", [("LONG",1),("SHORT",-1)])
+@pytest.mark.parametrize("gap",[0,0.5])
+def test_native_initial_live_stop(fresh,side,sign,gap):
     from app.trading.native_execution import confirmed_stop_close
     t=Trade("confirm",SYMBOL,side,100,50,LEVERAGE)
-    t.initial_stop=t.stop=stop
-    t.targets=[110] if side=="LONG" else [90]
-    t.realized_pnl=-100*t.initial_quantity*FEE_RATE
-    t.stop_updates=[{"timestamp":END+1,"stop":stop}]
-    book=lambda price,ts:(price,price+.01,ts,ts) if side=="LONG" else (price-.01,price,ts,ts)
-    assert execute_quote(t,book(wick,END+2),END+2)==[]
-    add("15m",END,close=close,high=max(102,close),low=min(98,close),op=100)
-    with database.get_db() as db:
-        assert confirmed_stop_close(db,t,END+1,END+M) is None
-    add("15m",END+M,close=breach,high=103,low=97,op=100)
-    with database.get_db() as db:
-        assert confirmed_stop_close(db,t,END+1,END+2*M-1) is None
-        confirmed=confirmed_stop_close(db,t,END+1,END+2*M)
-    assert confirmed["confirmed_at_ms"]==END+2*M
-    events=execute_quote(t,book(breach,END+2*M+1),END+2*M+1,confirmed)
-    assert events[0]["type"]=="STOP_LOSS"
-    assert t.status=="STOPPED OUT"
-    assert events[0]["confirmation_15m"]["candle_close"]==breach
+    t.initial_stop=t.stop=100-sign
+    t.targets=[100+sign*10]
+    t.stop_updates=[{"timestamp":END+1,"stop":t.stop}]
+    def book(p,ts):
+        return (p,p+.01,ts,ts) if sign==1 else (p-.01,p,ts,ts)
+    assert confirmed_stop_close(None,t,END,END+M) is None
+    assert not execute_quote(t,book(t.stop,END+1),END+1)
+    assert not execute_quote(t,book(t.stop,END+2),END+M)
+    assert not execute_quote(t,book(100,END+3),END+3,{"confirmed_at_ms":END})
+    price=t.stop-sign*gap
+    event=execute_quote(t,book(price,END+4),END+4)[0]
+    assert event["reason"]=="native_initial_live_stop" and event["price"]==price
+    assert event["timestamp"]==END+4 and t.remaining_quantity==0
+    assert not execute_quote(t,book(price,END+5),END+5)
 
 def test_native_stale_other_quote_does_not_block(fresh,monkeypatch):
     from app.trading import native_execution as e
@@ -1315,7 +1309,7 @@ def test_native_exit_grid_applies_to_book_trigger_and_stop(fresh, direction, tar
         assert confirmed_stop_close(db,trade,END,END+M) is None
     add("15m", END+M, close=candle_close)
     with database.get_db() as db:
-        assert confirmed_stop_close(db,trade,END,END+2*M)["stop"] == rounded_stop
+        assert confirmed_stop_close(db,trade,END,END+2*M) is None
     events = execute_quote(trade,(bid,ask,END+1,END+1),END+1)
     assert events[0]["type"] == "TP1"
     assert events[0]["price"] == (bid if direction == "LONG" else ask)
