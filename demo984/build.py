@@ -130,7 +130,7 @@ async function demoStats984(){
 }
 demoStats984();setInterval(demoStats984,10000);
 </script>''').replace('v0.982 · OB HYBRID','v0.984 DEMO · OB HYBRID')
-page.write_text(s.replace('</header>','</header>'+(src/"shadow.html").read_text()))
+page.write_text(s)
 for file in [page,app/'web/chart.js',app/'web/chart.html']:
     text=file.read_text()
     for path in ['/api/','/chart','/live983-status.json']:
