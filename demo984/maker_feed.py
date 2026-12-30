@@ -7,6 +7,10 @@ from app.exchange.toobit_ws import ToobitMarketWebSocket
 
 depths = {}
 prints = {}
+# Longer evidence ring for the off-loop TP worker only. Entry and quote
+# handlers keep their original small immutable buffers.
+from collections import deque
+exit_tape = {}
 status = dict(stream_symbols=0, stream_frames=0, stream_reconnects=0)
 clock = lambda: time.time_ns() // 1000000
 
@@ -23,6 +27,13 @@ def watch():
             prime_depth(db,cutoff)
         from app.demo import stage_exits
         active = stage_exits(db,cutoff)
+        from app import maker_proof, demo
+        import sqlite3
+        try:
+            active.extend(maker_proof.review(db,cutoff,demo.MAKER,demo.TAKER))
+        except sqlite3.OperationalError as exc:
+            if 'locked' not in str(exc):raise
+            db.rollback()
         ready = [r[0] for r in db.execute("""SELECT symbol FROM ob_setups
             WHERE status='WAITING_1M_RETEST' AND retest_confirmed_at_ms IS NOT NULL
             AND native_confirmation_cursor_ms IS NOT NULL AND expires_at_ms>?
@@ -53,7 +64,10 @@ def ingest(msg):
             rows = prints.get(symbol, ())
             if any(r['v']==x['v'] for r in rows):
                 continue
-            prints[symbol] = rows[-255:] + (dict(t=t,p=x['p'],q=x['q'],v=x['v'],ibm=x['m']),)
+            item=dict(t=t,received=clock(),p=x['p'],q=x['q'],v=x['v'],ibm=x['m'])
+            prints[symbol] = rows[-255:] + (item,)
+            if symbol not in exit_tape:exit_tape[symbol]=deque(maxlen=4096)
+            exit_tape[symbol].append(item)
     status['stream_frames'] += 1
 
 
@@ -79,6 +93,7 @@ async def stream():
                                 if event=='cancel':
                                     depths.pop(symbol,None)
                                     prints.pop(symbol,None)
+                                    exit_tape.pop(symbol,None)
                         subscribed = wanted
                         status['stream_symbols'] = len(wanted)
                         refresh = clock()+1000
@@ -105,4 +120,10 @@ async def stream():
         finally:
             status['stream_symbols'] = 0
             depths.clear()
+            from app import maker_proof
+            maker_proof.history={}
+            maker_proof.prior_tp={}
+            from app import demo
+            demo.exit_queue={}
             prints.clear()
+            exit_tape.clear()
