@@ -311,3 +311,25 @@ def test_live_initial_before_and_at_close():
         events=evaluate(db,t,1,(96,96.1,stamp,stamp),stamp)
         assert events[0]['type']=='STOP_LOSS' and events[0]['timestamp']==stamp
         assert events[0]['price']==96 and 'confirmation_15m' not in events[0]
+
+def test_actual_tp_fee_split_and_reason():
+    db=sqlite3.connect(':memory:')
+    session=Session(db,MockAccount())
+    session.recover({},[],stream_ok=True)
+    session.stage_targets('x',SPEC,SYM,'LONG',80,[11],0,[],80,80)
+    j=session.journal
+    key='x-tp1'
+    left=number(j.order(key)[1]['quantity'])-10
+    f=dict(clientOrderId=cid(key),symbol=SYM,id=1,qty='10',price='11',side='SELL',positionSide='LONG',
+           commissionAsset='USDT',isMaker=True,commission='.01',makerRebate='.002',realizedPnl='1')
+    j.fill(key,f,SPEC.mult)
+    j.ack(key,cid(key),'CANCELED',10)
+    tp_remainder(j,key,70)
+    k=key+'-remainder'
+    g=dict(f,id=2,clientOrderId=cid(k),qty=str(left),isMaker=False,commission='.07',makerRebate='0')
+    j.fill(k,g,SPEC.mult)
+    assert not j.fill(k,g,SPEC.mult)
+    result=Journal(db).exit_cost(key)
+    assert result['maker_fee']==D('.008') and result['taker_fee']==D('.07')
+    assert result['taker_qty']==SPEC.mult*left
+    assert set(result['reasons'])=={'exchange_maker','partial_remainder'}

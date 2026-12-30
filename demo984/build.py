@@ -15,6 +15,7 @@ def edit(name,*pairs):
         s=s.replace(before,after)
     f.write_text(s)
 shutil.copy(src/'maker_feed.py',app/'maker_feed.py')
+shutil.copy(src/'maker_proof.py',app/'maker_proof.py')
 shutil.copy(src/'simulator.py',app/'demo.py')
 (app/'trading/demo_sizing.py').write_text((src.parent/'live983/sizing.py').read_text().split('    def exits(')[0].replace('from parity import partial',''))
 edit('core/database.py',('DB_PATH = DATA_DIR / ("mcore-v0980-native.db" if NATIVE else "mcore-v0971.db")','DB_PATH = DATA_DIR / "simulation.db"'))

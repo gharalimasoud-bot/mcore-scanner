@@ -140,10 +140,22 @@ class Journal:
         CREATE TABLE IF NOT EXISTS trades(
           symbol TEXT,id TEXT,client TEXT,contracts TEXT,units TEXT,price TEXT,
           maker INTEGER,fee TEXT,pnl TEXT, PRIMARY KEY(symbol,id));
+        CREATE TABLE IF NOT EXISTS exit_links(
+          client TEXT PRIMARY KEY,parent TEXT NOT NULL,reason TEXT NOT NULL);
+        CREATE VIEW IF NOT EXISTS exit_fills AS
+          SELECT coalesce(l.parent,t.client) AS target,t.client,t.symbol,t.id,t.contracts,
+                 t.units,t.price,t.maker,t.fee,t.pnl,
+                 CASE WHEN t.maker THEN 'exchange_maker'
+                      WHEN l.reason IS NOT NULL THEN l.reason
+                      WHEN json_extract(r.request,'$.timeInForce')='POST_ONLY' THEN 'exchange_taker_on_post_only'
+                      WHEN json_extract(r.request,'$.type')='MARKET' THEN 'protective_market'
+                      ELSE 'exchange_taker' END AS reason
+          FROM trades t JOIN routes r ON t.client=r.id LEFT JOIN exit_links l ON l.client=t.client
+          WHERE (json_extract(r.request,'$.positionSide')='LONG')=(json_extract(r.request,'$.side')='SELL');
         UPDATE routes SET state='UNKNOWN' WHERE state IN ('PLANNED','CANCELLING','WORKING','PARTIAL');
         """)
 
-    def plan(self,key,data,path=ORDER):
+    def plan(self,key,data,path=ORDER,*,remainder_of=None):
         if path not in (ORDER,ALGO):raise ValueError('path')
         ident=cid(key)
         market(data['symbol'])
@@ -156,6 +168,14 @@ class Journal:
         row=dict(data,newClientOrderId=ident)
         with self.db:
             self.db.execute("INSERT INTO routes VALUES(?,?,?,'PLANNED','0')",(ident,path,json.dumps(row)))
+            if remainder_of is not None:
+                _,parent,state,executed=self.order(remainder_of)
+                if (opening or parent.get('timeInForce')!='POST_ONLY' or
+                    any(parent[k]!=row[k] for k in ('symbol','side','positionSide')) or
+                    self.replacement(remainder_of)!=number(row['quantity'])):
+                    raise ValueError('unverified TP remainder')
+                reason='partial_remainder' if executed else 'unfilled_'+state.lower()
+                self.db.execute('INSERT INTO exit_links VALUES(?,?,?)',(ident,cid(remainder_of),reason))
         return 'POST',path,row
 
     def order(self,key):
@@ -211,6 +231,17 @@ class Journal:
             raise ValueError('cancel or fill unresolved')
         return number(r['quantity'])-executed
 
+    def exit_cost(self,key):
+        """One resting TP plus any confirmed fallback. Never infer a fill from quotes."""
+        rows=self.db.execute('SELECT units,maker,fee,reason FROM exit_fills WHERE target=?',(cid(key),))
+        out=dict(maker_qty=D(0),taker_qty=D(0),maker_fee=D(0),taker_fee=D(0),reasons=[])
+        for units,maker,fee,reason in rows:
+            role='maker' if maker else 'taker'
+            out[role+'_qty']+=number(units)
+            out[role+'_fee']+=number(fee)
+            out['reasons'].append(reason)
+        return out
+
     def totals(self):
         maker=taker=net=D(0)
         for role,fee,pnl in self.db.execute('SELECT maker,fee,pnl FROM trades'):
@@ -254,7 +285,7 @@ def tp_remainder(journal,key,available):
     _,r,_,_=journal.order(key)
     if r['side']!=('SELL' if r['positionSide']=='LONG' else 'BUY'):raise ValueError('not an exit')
     if not left:return None
-    return journal.plan(key+'-remainder',dict(close_spec(r['symbol'],r['positionSide'],left,available),type='MARKET'))
+    return journal.plan(key+'-remainder',dict(close_spec(r['symbol'],r['positionSide'],left,available),type='MARKET'),remainder_of=key)
 
 
 def reconcile_position(symbol,side,position,orders,coverage):

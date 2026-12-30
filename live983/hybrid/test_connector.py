@@ -266,3 +266,28 @@ def test_live_uses_common_source_without_stale_fallback(tmp_path):
         assert data.shared_signals(1001)==[row]
         with pytest.raises(ValueError):data.shared_signals(16000)
         with pytest.raises(ValueError):data.shared_signals(999)
+
+def test_tp_delayed_receipt_never_converts_unconfirmed_volume():
+    from test_hybrid import SPEC,SYM as symbol,cid
+    from router import close_spec,tp_remainder
+    from execution import Exchange,Unresolved
+    import sqlite3
+    from unittest.mock import Mock
+    reader=Mock()
+    db=sqlite3.connect(':memory:')
+    ex=Exchange(db,reader)
+    key='late-tp'
+    ex.j.plan(key,dict(close_spec(symbol,'LONG',12,24),type='LIMIT',price='11',timeInForce='POST_ONLY'))
+    ex.track(key,SPEC.mult,1000)
+    row=dict(clientOrderId=cid(key),orderId='124',symbol=symbol,side='SELL',positionSide='LONG',
+             origQty='12',executedQty='5',status='CANCELED')
+    reader.order.return_value=row
+    reader.fills.return_value=[]
+    with pytest.raises(Unresolved):ex.sync_order(key)
+    with pytest.raises(ValueError):tp_remainder(ex.j,key,24)
+    reader.fills.return_value=[dict(row,id='7',qty=5,price='11',isMaker=True,
+                              commissionAsset='USDT',commission='.002',realizedPnl='1')]
+    for _ in range(2):ex.sync_order(key)
+    assert ex.j.exit_cost(key)['maker_fee']==a.number('.002')
+    assert tp_remainder(ex.j,key,24)[2]['quantity']=='7'
+    assert db.execute('select count(*) from sent').fetchone()[0]==0

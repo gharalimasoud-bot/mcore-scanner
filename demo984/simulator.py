@@ -4,7 +4,7 @@ from decimal import Decimal
 from app.trading.demo_sizing import Instrument
 from app.core.database import get_db
 import httpx
-from app import maker_feed as feed
+from app import maker_feed as feed, maker_proof
 
 # Published VIP 0 futures schedule, not the user's account rate.
 MAKER=0.0002
@@ -549,7 +549,8 @@ def stage_exits(db,cutoff):
     global exit_queue
     orders={}
     active=[]
-    for key,i,sym,side,target,posted in db.execute('SELECT * FROM demo_exit_orders ORDER BY idx'):
+    rows=db.execute('SELECT * FROM demo_exit_orders ORDER BY idx').fetchall()
+    for key,i,sym,side,target,posted in rows:
         active.append(sym)
         old=exit_queue.get((key,i))
         if old and old[:2]==(target,posted):
@@ -567,6 +568,7 @@ def stage_exits(db,cutoff):
         ahead=sum((Decimal(str(q))*spec.mult for p,q in levels if Decimal(str(p))==Decimal(str(target))),Decimal(0)) if visible else None
         quiet=frame[1]=='verified-passive'
         orders[key,i]=(target,posted,depth['_received'] if quiet else int(depth['t']),None if quiet else ahead,frame[1])
+    maker_proof.advance(rows,orders,specs,cutoff,db)
     exit_queue=orders
     return active
 
@@ -575,28 +577,18 @@ def close_exit(trade,sign,stamp,price,fraction,idx=None):
     # Protective triggers become eligible only now. No earlier passive
     # execution is possible at the stop without exiting prematurely.
     qty=trade.remaining_quantity*fraction
-    maker=0.
-    slip=None
-    order=exit_queue.get((trade.trade_id,idx)) if idx is not None else None
-    spec=specs.get(trade.symbol)
-    if order and order[0]==price and order[2]<stamp and spec:
-        through=same=Decimal(0)
-        floor=max(order[2],getattr(trade,'exit_watermark',0))
-        for x in feed.prints.get(trade.symbol,()):
-            if not floor<x['t']<=stamp or stamp-x['t']>5000 or x['ibm'] is not (sign<0):continue
-            delta=sign*(Decimal(str(x['p']))-Decimal(str(price)))
-            volume=Decimal(str(x['q']))*spec.mult
-            if not volume.is_finite() or not delta.is_finite() or volume<=0:continue
-            if delta>0:through+=volume
-            elif delta==0:same+=volume
-        if order[3] is not None:through+=max(Decimal(0),same-order[3])
-        maker=min(qty,float(through//spec.step*spec.step))
-        if maker:trade.exit_watermark=stamp
-    taker=qty-maker
     if idx is None:
-        price,slip=sweep(trade.symbol,sign,taker,price,stamp)
+        price,slip=sweep(trade.symbol,sign,qty,price,stamp)
+        pnl=trade._close_fraction(fraction,price,TAKER)
+        return pnl,price,dict(liquidity='taker',maker_qty=0.,taker_qty=qty,maker_fee=0.,
+            taker_fee=price*qty*TAKER,demo_slip=slip,queue_source=None,queued_ms=None)
+    order=exit_queue.get((trade.trade_id,idx))
+    spec=specs.get(trade.symbol)
+    maker,audit=maker_proof.estimate(trade,idx,order,sign,price,stamp,qty,spec)
+    trade.exit_watermark=trade.current_tp_stamp=stamp
+    taker=qty-maker
     rate=(maker*MAKER+taker*TAKER)/qty
     pnl=trade._close_fraction(fraction,price,rate)
-    return pnl,price,dict(liquidity='mixed' if maker and taker else 'maker' if maker else 'taker',
+    return pnl,price,dict(**audit,liquidity='mixed' if maker and taker else 'maker' if maker else 'taker',
         maker_qty=maker,taker_qty=taker,maker_fee=price*maker*MAKER,taker_fee=price*taker*TAKER,
-        demo_slip=slip,queue_source=order[4] if order and len(order)>4 else None,queued_ms=order[2] if order else None)
+        demo_slip=None,queue_source=order[4] if order and len(order)>4 else None,queued_ms=order[2] if order else None)
