@@ -5,13 +5,6 @@ echo "$backup"
 site=/etc/nginx/sites-enabled/m-edge
 cp -L "$site" "$backup/nginx"
 for mode in paper demo; do
- app=/opt/mcore-v0980-native
- if [ "$mode" = demo ]; then app=/opt/mcore-sim984; fi
- file=$app/app/web/index.html
- cp -p "$file" "$backup/$mode.html"
- cp -p "$file" "$file.new"
- python3 panel.py "$file.new"
- mv "$file.new" "$file"
  cat > /etc/nginx/snippets/tp-shadow-$mode.conf <<END
 location = /tp-shadow-$mode.json {
     auth_basic off;
