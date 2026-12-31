@@ -244,7 +244,7 @@ def test_native_slot_reallocation_only_gates_new_entries(monkeypatch):
         if direction == "SHORT":
             scores = {"long_score": 60, "short_score": 70}
         monkeypatch.setattr(service, "get_evaluation_for_source", lambda *_: scores)
-        setup = {"score": 70, "direction_score": 70, "symbol": "NEW", "direction": direction}
+        setup = {"score": 70, "direction_score": 70, "symbol": "NEW", "direction": direction, "retest_confirmed_at_ms": END-180000}
         return execution._activate(ActiveTrades(), setup, 100, (99, 100, END), END, 0.05)
 
     assert try_entry("LONG") == "DIRECTION_CAPACITY_FULL"
