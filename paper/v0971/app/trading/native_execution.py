@@ -388,6 +388,10 @@ def directional_exit(setup, previous, current):
 def _activate(db,setup,price,book,now,risk_fraction,live=False,connected=lambda: True,observations=None,price_tick=None):
     """Native admission and insertion into the existing v093 tables."""
     stamp=book[2]
+    from app.trading.entry_depth import check
+    veto = check(db, setup, stamp)
+    if veto:
+        return _entry_reject(db, setup, veto, stamp)
     qualified,initial_reason=ledger.signal_score_gate(setup["score"],setup["direction_score"])
     if not qualified:
         return _entry_reject(db,setup,initial_reason or "INITIAL_SCORE_GATE",stamp)

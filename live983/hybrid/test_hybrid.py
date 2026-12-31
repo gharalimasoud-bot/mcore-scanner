@@ -212,6 +212,7 @@ def test_crossing_to_plan(monkeypatch):
     ses.recover({},[],stream_ok=True)
     db=sqlite3.connect(':memory:')
     db.executescript('CREATE TABLE native_retired_ob(ob_id);CREATE TABLE v093_trades(ob_id);CREATE TABLE candles(symbol,interval,timestamp,open,close);')
+    db.execute("INSERT INTO candles VALUES(?, '15m', -900000, 9.2, 9.5)", (S['symbol'],))
     setup=dict(S,status=native.PENDING,ob_id='ob',ob_low=9,ob_high=9.9,score=90,direction_score=75,retest_confirmed_at_ms=900)
     monkeypatch.setattr(native.ledger,'signal_score_gate',lambda *a:(True,None))
     monkeypatch.setattr(native.ledger,'get_evaluation_for_source',lambda *a:dict(long_score=70,short_score=30))
