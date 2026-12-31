@@ -157,9 +157,12 @@ class Tests(unittest.TestCase):
     self.assertEqual(demo.hybrid(self.db,self.setup,None,(99,100,1150,1150)),99)
  def test_grace(self):
     from common_feed import FIELDS,signals,WAIT
+    self.db.execute('create table if not exists v093_setup_events(id,ob_id,event_type,timestamp_ms,details_json)')
     self.db.execute('create table ob_setups ('+','.join(FIELDS)+',entry_activated_at_ms)')
     self.db.execute("insert into ob_setups(ob_id,status,entry_activated_at_ms,expires_at_ms,retest_confirmed_at_ms,native_confirmation_cursor_ms) values ('a','ACTIVE',1000,30000,500,500)")
     self.assertEqual(signals(self.db,15999)[0]['status'],WAIT)
+    self.db.execute('''INSERT INTO v093_setup_events VALUES(1,'a','ENTRY_REJECTED',650,'{"reason":"OB_SHALLOW_15_FAST_3M","original_dir":63}')''')
+    self.assertEqual(signals(self.db,15999)[0]['shallow_source'][0],650)
     self.assertFalse(signals(self.db,16000))
     self.db.execute("update ob_setups set status='INVALIDATED'")
     self.assertFalse(signals(self.db,1200))

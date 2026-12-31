@@ -45,6 +45,15 @@ def signals(db,t):
         AND native_confirmation_cursor_ms IS NOT NULL""",(t-15000,t,t))
     for row in recent:
         result.append(dict(zip(FIELDS,row),status=WAIT,grace_until=row[-1]+15000))
+    # Carry the original rejection even if the local crossing was missed.
+    for setup in result:
+        if not (setup.get('native_entry_reason_at_ms') or 'grace_until' in setup):
+            continue
+        row=db.execute("""SELECT timestamp_ms,details_json FROM v093_setup_events
+            WHERE ob_id=? AND event_type='ENTRY_REJECTED'
+            AND json_extract(details_json,'$.reason')='OB_SHALLOW_15_FAST_3M'
+            ORDER BY timestamp_ms,id LIMIT 1""",(setup['ob_id'],)).fetchone()
+        if row:setup['shallow_source']=list(row)
     return result
 
 
