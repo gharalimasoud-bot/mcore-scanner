@@ -1,0 +1,21 @@
+[Unit]
+Description=M-CORE read-only matched entry shadow
+After=local-fs.target
+[Service]
+User=mcore-sim984
+StateDirectory=mcore-shadow-entry
+StateDirectoryMode=0700
+ExecStart=/usr/bin/python3 -B /opt/mcore-shadow-entry/worker.py
+UMask=0077
+ProtectSystem=strict
+ProtectHome=true
+PrivateNetwork=true
+PrivateTmp=true
+NoNewPrivileges=true
+Nice=15
+CPUQuota=5%
+MemoryMax=96M
+Restart=on-failure
+RestartSec=15
+[Install]
+WantedBy=multi-user.target
