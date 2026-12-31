@@ -388,9 +388,9 @@ def directional_exit(setup, previous, current):
 def _activate(db,setup,price,book,now,risk_fraction,live=False,connected=lambda: True,observations=None,price_tick=None):
     """Native admission and insertion into the existing v093 tables."""
     stamp=book[2]
-    from app.trading.entry_depth import check
+    from app.trading.entry_depth import check, retry
     veto = check(db, setup, stamp)
-    if veto:
+    if veto and veto != "OB_SHALLOW_15_FAST_3M":
         return _entry_reject(db, setup, veto, stamp)
     qualified,initial_reason=ledger.signal_score_gate(setup["score"],setup["direction_score"])
     if not qualified:
@@ -398,6 +398,12 @@ def _activate(db,setup,price,book,now,risk_fraction,live=False,connected=lambda:
     latest=stamp//HOUR*HOUR-HOUR
     evaluation=ledger.get_evaluation_for_source(setup["symbol"],latest)
     direction=setup["direction"]
+    if veto:
+        saved = (evaluation or {}).get(direction.lower()+"_score")
+        return _entry_reject(db,setup,veto,stamp,{"original_dir":saved})
+    blocked, evaluation, retry_info = retry(db,setup,stamp,evaluation)
+    if blocked:
+        return _entry_reject(db,setup,blocked,stamp)
     if not direction_still_dominant(evaluation,direction):
         return _entry_reject(db,setup,"DIRECTION_NOT_DOMINANT" if evaluation else "EVALUATION_MISSING",stamp,{"long":(evaluation or {}).get("long_score"),"short":(evaluation or {}).get("short_score")})
     # The setup floor applies to the original score. Check the latest closed hour separately.
@@ -482,7 +488,7 @@ def _activate(db,setup,price,book,now,risk_fraction,live=False,connected=lambda:
         (stamp,margin,trade.trade_id,stop,stamp,json.dumps(targets),setup["ob_id"]))
     ledger._record_setup_event(setup["ob_id"],"TRADE_ACTIVATED",stamp,
         {"trade_id":trade.trade_id,"entry":price,"margin_usd":margin,"initial_risk":risk,
-         "targets":targets,"stop":stop,"entry_direction_score":entry_dir,"setup_direction_score":setup["direction_score"],
+         "targets":targets,"stop":stop,"entry_direction_score":entry_dir,"ob_retry":retry_info,"setup_direction_score":setup["direction_score"],
          "execution_quote":"ASK" if sign==1 else "BID",
          "lab_revision":ledger.STRATEGY_REVISION+("@C2-dynamic-DIR60-80" if target_engine=="C2" else "@24c231e"),
          "dynamic":(target_context or {}).get("dynamic"),
