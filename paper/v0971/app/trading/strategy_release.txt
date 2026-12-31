@@ -1,1 +1,1 @@
-v0.982 · OB depth <15% and exit <3m veto
+v0.982 · OB retry 50–75% · original DIR

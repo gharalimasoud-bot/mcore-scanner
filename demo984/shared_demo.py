@@ -34,6 +34,17 @@ def merge(db,rows,t,invalid=()):
         db.execute("""UPDATE ob_setups SET status=?,native_entry_reason='SHARED_SIGNAL_ENDED'
                 WHERE ob_id=? AND status=? AND trade_id IS NULL""",("INVALIDATED" if key in invalid else "EXPIRED",key,WAIT))
     db.executemany(UPSERT,[r for r in rows if r['ob_id'] not in protected])
+    for item in rows:
+        if 'shallow_source' not in item or item['ob_id'] in protected:
+            continue
+        stamp,raw=item['shallow_source']
+        db.execute("""INSERT INTO v093_setup_events(ob_id,event_type,timestamp_ms,details_json)
+            SELECT ?,'ENTRY_REJECTED',?,? WHERE NOT EXISTS(
+            SELECT 1 FROM v093_setup_events WHERE ob_id=? AND event_type='ENTRY_REJECTED'
+            AND json_extract(details_json,'$.reason')='OB_SHALLOW_15_FAST_3M')""",
+            (item['ob_id'],stamp,raw,item['ob_id']))
+        db.execute("""UPDATE ob_setups SET native_entry_reason_at_ms=? WHERE ob_id=?
+            AND native_entry_reason_at_ms IS NULL AND trade_id IS NULL""",(stamp,item['ob_id']))
     visible={r[0] for r in db.execute('SELECT ob_id FROM ob_setups WHERE status=?',(WAIT,))}
     return len((wanted-protected)-visible)+len(visible-wanted-pending)
 
