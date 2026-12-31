@@ -247,6 +247,21 @@ main{padding:12px 18px;max-width:1700px}
 .chart-symbol:hover,.chart-symbol:focus-visible{color:#8ab7fa;text-decoration:underline}
 .watch-table table{min-width:510px}
 #chartHost{display:block}
+
+/* Symbol lookup */
+.finderTools,.finderOpen,.finderHead,.finderRow{display:flex;align-items:center;gap:8px}
+.finderOpen{color:#a8d2ff}
+#symbolFinder{width:min(680px,94vw);max-width:94vw;max-height:84dvh;box-sizing:border-box;padding:18px;background:#111c2c;color:#e1edff;border:1px solid #344963;border-radius:15px;box-shadow:0 22px 72px #0008}
+#symbolFinder::backdrop{background:#030915ba}
+.finderHead,.finderRow{justify-content:space-between}
+.finderHead{margin-bottom:12px}
+#finderInput{flex:1;min-width:0;padding:10px 12px;font-size:16px;border:1px solid #486482;background:#091321;color:inherit;border-radius:8px}
+#finderInput:focus{outline:2px solid #75adf8}
+#finderResults{max-height:52dvh;overflow:auto;overscroll-behavior:contain;margin-top:12px;overflow-wrap:anywhere}
+#finderResults h3{color:#9ecbff;background:#16263c;font-size:13px;padding:8px;margin:0;position:sticky;top:0}
+.finderRow{font-size:13px;line-height:1.65;border-bottom:1px solid #28384c;padding:10px 5px}
+.finderRow button{flex:none}
+@media(max-width:520px){#symbolFinder{padding:12px}.finderRow{align-items:flex-start}.finderTools button{white-space:nowrap}}
 </style>
 </head>
 <body>
@@ -1268,5 +1283,116 @@ function resumeDashboard(){
 document.addEventListener("visibilitychange",()=>document.visibilityState==="visible"?resumeDashboard():pauseDashboard());
 window.addEventListener("pagehide",pauseDashboard);
 window.addEventListener("pageshow",event=>{if(event.persisted)resumeDashboard();});
+// Search across this dashboard only. Keep history off the normal refresh path.
+(()=>{
+ const box=document.createElement('dialog');
+ box.id='symbolFinder';
+ box.setAttribute('aria-labelledby','finderTitle');
+ box.innerHTML=`<div class="finderHead"><strong id="finderTitle">Search by symbol</strong><button type="button" id="finderClose" aria-label="Close search">Close</button></div>
+ <div class="finderHead"><input id="finderInput" type="search" aria-label="Symbol" autocomplete="off" spellcheck="false" placeholder="Symbol, e.g. UB or BTCUSDT"><button id="finderRefresh" type="button">Refresh</button></div>
+ <div class="muted small" role="status" id="finderStatus"></div><div id="finderResults"></div>`;
+ document.querySelector('main').append(box);
+ const input=$('finderInput'), results=$('finderResults'), status=$('finderStatus');
+ const account=location.pathname.startsWith('/demo/')?'Demo':'Paper';
+ const clean=value=>String(value||'').toUpperCase().replace(/[^A-Z0-9]/g,'');
+ const base=value=>clean(value).replace(/(?:SWAP)?USDT$/,'');
+ const cache=new Map();
+ let timer, version=0, items=[], pending=false, missing=[];
+ function render(){
+  const raw=clean(input.value), q=base(raw)||raw;
+  if(!q){
+   results.replaceChildren();
+   status.textContent=account+' · Search Watchlist, Signals, Active and both histories.';
+   return;
+  }
+  const matches=items.filter(x=>x.code.includes(q)||clean(x.row.symbol)===raw);
+  status.textContent=[account, matches.length+' results',pending?'Searching…':'',
+    missing.length?'Unavailable — '+missing.join(', '):''].filter(Boolean).join(' · ');
+  if(!matches.length){
+   results.textContent=pending?'':missing.length?'Refresh to retry unavailable sections.':'No matching symbols.';
+   return;
+  }
+  const groups=new Map();
+  for(const item of matches){
+   if(!groups.has(item.label))groups.set(item.label,[]);
+   groups.get(item.label).push(item);
+  }
+  results.innerHTML=[...groups].map(([label,list])=>{
+   list.sort((a,b)=>Number(b.code===q)-Number(a.code===q)||b.time-a.time);
+   return '<h3>'+label+' · '+list.length+'</h3>'+list.map(({row:r,kind,code,time})=>{
+    const trade=kind==='trade',id=trade?r.trade_id:r.ob_id;
+    const info=[r.direction,r.status?.replaceAll('_',' '),time?new Date(time).toLocaleString():null].filter(Boolean);
+    const levels=['Entry '+n(trade?r.entry_price:r.entry)];
+    if(r.ob_low!=null)levels.push('OB '+n(r.ob_low)+' – '+n(r.ob_high));
+    if(r.stop_loss!=null)levels.push('SL '+n(r.stop_loss));
+    if(trade)levels.push('TP hits '+(r.target_index||0));
+    if(r.native_entry_reason)levels.push(r.native_entry_reason.replaceAll('_',' '));
+    if(r.direction_score!=null)levels.push('DIR '+n(r.direction_score));
+    return `<div class="finderRow"><div><b>${esc(code)}</b> · ${esc(info.join(' · '))}<div class="muted small">${esc(levels.join(' · '))}</div></div>${chartLink(kind,id,r.symbol)}</div>`;
+   }).join('');
+  }).join('');
+ }
+ function read(url,key,force){
+  const previous=cache.get(url);
+  if(previous && (previous.loading||(!force&&Date.now()<previous.expires)))return previous.promise;
+  const entry={loading:true};
+  entry.promise=api(url).then(d=>{
+   if(!Array.isArray(d[key]))throw Error('Missing results');
+   entry.expires=Date.now()+(url.endsWith('/history')?60000:5000);
+   entry.loading=false;
+   return d[key];
+  }).catch(err=>{cache.delete(url);throw err});
+  cache.set(url,entry);
+  return entry.promise;
+ }
+ async function search(force=false){
+  const current=++version;
+  if(!clean(input.value)){pending=false;missing=[];render();return}
+  pending=true;missing=[];render();
+  const sources=[
+   ['/api/v093/setups','setups','Signals / Watchlist'],
+   ['/api/v093/trades/active?display=true','trades','Active'],
+   ['/api/v093/trades/history','trades','Trade history'],
+   ['/api/v093/setups/history','setups','Setup history']
+  ];
+  const data=await Promise.allSettled(sources.map(([url,key])=>read(url,key,force)));
+  if(current!==version||!box.open)return;
+  items=[];
+  data.forEach((result,i)=>{
+   const [,key,label]=sources[i];
+   if(result.status==='rejected'){missing.push(label);return}
+   for(const row of result.value){
+    const name=i===0?(isApprovedSignal(row)?'Signals':isWaitingSetup(row)?'Watchlist':'Setups'):label;
+    items.push({row,label:name,kind:key==='trades'?'trade':'setup',code:base(row.symbol),time:row.opened_at_ms||row.created_at_ms||0});
+   }
+  });
+  pending=false;render();
+ }
+ input.oninput=()=>{clearTimeout(timer);version++;pending=!!clean(input.value);render();timer=setTimeout(()=>search(),250)};
+ input.onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();clearTimeout(timer);search()}};
+ $('finderRefresh').onclick=()=>{clearTimeout(timer);search(true)};
+ $('finderClose').onclick=()=>box.close();
+ box.addEventListener('click',e=>{if(e.target.closest('[data-chart-kind]'))box.close()});
+ box.onclose=()=>{clearTimeout(timer);version++};
+ for(const page of document.querySelectorAll('main > section.page:not(#overview)')){
+  if(!document.querySelector('#tabs [data-page="'+page.id+'"]'))continue;
+  let heading=page.querySelector('.heading');
+  if(!heading){
+   heading=document.createElement('div');heading.className='heading';heading.innerHTML='<h1>Chart</h1>';page.prepend(heading);
+  }
+  const group=document.createElement('div');group.className='finderTools';
+  let reload=heading.querySelector('button');
+  if(reload){reload.before(group)}
+  else{
+   heading.append(group);reload=document.createElement('button');reload.textContent='Refresh';
+   reload.onclick=()=>{if(page.id==='live983')return refresh983();if(page.id==='chart')showChart();return loadSignals()};
+  }
+  const button=document.createElement('button');
+  button.type='button';button.className='finderOpen';button.setAttribute('aria-haspopup','dialog');
+  button.innerHTML='<svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M13 13l5 5"/></svg> Search';
+  button.onclick=()=>{box.showModal();input.focus();input.select();search()};
+  group.append(button,reload);
+ }
+})();
 resumeDashboard();setInterval(pollLiveEquity,1000);setInterval(()=>{if(document.visibilityState!=="visible")return;refresh();},1000);
 </script></body></html>
