@@ -1,0 +1,12 @@
+[Unit]
+Description=M-CORE public setup history snapshot
+[Service]
+Type=oneshot
+User=mcore-sim984
+StateDirectory=mcore-setup-search
+ExecStart=/usr/bin/python3 -I /opt/mcore-setup-search/export.py
+PrivateNetwork=yes
+ProtectSystem=strict
+NoNewPrivileges=yes
+Nice=15
+TimeoutStartSec=10

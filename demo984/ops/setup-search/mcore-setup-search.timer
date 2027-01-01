@@ -1,0 +1,8 @@
+[Unit]
+Description=Refresh setup diagnostics
+[Timer]
+OnBootSec=20
+OnUnitInactiveSec=60
+AccuracySec=3
+[Install]
+WantedBy=timers.target
