@@ -1416,14 +1416,53 @@ window.addEventListener("pageshow",event=>{if(event.persisted)resumeDashboard();
  box.setAttribute('aria-labelledby','finderTitle');
  box.innerHTML=`<div class="finderHead"><strong id="finderTitle">Search by symbol</strong><button type="button" id="finderClose" aria-label="Close search">Close</button></div>
  <div class="finderHead"><input id="finderInput" type="search" aria-label="Symbol" autocomplete="off" spellcheck="false" placeholder="Symbol, e.g. UB or BTCUSDT"><button id="finderRefresh" type="button">Refresh</button></div>
+ <button id="finderArchive" type="button">Order details &amp; archive · Sign in</button>
  <div class="muted small" role="status" id="finderStatus"></div><div id="finderResults"></div>`;
  document.querySelector('main').append(box);
  const input=$('finderInput'), results=$('finderResults'), status=$('finderStatus');
  const account=location.pathname.startsWith('/demo/')?'Demo':'Paper';
  const clean=value=>String(value||'').toUpperCase().replace(/[^A-Z0-9]/g,'');
  const base=value=>clean(value).replace(/(?:SWAP)?USDT$/,'');
+ let extended=false;
+ $('finderArchive').onclick=()=>{
+  extended=!extended;
+  $('finderArchive').textContent=extended?'Hide order details & archive':'Order details & archive · Sign in';
+  items=[];search(true);
+ };
  const cache=new Map();
  let timer, version=0, items=[], pending=false, missing=[];
+ const dateOf=t=>new Date(t).toLocaleString();
+ function explain(x){
+  if(!x)return '';
+  return ({
+   SHARED_SIGNAL_ENDED:'Shared signal left the feed with no pending entry. This is separate from the order result.',
+   OB_SCORE_BELOW_60:'Order block score below 60',
+   MARKET_BREADTH_35:'Market direction failed the 35% threshold',
+   OB_RETRY_WAIT_CLOSE:'Waiting for a qualifying candle close',
+   OB_RETRY_WAIT_DEPTH:'Waiting for a deeper retest',
+   C2_PATH_BLOCKED_SWING_1H:'1h swing blocked the entry path'
+  })[x]||x.replaceAll('_',' ');
+ }
+ function diagnostics(r){
+  const a=r.snapshot||r, b=r.other, o=a.order||b?.order;
+  const reason=r.native_entry_reason||a.native_entry_reason;
+  const lines=[];
+  if(reason)lines.push('Setup · '+explain(reason));
+  else if(r.status==='EXPIRED')lines.push('Expiry reason not recorded');
+  if(o){
+   lines.push('Demo order · '+o.state+' · '+[o.route,o.reason].filter(Boolean).join(' · '));
+   if(o.state==='expired'&&o.reason?.includes('post-only blocked'))lines.push('Maker blocked · No taker fill before expiry');
+  }
+  if(b)lines.push((account==='Demo'?'Paper':'Demo')+' · '+b.status.replaceAll('_',' '));
+  const more=[];
+  for(const [label,x] of [['Created',a.created_at_ms],['Last touch',a.last_touch_at_ms],['Retest confirmed',a.retest_confirmed_at_ms],['Scheduled expiry',a.expires_at_ms],['Reason recorded',r.native_entry_reason_at_ms||a.native_entry_reason_at_ms]])if(x)more.push(label+' · '+dateOf(x));
+  if(a.score!=null)more.push('OB score '+a.score);
+  if(reason)more.push('Code · '+reason);
+  if(o)more.push('Latest Demo attempt · '+dateOf(o.ts)+' · Limit '+o.price+' · Bid '+(o.bid??'—')+' · Ask '+(o.ask??'—'));
+  for(const x of [a,b])if(x?.trade)more.push((x===a?account:account==='Demo'?'Paper':'Demo')+' entry · '+dateOf(x.trade.opened_at_ms)+' @ '+x.trade.entry_price);
+  const html=xs=>xs.map(x=>'<div>'+esc(x)+'</div>').join('');
+  return '<div class="small" style="overflow-wrap:anywhere">'+html(lines)+(more.length?'<details><summary style="cursor:pointer">Setup details · local time</summary>'+html(more)+'</details>':'')+'</div>';
+ }
  function render(){
   const raw=clean(input.value), q=base(raw)||raw;
   if(!q){
@@ -1452,9 +1491,9 @@ window.addEventListener("pageshow",event=>{if(event.persisted)resumeDashboard();
     if(r.ob_low!=null)levels.push('OB '+n(r.ob_low)+' – '+n(r.ob_high));
     if(r.stop_loss!=null)levels.push('SL '+n(r.stop_loss));
     if(trade)levels.push('TP hits '+(r.target_index||0));
-    if(r.native_entry_reason)levels.push(r.native_entry_reason.replaceAll('_',' '));
+
     if(r.direction_score!=null)levels.push('DIR '+n(r.direction_score));
-    return `<div class="finderRow"><div><b>${esc(code)}</b> · ${esc(info.join(' · '))}<div class="muted small">${esc(levels.join(' · '))}</div></div>${chartLink(kind,id,r.symbol)}</div>`;
+    return `<div class="finderRow"><div><b>${esc(code)}</b> · ${esc(info.join(' · '))}<div class="muted small">${esc(levels.join(' · '))}</div>${diagnostics(r)}</div>${r.archived?"":chartLink(kind,id,r.symbol)}</div>`;
    }).join('');
   }).join('');
  }
@@ -1463,6 +1502,7 @@ window.addEventListener("pageshow",event=>{if(event.persisted)resumeDashboard();
   if(previous && (previous.loading||(!force&&Date.now()<previous.expires)))return previous.promise;
   const entry={loading:true};
   entry.promise=api(url).then(d=>{
+   if(key==='snapshot'&&Array.isArray(d.Paper)&&Array.isArray(d.Demo)&&Date.now()-d.asof<180000)return [d];
    if(!Array.isArray(d[key]))throw Error('Missing results');
    entry.expires=Date.now()+(url.endsWith('/history')?60000:5000);
    entry.loading=false;
@@ -1479,7 +1519,8 @@ window.addEventListener("pageshow",event=>{if(event.persisted)resumeDashboard();
    ['/api/v093/setups','setups','Signals / Watchlist'],
    ['/api/v093/trades/active?display=true','trades','Active'],
    ['/api/v093/trades/history','trades','Trade history'],
-   ['/api/v093/setups/history','setups','Setup history']
+   ['/api/v093/setups/history','setups','Setup history'],
+   ...(extended?[['/setup-status.json','snapshot','Setup details (sign in required)']]:[])
   ];
   const data=await Promise.allSettled(sources.map(([url,key])=>read(url,key,force)));
   if(current!==version||!box.open)return;
@@ -1487,6 +1528,17 @@ window.addEventListener("pageshow",event=>{if(event.persisted)resumeDashboard();
   data.forEach((result,i)=>{
    const [,key,label]=sources[i];
    if(result.status==='rejected'){missing.push(label);return}
+   if(key==='snapshot'){
+    const d=result.value[0], own=new Map(d[account].map(x=>[x.ob_id,x])), other=new Map(d[account==='Demo'?'Paper':'Demo'].map(x=>[x.ob_id,x]));
+    const seen=new Set();
+    for(const item of items){
+     const id=item.row.ob_id;
+     item.row={...item.row,snapshot:own.get(id),other:other.get(id)};
+     if(item.kind==='setup')seen.add(id);
+    }
+    for(const [id,x] of own)if(!seen.has(id))items.push({row:{...x,archived:true,other:other.get(id)},label:'Archived setups',kind:'setup',code:base(x.symbol),time:x.created_at_ms});
+    return;
+   }
    for(const row of result.value){
     const name=i===0?(isApprovedSignal(row)?'Signals':isWaitingSetup(row)?'Watchlist':'Setups'):label;
     items.push({row,label:name,kind:key==='trades'?'trade':'setup',code:base(row.symbol),time:row.opened_at_ms||row.created_at_ms||0});
@@ -1499,7 +1551,7 @@ window.addEventListener("pageshow",event=>{if(event.persisted)resumeDashboard();
  $('finderRefresh').onclick=()=>{clearTimeout(timer);search(true)};
  $('finderClose').onclick=()=>box.close();
  box.addEventListener('click',e=>{if(e.target.closest('[data-chart-kind]'))box.close()});
- box.onclose=()=>{clearTimeout(timer);version++};
+ box.onclose=()=>{extended=false;items=[];results.replaceChildren();cache.delete('/setup-status.json');$('finderArchive').textContent='Order details & archive · Sign in';clearTimeout(timer);version++};
  for(const page of document.querySelectorAll('main > section.page:not(#overview)')){
   if(!document.querySelector('#tabs [data-page="'+page.id+'"]'))continue;
   let heading=page.querySelector('.heading');
