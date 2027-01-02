@@ -54,6 +54,17 @@ def test_pnl_no_double_count():
     with pytest.raises(ValueError):Balance.parse(1000,[dict(r,coupon='3')],[p])
 
 
+def test_rejected_at_edge():
+    ses=Session(sqlite3.connect(':memory:'),MockAccount())
+    assert ses.recover({},[],stream_ok=True)
+    signal=dict(S,entry=10.04,ob_low=9.99)
+    ses.draft(signal,BOOK,lambda:1000,C,I,[],key='deep')
+    ses.journal.ack('deep',cid('deep'),'REJECTED',0)
+    def retry(b,a):
+        return ses.draft(signal,(b,a,1001,1001),lambda:1001,C,I,[],key='deep',retry=True)
+    with pytest.raises(ValueError):retry(9.98,9.99)
+    assert retry(10,10.04)[2]['timeInForce']=='IOC'
+
 def test_fallback():
     ses=Session(sqlite3.connect(':memory:'),MockAccount())
     with pytest.raises(PermissionError):ses.draft(S,BOOK,lambda:1000,C,I,[],key='a')
@@ -334,3 +345,26 @@ def test_actual_tp_fee_split_and_reason():
     assert result['maker_fee']==D('.008') and result['taker_fee']==D('.07')
     assert result['taker_qty']==SPEC.mult*left
     assert set(result['reasons'])=={'exchange_maker','partial_remainder'}
+
+def test_cycle_auto_retry():
+    from lifecycle import Cycle,Unresolved
+    from unittest.mock import Mock
+    c=Cycle.__new__(Cycle)
+    c.session=c.market_db=None
+    c.ready=True
+    c.makers={}
+    c.venue=Mock()
+    c.venue.j.done.return_value=0
+    setup=dict(S,ob_id='deep')
+    def step():
+        return c.open(setup,None,BOOK,C,1000,[],clock=lambda:1001)
+    with patch('lifecycle.decision') as decide:
+        decide.return_value=dict(key='deep-1000',signal=setup,request=(None,None,dict(timeInForce='POST_ONLY')))
+        step()
+        for state,done in [('UNKNOWN',0),('WORKING',0),('CANCELED',1)]:
+            c.venue.j.order.return_value=(None,None,state,done)
+            with pytest.raises(Unresolved):step()
+        c.venue.j.order.return_value=(None,None,'REJECTED',0)
+        decide.return_value=dict(key='deep-1000-ioc',signal=setup,request=(None,None,dict(timeInForce='IOC')))
+        step()
+        assert decide.call_args.kwargs['retry']==setup and not c.makers

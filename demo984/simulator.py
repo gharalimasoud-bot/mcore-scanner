@@ -183,7 +183,7 @@ def hybrid(db,setup,quote,book):
     if not r:return pending(db,setup,None,book)
     start,b,a,route=r
     if quote is None:
-        if route!='cancelled':
+        if route!='cancelled' or t-start>15000 or t>=setup['expires_at_ms'] or t//900000!=start//900000:
             fill=pending(db,setup,None,book)
             if fill is not None:return fill
         # First subsequent quote: prefer a proven maker fill, otherwise IOC.
@@ -193,7 +193,12 @@ def hybrid(db,setup,quote,book):
     price=ask if long else bid
     sign=1 if long else -1
     if sign*(price-setup['entry'])<=0:
-        return None
+        # Only a confirmed maker cancellation can reuse the original crossing.
+        # record_depth can cancel during pending() above, so refresh the route.
+        edge=setup.get('ob_low' if long else 'ob_high')
+        if (edge is None or sign*(price-edge)<=0 or sign*((a if long else b)-setup['entry'])<=0
+            or not db.execute("SELECT 1 FROM demo_routes WHERE ob_id=? AND ts=? AND route='cancelled'",(key,start)).fetchone()):
+            return None
     if not db.execute("UPDATE demo_orders SET state='candidate' WHERE ob_id=? AND ts=? AND state='pending'",(key,start)).rowcount:
         return None
     db.execute("UPDATE demo_routes SET route='taker' WHERE ob_id=? AND ts=?",(key,start))

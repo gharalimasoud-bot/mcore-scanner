@@ -149,6 +149,14 @@ class Tests(unittest.TestCase):
     self.assertEqual(demo.hybrid(self.db,self.setup,None,(100,100.9,1500,1500)),100.9)
 
     self.assertEqual(demo.entry_rate(self.db,'a'),demo.TAKER)
+ def test_deep_cancel_at_edge(self):
+    self.prepare_hybrid()
+    self.setup.update(entry=100.9,ob_low=99)
+    self.assertIsNone(demo.hybrid(self.db,self.setup,101,self.book))
+    demo.books['ABC']=dict(t=1400,b=[[100,2]],a=[[100.9,1]])
+    self.assertEqual(demo.hybrid(self.db,self.setup,None,(100,100.9,1500,1500)),100.9)
+    self.assertEqual(demo.entry_rate(self.db,'a'),demo.TAKER)
+    self.assertIsNone(demo.hybrid(self.db,self.setup,None,(100,100.9,1501,1501)))
  def test_short_fallback(self):
     self.prepare_hybrid()
     self.setup.update(direction='SHORT',entry=101)

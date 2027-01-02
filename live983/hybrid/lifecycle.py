@@ -11,6 +11,7 @@ class Cycle:
         self.venue=Exchange(journal,reader)
         self.session=self.venue.session
         self.market_db=market_db
+        self.makers={}
         self.ready=False
 
     def disconnect(self):
@@ -24,9 +25,23 @@ class Cycle:
 
     def open(self,setup,prior,book,contract,spec_ms,active,*,clock=ms,retry=None):
         if not self.ready:raise PermissionError('account not reconciled')
+        ob=setup['ob_id']
+        if retry is None and ob in self.makers:
+            key,signal=self.makers[ob]
+            _,_,state,done=self.venue.j.order(key)
+            if state not in ('CANCELED','REJECTED','EXPIRED') or done or self.venue.j.done(key):
+                raise Unresolved('maker not confirmed empty')
+            if clock()<=signal['ts']+15000:
+                retry=signal
+            else:
+                del self.makers[ob]
         plan=decision(self.session,self.market_db,setup,prior,book,clock,
                       contract,spec_ms,active,.25,retry=retry)
         self.venue.track(plan['key'],Instrument(contract).mult,book[2])
+        if plan['request'][2]['timeInForce']=='POST_ONLY':
+            self.makers[ob]=(plan['key'],dict(plan['signal']))
+        else:
+            self.makers.pop(ob,None)
         return plan
 
     def cancel(self,key):

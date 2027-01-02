@@ -54,7 +54,11 @@ def signal_price(signal,book,now,tick,*,retry=False):
     long=side=='LONG'
     s=1 if long else -1
     top=number(a if long else b)
-    if s*(top-number(signal['entry']))<=0:raise ValueError('OB')
+    if s*(top-number(signal['entry']))<=0:
+        edge=signal.get('ob_low' if long else 'ob_high')
+        if (not retry or edge is None or s*(top-number(edge))<=0 or
+            s*(number(signal['ask' if long else 'bid'])-number(signal['entry']))<=0):
+            raise ValueError('OB')
     if retry:
         return 'taker',top
     if (b,a,t)!=(signal['bid'],signal['ask'],start):raise ValueError('different crossing')

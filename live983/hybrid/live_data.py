@@ -103,7 +103,7 @@ def candidate(db,row,setup,tick,now):
     if float(row['px'])!=top:
         plan=preview(db,setup,float(row['px']),book,now,.25,tick,[],100.)
     return dict(tag=row['tag'],book=book,signal=dict(symbol=setup['symbol'],direction=setup['direction'],
-        entry=setup['entry'],expires_at_ms=setup['expires_at_ms'],admitted=True,ts=book[2],
+        ob_low=setup['ob_low'],ob_high=setup['ob_high'],entry=setup['entry'],expires_at_ms=setup['expires_at_ms'],admitted=True,ts=book[2],
         bid=book[0],ask=book[1],native_confirmation_cursor_ms=setup['native_confirmation_cursor_ms']),
         slots=plan['slots'],stop=plan['stop'],targets=plan['targets'],barriers=plan['context']['dynamic']['barriers'])
 
